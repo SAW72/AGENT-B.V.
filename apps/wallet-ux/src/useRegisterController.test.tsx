@@ -105,7 +105,7 @@ type WaitArgs = {
 
 class World {
   accounts: string[] = []
-  chainId = SEPOLIA_HEX
+  chainId: string | null = SEPOLIA_HEX
   connectMode: "ok" | "reject" | "pending" = "ok"
   switchMode: "ok" | "reject" | "missing" = "ok"
   switchCalls = 0
@@ -151,7 +151,7 @@ class World {
           if (world.switchMode === "reject") throw codeError(4001)
           if (world.switchMode === "missing" && world.switchCalls === 1) throw codeError(4902)
           if (requested) world.chainId = requested
-          wagmiHarness.account.chainId = Number.parseInt(world.chainId, 16)
+          wagmiHarness.account.chainId = typeof world.chainId === "string" ? Number.parseInt(world.chainId, 16) : undefined
           return null
         }
         if (args.method === "wallet_addEthereumChain") {
@@ -447,6 +447,7 @@ describe("register wizard wallet states", () => {
     world.chainId = BASE_MAINNET_HEX
     fireEvent.click(screen.getByRole("button", { name: CONFIRM_IN_WALLET }))
     expect(await screen.findByText(walletOnChain("chain 8453"))).toBeTruthy()
+    expect(screen.queryByRole("button", { name: CHECK_AGAIN })).toBeNull()
     expect(wagmiHarness.sendTransactionAsync).not.toHaveBeenCalled()
     expect(world.methods()).not.toContain("eth_sendTransaction")
   })
@@ -921,5 +922,96 @@ describe("register wizard wallet states", () => {
     } finally {
       wagmiHarness.account.connector = undefined
     }
+  })
+
+  it("shows the wrong-chain banner and Check again when confirm reads a null chain id", async () => {
+    render(<Harness world={world} onRegistered={vi.fn()} />)
+    await reachConfirm()
+    world.chainId = null
+    fireEvent.click(screen.getByRole("button", { name: CONFIRM_IN_WALLET }))
+    expect(await screen.findByText(WRONG_CHAIN)).toBeTruthy()
+    expect(screen.getByTestId("step-dry-run")).toBeTruthy()
+    expect(screen.getByRole("button", { name: CHECK_AGAIN })).toBeTruthy()
+    expect((screen.getByRole("button", { name: REVIEW_AND_CONFIRM }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.queryByTestId("step-confirm")).toBeNull()
+    expect(wagmiHarness.sendTransactionAsync).not.toHaveBeenCalled()
+  })
+
+  it("shows the wrong-chain banner and Check again when confirm reads an unparseable chain id", async () => {
+    render(<Harness world={world} onRegistered={vi.fn()} />)
+    await reachConfirm()
+    world.chainId = "garbage"
+    fireEvent.click(screen.getByRole("button", { name: CONFIRM_IN_WALLET }))
+    expect(await screen.findByText(WRONG_CHAIN)).toBeTruthy()
+    expect(screen.getByTestId("step-dry-run")).toBeTruthy()
+    expect(screen.getByRole("button", { name: CHECK_AGAIN })).toBeTruthy()
+    expect((screen.getByRole("button", { name: REVIEW_AND_CONFIRM }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.queryByTestId("step-confirm")).toBeNull()
+    expect(wagmiHarness.sendTransactionAsync).not.toHaveBeenCalled()
+  })
+
+  it("Check again recovers when the chain becomes 84532 after an unreadable confirm read", async () => {
+    render(<Harness world={world} onRegistered={vi.fn()} />)
+    await reachConfirm()
+    world.chainId = null
+    fireEvent.click(screen.getByRole("button", { name: CONFIRM_IN_WALLET }))
+    expect(await screen.findByText(WRONG_CHAIN)).toBeTruthy()
+    expect(screen.getByRole("button", { name: CHECK_AGAIN })).toBeTruthy()
+    expect(wagmiHarness.sendTransactionAsync).not.toHaveBeenCalled()
+    world.chainId = SEPOLIA_HEX
+    wagmiHarness.account.chainId = 84532
+    fireEvent.click(screen.getByRole("button", { name: CHECK_AGAIN }))
+    await screen.findByTestId("provisional-id")
+    expect(screen.queryByText(WRONG_CHAIN)).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: REVIEW_AND_CONFIRM }))
+    await screen.findByTestId("step-confirm")
+    acknowledge()
+    fireEvent.click(screen.getByRole("button", { name: CONFIRM_IN_WALLET }))
+    await waitFor(() => expect(wagmiHarness.sendTransactionAsync).toHaveBeenCalledTimes(1))
+    expect(await screen.findByTestId("step-done")).toBeTruthy()
+  })
+
+  it("keeps the wrong-chain banner when Check again still cannot read the chain", async () => {
+    render(<Harness world={world} onRegistered={vi.fn()} />)
+    await reachConfirm()
+    world.chainId = null
+    fireEvent.click(screen.getByRole("button", { name: CONFIRM_IN_WALLET }))
+    expect(await screen.findByText(WRONG_CHAIN)).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: CHECK_AGAIN }))
+    expect(await screen.findByText(WRONG_CHAIN)).toBeTruthy()
+    expect(screen.getByRole("button", { name: CHECK_AGAIN })).toBeTruthy()
+    expect((screen.getByRole("button", { name: REVIEW_AND_CONFIRM }) as HTMLButtonElement).disabled).toBe(true)
+    expect(wagmiHarness.sendTransactionAsync).not.toHaveBeenCalled()
+  })
+
+  it("shows the wrong-chain banner and Check again when the second confirm chain read is unreadable", async () => {
+    render(<Harness world={world} onRegistered={vi.fn()} />)
+    await reachConfirm()
+    const original = world.reader.getBalance
+    world.reader.getBalance = vi.fn(async () => {
+      world.chainId = "garbage"
+      return original ? original({} as never) : world.balance
+    }) as typeof original
+    fireEvent.click(screen.getByRole("button", { name: CONFIRM_IN_WALLET }))
+    expect(await screen.findByText(WRONG_CHAIN)).toBeTruthy()
+    expect(screen.getByTestId("step-dry-run")).toBeTruthy()
+    expect(screen.getByRole("button", { name: CHECK_AGAIN })).toBeTruthy()
+    expect(screen.queryByTestId("step-confirm")).toBeNull()
+    expect(wagmiHarness.sendTransactionAsync).not.toHaveBeenCalled()
+  })
+
+  it("shows the wrong-chain banner and Check again when Review cannot re-read the chain", async () => {
+    render(<Harness world={world} onRegistered={vi.fn()} />)
+    await reachDryRun()
+    const original = world.reader.getBalance
+    world.reader.getBalance = vi.fn(async () => {
+      world.chainId = null
+      return original ? original({} as never) : world.balance
+    }) as typeof original
+    fireEvent.click(screen.getByRole("button", { name: REVIEW_AND_CONFIRM }))
+    expect(await screen.findByText(WRONG_CHAIN)).toBeTruthy()
+    expect(screen.getByTestId("step-dry-run")).toBeTruthy()
+    expect(screen.getByRole("button", { name: CHECK_AGAIN })).toBeTruthy()
+    expect(screen.queryByTestId("step-confirm")).toBeNull()
   })
 })

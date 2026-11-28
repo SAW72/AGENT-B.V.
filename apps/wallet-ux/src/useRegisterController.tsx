@@ -467,7 +467,7 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
         switchNotice: null,
         notice: null,
         noticeDetail: null,
-        errorKind: null,
+        errorKind: chainId == null ? "WrongChain" : null,
         errorDetail: null,
         ...quoteCleared(),
       })
@@ -510,6 +510,8 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
             walletConnected: true,
             chainName: chainLabel(again),
             notice: null,
+            errorKind: again == null ? "WrongChain" : null,
+            errorDetail: null,
             ...quoteCleared(),
           })
           return
@@ -959,7 +961,8 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
           chainName: chainLabel(chainId),
           walletPending: false,
           notice: null,
-          errorKind: null,
+          errorKind: chainId == null ? "WrongChain" : null,
+          errorDetail: null,
           ...quoteCleared(),
         })
         return
@@ -1019,6 +1022,9 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
           step: 3,
           chainName: chainLabel(again),
           walletPending: false,
+          notice: null,
+          errorKind: again == null ? "WrongChain" : null,
+          errorDetail: null,
           ...quoteCleared(),
         })
         return
