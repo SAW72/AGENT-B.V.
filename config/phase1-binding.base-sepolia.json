@@ -1,0 +1,36 @@
+{
+  "network": "base-sepolia",
+  "testOnly": true,
+  "mainnet": false,
+  "phase": 1,
+  "phase2": "PROPOSAL ONLY",
+  "issue": 160,
+  "chainId": 84532,
+  "caip2": "eip155:84532",
+  "identityRegistry": "0x8004A818BFB912233c491871b3d84c89A494BD9e",
+  "liveVault": "0x1463D664fA467FBCDA4B05443434494f05e565bc",
+  "liveEscrow": "0x3d660502D75f1e97b08c110255921b437A3C4C42",
+  "retiredEscrows": [
+    "0x141214F04b0E1d949B6e6bf32D019Ad7Ab5B284c",
+    "0x1069aA6597f08F1E8B8ad39AA40EDE1D0c77298d"
+  ],
+  "botIdDerivation": {
+    "algorithm": "keccak256(abi.encode(uint256 chainId, address registry, uint256 agentId, uint256 version))",
+    "versionStart": 1,
+    "zeroPadBytes32AgentId": false
+  },
+  "eip712": {
+    "name": "AgentBVBinding",
+    "version": "1",
+    "chainId": 84532,
+    "verifyingContract": "0x3d660502D75f1e97b08c110255921b437A3C4C42",
+    "primaryType": "AgentBVBinding"
+  },
+  "epoch": {
+    "pendingDisputeCapPerBotPerEpoch": 1,
+    "defaultEpochLengthSeconds": 604800,
+    "minEpochLengthSeconds": 86400,
+    "maxEpochLengthSeconds": 2592000,
+    "hardRule": "recovery and hostile transfer share one pending dispute cap per bot per epoch, no arbitrator discretion on a second window."
+  }
+}

@@ -4,6 +4,7 @@
 // RELAYER_EDGE_AUTH is a Worker secret. It is not in wrangler.toml.
 // /internal/sanctions/* is the relayer data API. It is never forwarded.
 
+import { handleBinding } from "./bindingApi.mjs";
 import { handleSanctions } from "./sanctionsApi.mjs";
 
 export const ORIGIN = "https://bot-verifier-claim-relayer.onrender.com";
@@ -75,6 +76,10 @@ export function reservedAdminPath(pathname) {
   return pathUnder(pathname, "/v1/admin");
 }
 
+export function reservedBindingPath(pathname) {
+  return pathUnder(pathname, "/v1/binding");
+}
+
 function textField(value) {
   return typeof value === "string" ? value : "";
 }
@@ -137,6 +142,9 @@ export async function handle(request, env, fetchImpl = globalThis.fetch) {
   const url = new URL(request.url);
   if (reservedSanctionsPath(url.pathname)) {
     return handleSanctions(request, env, url.pathname, normalizePath(url.pathname));
+  }
+  if (reservedBindingPath(url.pathname)) {
+    return handleBinding(request, env, normalizePath(url.pathname), { fetchImpl });
   }
   if (reservedAdminPath(url.pathname)) {
     return json(404, { ok: false, error: "not_found" }, request);

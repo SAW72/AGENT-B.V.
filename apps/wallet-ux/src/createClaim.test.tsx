@@ -10,12 +10,17 @@ import { ADDRESSES, BASE_SEPOLIA_CHAIN_ID } from "./addresses"
 import { DISPLAY_NAME } from "./brand"
 import { navigate, walletHome } from "./routes"
 import { FORM_ERRORS } from "./submit"
+import {
+  BINDING_PAYEE_BOT_ID,
+  BINDING_PAYER_ADDRESS,
+  BINDING_PAYER_BOT_ID,
+  completeBindingStep,
+  installFundBindingMocks,
+} from "./binding/testKit.test"
 
-const ACCOUNT = "0x6dBe4B1c56494Ee00d6f97FFE9f853F42299D6Ac" as Address
+const ACCOUNT = BINDING_PAYER_ADDRESS
 const CLAIM = "0xb59bc20615394ea19f212ebc51ba457710829ae197b8686fb2406b201a7a461b" as Hex
 const PAYEE = "0x6C756dacfEcEeA12D5D39536d2eCC175f18bc5A4" as Address
-const PAYER_BOT = "0x2c2859b9e712890799696d217e9fe2eec1151822ed1b7168785b38991dc42637" as Hex
-const PAYEE_BOT = "0xc62c848cf38434b66945ed12b266365ef9390b0281b0ca6bc20ba7ab46a06d2f" as Hex
 const ZERO = "0x0000000000000000000000000000000000000000" as Address
 
 const { world, publicClient } = vi.hoisted(() => ({
@@ -112,8 +117,6 @@ vi.mock("./read", async (importOriginal) => {
 const EXACT = {
   "Escrow ID": CLAIM,
   "Payee wallet": PAYEE,
-  "Payer bot identifier": PAYER_BOT,
-  "Payee bot identifier": PAYEE_BOT,
   "Amount in ETH": "0.001",
 } as const
 
@@ -140,16 +143,15 @@ function openFund() {
 }
 
 /** Walk the guided fund steps. Custom duration is applied on the amount step when asked. */
-function fillCreate(values: Record<string, string>, options?: { customSeconds?: string; prepare?: boolean }) {
+async function fillCreate(values: Record<string, string>, options?: { customSeconds?: string; prepare?: boolean }) {
   let scope = openFund()
   fireEvent.click(scope.getByRole("button", { name: "Use my own" }))
   fireEvent.change(scope.getByLabelText("Escrow ID"), { target: { value: values["Escrow ID"] ?? "" } })
   fireEvent.change(scope.getByLabelText("Payee wallet"), { target: { value: values["Payee wallet"] ?? "" } })
   fireEvent.click(scope.getByRole("button", { name: "Next" }))
   scope = createScope()
-  if (scope.queryByLabelText("Payer bot identifier") == null) return scope
-  fireEvent.change(scope.getByLabelText("Payer bot identifier"), { target: { value: values["Payer bot identifier"] ?? "" } })
-  fireEvent.change(scope.getByLabelText("Payee bot identifier"), { target: { value: values["Payee bot identifier"] ?? "" } })
+  if (scope.queryByLabelText("From agent") == null) return scope
+  await completeBindingStep(scope)
   fireEvent.click(scope.getByRole("button", { name: "Next" }))
   scope = createScope()
   if (scope.queryByLabelText("Amount in ETH") == null) return scope
@@ -178,11 +180,13 @@ beforeEach(() => {
     "fetch",
     vi.fn(async () => new Response(JSON.stringify({ ok: false }), { status: 500 })),
   )
+  installFundBindingMocks({ payeeWallet: PAYEE })
 })
 
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
 })
 
 describe("prepare this escrow", () => {
@@ -192,7 +196,7 @@ describe("prepare this escrow", () => {
     expect(duplicateIds()).toEqual([])
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(DISPLAY_NAME)
 
-    const scope = fillCreate(EXACT)
+    const scope = await fillCreate(EXACT)
     await waitFor(() => expect(scope.getByTestId("calldata-preview")).toBeTruthy())
 
     const preview = scope.getByTestId("calldata-preview")
@@ -210,8 +214,8 @@ describe("prepare this escrow", () => {
     expect(decoded.functionName).toBe("createEscrow")
     expect(decoded.args?.[0]).toBe(CLAIM)
     expect(getAddress(String(decoded.args?.[1]))).toBe(getAddress(PAYEE))
-    expect(decoded.args?.[2]).toBe(PAYER_BOT)
-    expect(decoded.args?.[3]).toBe(PAYEE_BOT)
+    expect(decoded.args?.[2]).toBe(BINDING_PAYER_BOT_ID)
+    expect(decoded.args?.[3]).toBe(BINDING_PAYEE_BOT_ID)
     expect(decoded.args?.[4]).toBe(86400n)
   })
 
@@ -223,12 +227,10 @@ describe("prepare this escrow", () => {
       `  0x${PAYEE.slice(2).toUpperCase()}  `,
     ]
     for (const payee of payees) {
-      const scope = fillCreate(
+      const scope = await fillCreate(
         {
           "Escrow ID": `  ${CLAIM.toUpperCase()} \n`,
           "Payee wallet": payee,
-          "Payer bot identifier": `\t${PAYER_BOT} `,
-          "Payee bot identifier": ` ${PAYEE_BOT.toUpperCase()}\n`,
           "Amount in ETH": " 0.001 ",
         },
         { customSeconds: " 86400 " },
@@ -250,7 +252,7 @@ describe("prepare this escrow", () => {
 
   it("rejects a mixed-case payee with a bad checksum", async () => {
     renderApp()
-    const scope = fillCreate(
+    const scope = await fillCreate(
       {
         ...EXACT,
         "Payee wallet": "0x6C756dacfEcEeA12D5D39536d2eCC175f18bc5a4",
@@ -283,7 +285,7 @@ describe("prepare this escrow", () => {
   it("shows an injected prepare failure under the button", async () => {
     world.explode = "encoder blew up"
     renderApp()
-    const scope = fillCreate(EXACT)
+    const scope = await fillCreate(EXACT)
     await waitFor(() => expect(scope.getByRole("alert")).toBeTruthy())
     const alert = scope.getByRole("alert")
     expect(alert.textContent).toBe("Couldn't prepare this escrow: encoder blew up")

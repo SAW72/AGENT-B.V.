@@ -35,6 +35,8 @@ head_sampling_rate = 0
 
 # Steward of the King LLC created the agent-bv-sanctions D1 database in its Cloudflare account on 2026-10-30. The id is not a secret.
 # Creation, the 2026-10-30 deploy, and migration 0001 are recorded in SPENCER-SETUP.md.
+# Migration 0002_phase1_pending_dispute.sql is the Phase 1 cap. Do not apply it remotely or deploy this Worker unless Spencer says so.
+# AGENT0_SUBGRAPH_URL, AGENT0_SUBGRAPH_API_KEY, and BASE_SEPOLIA_RPC_URL are secrets or dashboard vars. They are not set here.
 # Agents run D1 create, remote migrations and deploys only on Spencer's explicit direction.
 [[d1_databases]]
 binding = "SANCTIONS_DB"
