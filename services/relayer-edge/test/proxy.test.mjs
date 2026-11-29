@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac, createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
-import { ORIGIN, edgeSecret, handle, reservedAdminPath, reservedSanctionsPath } from "../src/index.mjs";
+import { ORIGIN, edgeSecret, handle, reservedAdminPath, reservedBindingPath, reservedSanctionsPath } from "../src/index.mjs";
 
 const SECRET = "a".repeat(64);
 const PAGES = "https://agent-bv.pages.dev";
@@ -245,6 +245,76 @@ describe("relayer edge proxy", () => {
     assert.equal(forwarded.status, 200);
     assert.equal(allowed.calls.length, 1);
     assert.equal(allowed.calls[0].url, `${ORIGIN}/internal/sanctions-other`);
+  });
+
+  it("serves /v1/binding locally and does not forward it", async () => {
+    const paths = [
+      "/v1/binding/lookup",
+      "/V1/Binding/Lookup",
+      "/v1/%62inding/lookup",
+      "/v1/binding/verify",
+      "/v1/binding/pending-dispute",
+      "/v1/binding/phase2",
+    ];
+    for (const path of paths) {
+      const { calls, fetchImpl } = recorder();
+      const response = await handle(
+        incoming({ path, method: "GET", headers: { Origin: PAGES } }),
+        { RELAYER_EDGE_AUTH: SECRET },
+        fetchImpl,
+      );
+      assert.equal(calls.length, 0, path);
+      assert.equal(reservedBindingPath(path), true, path);
+      assert.notEqual(response.status, 200, path);
+      const body = await response.json();
+      assert.equal(body.ok, false, path);
+    }
+    for (const path of ["/v1/binding/lookup", "/v1/binding/verify", "/v1/binding/pending-dispute"]) {
+      const { calls, fetchImpl } = recorder();
+      const response = await handle(
+        incoming({ path, method: "OPTIONS", headers: { Origin: PAGES } }),
+        {},
+        fetchImpl,
+      );
+      assert.equal(response.status, 204, path);
+      assert.equal(await response.text(), "");
+      assert.equal(response.headers.get("access-control-allow-origin"), PAGES);
+      assert.equal(response.headers.get("access-control-allow-headers"), "content-type");
+      assert.equal(response.headers.get("vary"), "Origin");
+      assert.equal(calls.length, 0, path);
+    }
+    const missing = recorder();
+    const blocked = await handle(
+      incoming({ path: "/v1/binding/lookup", headers: { Origin: PAGES } }),
+      {},
+      missing.fetchImpl,
+    );
+    assert.equal(blocked.status, 503);
+    assert.deepEqual(await blocked.json(), {
+      ok: false,
+      code: "SUBGRAPH_UNCONFIGURED",
+      message: "AGENT0_SUBGRAPH_URL is unset.",
+    });
+    assert.equal(missing.calls.length, 0);
+    assert.equal(reservedBindingPath("/v1/binding-other"), false);
+    const forwarded = recorder();
+    const other = await handle(
+      incoming({ path: "/v1/binding-other" }),
+      { RELAYER_EDGE_AUTH: SECRET },
+      forwarded.fetchImpl,
+    );
+    assert.equal(other.status, 200);
+    assert.equal(forwarded.calls.length, 1);
+    assert.equal(forwarded.calls[0].url, `${ORIGIN}/v1/binding-other`);
+    const local = recorder();
+    const localhost = await handle(
+      incoming({ path: "/v1/binding/lookup", method: "OPTIONS", headers: { Origin: "http://localhost:5173" } }),
+      { RELAYER_EDGE_AUTH: SECRET },
+      local.fetchImpl,
+    );
+    assert.equal(localhost.status, 204);
+    assert.equal(localhost.headers.get("access-control-allow-origin"), null);
+    assert.equal(local.calls.length, 0);
   });
 
   it("passes method and path through and keeps Pages CORS from the origin", async () => {

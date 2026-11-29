@@ -4,10 +4,15 @@
   "type": "module",
   "description": "Cloudflare Worker that proxies the claim relayer and sets edge location headers.",
   "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit && node --check src/index.mjs && node --check src/bindingApi.mjs && node --check src/bindingChain.mjs && node --check src/bindingCore.mjs && node --check src/bindingConfig.mjs && node --check src/bindingStore.mjs",
     "test": "node --test test/proxy.test.mjs && vitest run && npx wrangler deploy --dry-run --outdir .wrangler/dry-run"
+  },
+  "dependencies": {
+    "viem": "2.56.9"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.4.11",
+    "typescript": "5.9.3",
     "vitest": "4.1.0",
     "wrangler": "4.124.0"
   }
