@@ -76,6 +76,10 @@ export interface WizardController {
   walletConnected: boolean
   connectPending: boolean
   connectNotice: ConnectNotice
+  /** Wallets the browser announced, the preselected one first. Empty when only the stub is wired. */
+  walletChoices: WalletChoice[]
+  /** The wallet the user clicked. Every wallet request goes through its provider. */
+  chosenWallet: string | null
   chainName: string | null
   switchNotice: SwitchNotice
   pendingSlow: boolean
@@ -95,6 +99,13 @@ export interface WizardController {
   onAcknowledge: (checked: boolean) => void
   onSelectTab: (tab: FileTab) => void
   onPaste: (text: string) => void
-  onConnect: () => void
+  onConnect: (walletId?: string) => void
   onSwitchChain: () => void
+}
+
+export type WalletChoice = {
+  id: string
+  label: string
+  /** True for the one wallet the controller preselects. */
+  preselected: boolean
 }

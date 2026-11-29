@@ -19,8 +19,10 @@ const ZERO = "0x0000000000000000000000000000000000000000" as Address
 const AGENT_WALLET = "0x1111111111111111111111111111111111111111" as Address
 const OTHER_WALLET = "0x2222222222222222222222222222222222222222" as Address
 
-const { readAgentIdentity, wallet } = vi.hoisted(() => ({
+const { readAgentIdentity, wallet, connectors, connect } = vi.hoisted(() => ({
   readAgentIdentity: vi.fn(),
+  connectors: [] as { id: string; uid: string; name: string; rdns?: string }[],
+  connect: vi.fn(),
   wallet: {
     isConnected: false,
     address: undefined as Address | undefined,
@@ -46,7 +48,7 @@ vi.mock("wagmi", async (importOriginal) => {
       chainId: wallet.chainId,
       connector: undefined,
     }),
-    useConnect: () => ({ connect: vi.fn(), connectors: [], isPending: false, error: null }),
+    useConnect: () => ({ connect, connectors, isPending: false, error: null }),
     useDisconnect: () => ({ disconnect: vi.fn() }),
   }
 })
@@ -215,19 +217,17 @@ describe("IdentityGateway agent id", () => {
     })
   })
 
-  it("exposes a jump link at the top of the identity card that targets the register wizard", () => {
+  it("renders the register wizard above the identity card and drops the jump link", () => {
     renderGateway()
-    const jump = screen.getByTestId("register-jump")
-    expect(jump.getAttribute("href")).toBe("#register-wizard")
-    expect(jump.textContent).toBe(OPEN_WIZARD)
-    expect(jump.tagName).toBe("A")
+    expect(screen.queryByTestId("register-jump")).toBeNull()
+    expect(screen.queryByRole("link", { name: OPEN_WIZARD })).toBeNull()
     const wizard = screen.getByTestId("register-wizard")
     expect(wizard.getAttribute("id")).toBe("register-wizard")
     const card = screen.getByTestId("identity-gateway")
-    expect(card.contains(jump)).toBe(true)
+    expect(card.contains(wizard)).toBe(false)
+    expect(wizard.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     const onboarding = screen.getByTestId("identity-onboarding")
-    expect(jump.compareDocumentPosition(onboarding) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(jump.compareDocumentPosition(wizard) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(wizard.compareDocumentPosition(onboarding) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
   it("pins Look signature-match wording in the identity card", () => {
@@ -287,5 +287,41 @@ describe("IdentityGateway agent id", () => {
     await waitFor(() => {
       expect(readAgentIdentity).toHaveBeenCalledWith(expect.anything(), 42n)
     })
+  })
+  it("puts MetaMask first and preselected on the identity card, and never preselects Phantom", () => {
+    connectors.splice(
+      0,
+      connectors.length,
+      { id: "app.phantom", uid: "phantom", name: "Phantom", rdns: "app.phantom" },
+      { id: "io.metamask", uid: "metamask", name: "MetaMask", rdns: "io.metamask" },
+    )
+    try {
+      renderGateway()
+      const buttons = screen.getAllByTestId("identity-wallet-choice")
+      expect(buttons.map((button) => button.textContent)).toEqual(["Connect MetaMask", "Connect Phantom"])
+      expect(buttons.map((button) => button.getAttribute("data-preselected"))).toEqual(["true", "false"])
+      expect(buttons[1]?.className).toBe("secondary")
+      expect(connect).not.toHaveBeenCalled()
+    } finally {
+      connectors.length = 0
+    }
+  })
+
+  it("shows the identity card wallets with no default when MetaMask is missing", () => {
+    connectors.splice(
+      0,
+      connectors.length,
+      { id: "app.phantom", uid: "phantom", name: "Phantom", rdns: "app.phantom" },
+      { id: "io.rabby", uid: "rabby", name: "Rabby", rdns: "io.rabby" },
+    )
+    try {
+      renderGateway()
+      const buttons = screen.getAllByTestId("identity-wallet-choice")
+      expect(buttons.map((button) => button.textContent)).toEqual(["Connect Phantom", "Connect Rabby"])
+      expect(buttons.every((button) => button.getAttribute("data-preselected") === "false")).toBe(true)
+      expect(connect).not.toHaveBeenCalled()
+    } finally {
+      connectors.length = 0
+    }
   })
 })
