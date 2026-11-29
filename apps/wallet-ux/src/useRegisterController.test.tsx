@@ -1163,7 +1163,7 @@ describe("register wizard wallet states", () => {
     expect(wagmiHarness.connectCalls).toHaveLength(0)
   })
 
-  it("fails closed to the wrong-chain banner when the confirm chain read throws", async () => {
+  it("P3-6: a thrown eth_chainId at Confirm goes back to step 3 with the wrong-chain banner and Check again, not the unrecognized error", async () => {
     render(<Harness world={world} onRegistered={vi.fn()} />)
     await reachConfirm()
     world.chainThrows = true
@@ -1171,8 +1171,11 @@ describe("register wizard wallet states", () => {
     expect(await screen.findByText(WRONG_CHAIN)).toBeTruthy()
     expect(screen.getByTestId("step-dry-run")).toBeTruthy()
     expect(screen.getByRole("button", { name: CHECK_AGAIN })).toBeTruthy()
+    expect((screen.getByRole("button", { name: REVIEW_AND_CONFIRM }) as HTMLButtonElement).disabled).toBe(true)
     expect(screen.queryByTestId("step-confirm")).toBeNull()
+    expect(screen.queryByText(/unrecognized error/i)).toBeNull()
     expect(wagmiHarness.sendTransactionAsync).not.toHaveBeenCalled()
+    expect(world.methods()).not.toContain("eth_sendTransaction")
   })
 
   it("fails closed to the wrong-chain banner when the chosen wallet has no provider at confirm", async () => {
