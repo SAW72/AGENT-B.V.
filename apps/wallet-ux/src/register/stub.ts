@@ -49,6 +49,8 @@ export function createStubController(overrides: Partial<WizardController> = {}):
     walletConnected: false,
     connectPending: false,
     connectNotice: null,
+    walletChoices: [],
+    chosenWallet: null,
     chainName: null,
     switchNotice: null,
     pendingSlow: false,

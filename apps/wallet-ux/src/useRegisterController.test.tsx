@@ -69,15 +69,21 @@ const wagmiHarness = vi.hoisted(() => {
     connector: undefined,
     status: "disconnected",
   }
-  return { sendTransactionAsync, account }
+  const injectedProvider = async () => (window as Window & { ethereum?: unknown }).ethereum
+  const defaultConnectors = () => [{ id: "injected", name: "Injected", getProvider: injectedProvider }]
+  const connectors: { id: string; name: string; uid?: string; rdns?: string; getProvider: () => Promise<unknown> }[] = defaultConnectors()
+  const connectCalls: unknown[] = []
+  return { sendTransactionAsync, account, connectors, defaultConnectors, connectCalls, trackConnector: false }
 })
 
 vi.mock("wagmi", () => ({
   useAccount: () => wagmiHarness.account,
   useConnect: () => ({
-    connectors: [{ id: "injected", name: "Injected" }],
-    connectAsync: async () => {
-      const eth = (window as Window & { ethereum?: { request: (args: { method: string }) => Promise<unknown> } }).ethereum
+    connectors: wagmiHarness.connectors,
+    connectAsync: async ({ connector }: { connector: { getProvider: () => Promise<unknown> } }) => {
+      wagmiHarness.connectCalls.push(connector)
+      if (wagmiHarness.trackConnector) wagmiHarness.account.connector = connector as never
+      const eth = (await connector.getProvider()) as { request: (args: { method: string }) => Promise<unknown> } | undefined
       if (!eth) throw Object.assign(new Error("no wallet"), { code: 4001 })
       const accounts = (await eth.request({ method: "eth_requestAccounts" })) as string[]
       const chain = (await eth.request({ method: "eth_chainId" })) as string
@@ -109,6 +115,8 @@ class World {
   connectMode: "ok" | "reject" | "pending" = "ok"
   switchMode: "ok" | "reject" | "missing" = "ok"
   switchCalls = 0
+  chainThrows = false
+  provider: unknown = null
   log: RequestLog[] = []
   count = 0n
   balance = 10n ** 18n
@@ -138,7 +146,10 @@ class World {
       async request(args: { method: string; params?: unknown }) {
         world.log.push({ method: args.method, params: args.params })
         if (args.method === "eth_accounts") return [...world.accounts]
-        if (args.method === "eth_chainId") return world.chainId
+        if (args.method === "eth_chainId") {
+          if (world.chainThrows) throw new Error("chain read failed")
+          return world.chainId
+        }
         if (args.method === "eth_requestAccounts") {
           if (world.connectMode === "reject") throw codeError(4001)
           if (world.connectMode === "pending") throw codeError(-32002)
@@ -169,6 +180,7 @@ class World {
         world.listeners.get(event)?.delete(listener)
       },
     }
+    this.provider = ethereum
     ;(window as Window & { ethereum?: typeof ethereum }).ethereum = ethereum
   }
 
@@ -280,6 +292,38 @@ function switchChainIds(world: World): string[] {
   return world.log.filter((entry) => entry.method === "wallet_switchEthereumChain" || entry.method === "wallet_addEthereumChain").map((entry) => chainParam(entry.params) ?? "")
 }
 
+type FakeWallet = { request: ReturnType<typeof vi.fn>; on: ReturnType<typeof vi.fn>; removeListener: ReturnType<typeof vi.fn> }
+
+function fakeWallet(): FakeWallet {
+  return {
+    request: vi.fn(async () => {
+      throw new Error("this wallet must not be asked")
+    }),
+    on: vi.fn(),
+    removeListener: vi.fn(),
+  }
+}
+
+const PHANTOM_RDNS = "app.phantom"
+const METAMASK_RDNS = "io.metamask"
+
+/** Phantom owns window.ethereum and announces first. MetaMask answers through the World provider. */
+function phantomAndMetaMask(world: World): FakeWallet {
+  const phantom = fakeWallet()
+  ;(window as Window & { ethereum?: unknown }).ethereum = phantom
+  wagmiHarness.connectors.splice(
+    0,
+    wagmiHarness.connectors.length,
+    { id: PHANTOM_RDNS, uid: "phantom", name: "Phantom", rdns: PHANTOM_RDNS, getProvider: async () => phantom },
+    { id: METAMASK_RDNS, uid: "metamask", name: "MetaMask", rdns: METAMASK_RDNS, getProvider: async () => world.provider },
+  )
+  return phantom
+}
+
+function walletChoiceButtons(): HTMLButtonElement[] {
+  return screen.getAllByTestId("wallet-choice") as HTMLButtonElement[]
+}
+
 describe("register wizard wallet states", () => {
   let world: World
 
@@ -289,6 +333,10 @@ describe("register wizard wallet states", () => {
     wagmiHarness.account.isConnected = false
     wagmiHarness.account.chainId = undefined
     wagmiHarness.account.status = "disconnected"
+    wagmiHarness.connectors.splice(0, wagmiHarness.connectors.length, ...wagmiHarness.defaultConnectors())
+    wagmiHarness.connectCalls.length = 0
+    wagmiHarness.trackConnector = false
+    wagmiHarness.account.connector = undefined
     wagmiHarness.sendTransactionAsync.mockReset()
     wagmiHarness.sendTransactionAsync.mockImplementation(async () => HASH_A)
     sessionStorage.clear()
@@ -323,7 +371,7 @@ describe("register wizard wallet states", () => {
     render(<Harness world={world} onRegistered={vi.fn()} />)
     await openPaste()
     fireEvent.click(screen.getByRole("button", { name: CONNECT_WALLET }))
-    expect(screen.getByText(INSTALL_WALLET_HINT).textContent).toBe(INSTALL_WALLET_HINT)
+    expect((await screen.findByText(INSTALL_WALLET_HINT)).textContent).toBe(INSTALL_WALLET_HINT)
     expect(world.methods()).not.toContain("eth_requestAccounts")
   })
 
@@ -911,14 +959,15 @@ describe("register wizard wallet states", () => {
     expect(screen.queryByTestId("step-done")).toBeNull()
   })
 
-  it("falls back to window.ethereum when the connector provider cannot be loaded", async () => {
+  it("refuses the send, with no window.ethereum fallback, when the connected wallet's provider cannot be loaded", async () => {
     wagmiHarness.account.connector = { getProvider: async () => { throw new Error("not ready") } } as never
     try {
       render(<Harness world={world} onRegistered={vi.fn()} />)
       await reachConfirm()
       fireEvent.click(screen.getByRole("button", { name: CONFIRM_IN_WALLET }))
-      await waitFor(() => expect(wagmiHarness.sendTransactionAsync).toHaveBeenCalledTimes(1))
-      expect(await screen.findByTestId("step-done")).toBeTruthy()
+      await waitFor(() => expect(screen.queryByRole("button", { name: WAITING_WALLET })).toBeNull())
+      expect(wagmiHarness.sendTransactionAsync).not.toHaveBeenCalled()
+      expect(screen.queryByTestId("step-done")).toBeNull()
     } finally {
       wagmiHarness.account.connector = undefined
     }
@@ -1013,5 +1062,130 @@ describe("register wizard wallet states", () => {
     expect(screen.getByTestId("step-dry-run")).toBeTruthy()
     expect(screen.getByRole("button", { name: CHECK_AGAIN })).toBeTruthy()
     expect(screen.queryByTestId("step-confirm")).toBeNull()
+  })
+  it("lists MetaMask first and preselected, and never sends a request to Phantom", async () => {
+    const phantom = phantomAndMetaMask(world)
+    wagmiHarness.trackConnector = true
+    render(<Harness world={world} onRegistered={vi.fn()} />)
+    await openPaste()
+    const buttons = walletChoiceButtons()
+    expect(buttons.map((button) => button.textContent)).toEqual(["Connect MetaMask", "Connect Phantom"])
+    expect(buttons.map((button) => button.getAttribute("data-preselected"))).toEqual(["true", "false"])
+    expect(buttons[1]?.className).toBe("secondary")
+    fireEvent.click(buttons[0] as HTMLButtonElement)
+    await screen.findByRole("button", { name: CONTINUE })
+    expect((wagmiHarness.connectCalls[0] as { id: string }).id).toBe(METAMASK_RDNS)
+    fireEvent.click(screen.getByRole("button", { name: CONTINUE }))
+    await screen.findByTestId("provisional-id")
+    fireEvent.click(screen.getByRole("button", { name: REVIEW_AND_CONFIRM }))
+    await screen.findByTestId("step-confirm")
+    acknowledge()
+    fireEvent.click(screen.getByRole("button", { name: CONFIRM_IN_WALLET }))
+    await waitFor(() => expect(wagmiHarness.sendTransactionAsync).toHaveBeenCalledTimes(1))
+    expect(world.methods()).toEqual(expect.arrayContaining(["eth_requestAccounts", "eth_accounts", "eth_chainId"]))
+    expect(phantom.request).not.toHaveBeenCalled()
+    expect(phantom.on).not.toHaveBeenCalled()
+  })
+
+  it("sends the Base Sepolia switch to the chosen wallet, not to window.ethereum", async () => {
+    const phantom = phantomAndMetaMask(world)
+    world.chainId = BASE_MAINNET_HEX
+    render(<Harness world={world} onRegistered={vi.fn()} />)
+    await openPaste()
+    fireEvent.click(walletChoiceButtons()[0] as HTMLButtonElement)
+    await screen.findByRole("button", { name: CONTINUE })
+    fireEvent.click(screen.getByRole("button", { name: CONTINUE }))
+    fireEvent.click(await screen.findByRole("button", { name: SWITCH_TO_SEPOLIA }))
+    await screen.findByTestId("provisional-id")
+    expect(switchChainIds(world)).toEqual([SEPOLIA_HEX])
+    expect(phantom.request).not.toHaveBeenCalled()
+  })
+
+  it("aborts the open prompt on a chainChanged from the chosen wallet", async () => {
+    phantomAndMetaMask(world)
+    wagmiHarness.trackConnector = true
+    let release: (hash: Hex) => void = () => undefined
+    wagmiHarness.sendTransactionAsync.mockImplementation(() => new Promise<Hex>((resolve) => { release = resolve }))
+    render(<Harness world={world} onRegistered={vi.fn()} />)
+    await openPaste()
+    fireEvent.click(walletChoiceButtons()[0] as HTMLButtonElement)
+    await screen.findByRole("button", { name: CONTINUE })
+    fireEvent.click(screen.getByRole("button", { name: CONTINUE }))
+    await screen.findByTestId("provisional-id")
+    fireEvent.click(screen.getByRole("button", { name: REVIEW_AND_CONFIRM }))
+    await screen.findByTestId("step-confirm")
+    acknowledge()
+    fireEvent.click(screen.getByRole("button", { name: CONFIRM_IN_WALLET }))
+    await waitFor(() => expect(wagmiHarness.sendTransactionAsync).toHaveBeenCalledTimes(1))
+    world.chainId = MAINNET_HEX
+    act(() => world.emit("chainChanged", MAINNET_HEX))
+    expect(await screen.findByText(CHAIN_LEFT)).toBeTruthy()
+    await act(async () => { release(HASH_A) })
+    expect(screen.queryByTestId("step-done")).toBeNull()
+  })
+
+  it("shows every wallet with no default when MetaMask is missing, and reads nothing before a click", async () => {
+    const phantom = fakeWallet()
+    ;(window as Window & { ethereum?: unknown }).ethereum = phantom
+    wagmiHarness.connectors.splice(
+      0,
+      wagmiHarness.connectors.length,
+      { id: PHANTOM_RDNS, uid: "phantom", name: "Phantom", rdns: PHANTOM_RDNS, getProvider: async () => phantom },
+      { id: "io.rabby", uid: "rabby", name: "Rabby", rdns: "io.rabby", getProvider: async () => world.provider },
+    )
+    render(<Harness world={world} onRegistered={vi.fn()} />)
+    await openPaste()
+    const buttons = walletChoiceButtons()
+    expect(buttons.map((button) => button.textContent)).toEqual(["Connect Phantom", "Connect Rabby"])
+    expect(buttons.every((button) => button.getAttribute("data-preselected") === "false")).toBe(true)
+    expect(phantom.request).not.toHaveBeenCalled()
+    expect(world.methods()).toEqual([])
+    fireEvent.click(buttons[1] as HTMLButtonElement)
+    await screen.findByRole("button", { name: CONTINUE })
+    expect((wagmiHarness.connectCalls[0] as { id: string }).id).toBe("io.rabby")
+    expect(phantom.request).not.toHaveBeenCalled()
+  })
+
+  it("does not preselect or read through Phantom when it is the only wallet", async () => {
+    const phantom = fakeWallet()
+    wagmiHarness.connectors.splice(0, wagmiHarness.connectors.length, {
+      id: PHANTOM_RDNS,
+      uid: "phantom",
+      name: "Phantom",
+      rdns: PHANTOM_RDNS,
+      getProvider: async () => phantom,
+    })
+    render(<Harness world={world} onRegistered={vi.fn()} />)
+    await openPaste()
+    const buttons = walletChoiceButtons()
+    expect(buttons.map((button) => button.getAttribute("data-preselected"))).toEqual(["false"])
+    expect(phantom.request).not.toHaveBeenCalled()
+    expect(wagmiHarness.connectCalls).toHaveLength(0)
+  })
+
+  it("fails closed to the wrong-chain banner when the confirm chain read throws", async () => {
+    render(<Harness world={world} onRegistered={vi.fn()} />)
+    await reachConfirm()
+    world.chainThrows = true
+    fireEvent.click(screen.getByRole("button", { name: CONFIRM_IN_WALLET }))
+    expect(await screen.findByText(WRONG_CHAIN)).toBeTruthy()
+    expect(screen.getByTestId("step-dry-run")).toBeTruthy()
+    expect(screen.getByRole("button", { name: CHECK_AGAIN })).toBeTruthy()
+    expect(screen.queryByTestId("step-confirm")).toBeNull()
+    expect(wagmiHarness.sendTransactionAsync).not.toHaveBeenCalled()
+  })
+
+  it("fails closed to the wrong-chain banner when the chosen wallet has no provider at confirm", async () => {
+    render(<Harness world={world} onRegistered={vi.fn()} />)
+    await reachConfirm()
+    const chosen = wagmiHarness.connectors[0]
+    if (!chosen) throw new Error("no connector")
+    chosen.getProvider = async () => undefined
+    fireEvent.click(screen.getByRole("button", { name: CONFIRM_IN_WALLET }))
+    expect(await screen.findByText(WRONG_CHAIN)).toBeTruthy()
+    expect(screen.getByTestId("step-dry-run")).toBeTruthy()
+    expect(screen.getByRole("button", { name: CHECK_AGAIN })).toBeTruthy()
+    expect(screen.queryByTestId("step-confirm")).toBeNull()
+    expect(wagmiHarness.sendTransactionAsync).not.toHaveBeenCalled()
   })
 })

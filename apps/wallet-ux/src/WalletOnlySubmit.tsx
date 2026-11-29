@@ -35,14 +35,19 @@ type WalletRequest = (args: { method: "eth_chainId" }) => Promise<unknown>
 async function liveChainRequest(
   connector: { getProvider?: () => Promise<unknown> } | undefined,
 ): Promise<WalletRequest | null> {
-  try {
-    const provider = (await connector?.getProvider?.()) as { request?: (args: { method: string }) => Promise<unknown> } | undefined
-    if (typeof provider?.request === "function") {
-      const request = provider.request.bind(provider)
-      return (args) => request(args)
+  if (connector) {
+    // A connected wallet answers for itself. No window.ethereum fallback: another wallet can own
+    // that slot, so a missing provider refuses the send in assertLiveChain84532.
+    try {
+      const provider = (await connector.getProvider?.()) as { request?: (args: { method: string }) => Promise<unknown> } | undefined
+      if (typeof provider?.request === "function") {
+        const request = provider.request.bind(provider)
+        return (args) => request(args)
+      }
+    } catch {
+      return null
     }
-  } catch {
-    // Fall through to the injected provider when the connector is not ready.
+    return null
   }
   const eth = typeof window !== "undefined"
     ? (window as Window & { ethereum?: { request?: (args: { method: string }) => Promise<unknown> } }).ethereum

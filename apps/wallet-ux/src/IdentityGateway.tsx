@@ -3,9 +3,8 @@ import { useQuery } from "@tanstack/react-query"
 import { useAccount, useConnect, useDisconnect } from "wagmi"
 import { ActionButton, type ActionButtonState } from "./actionButton"
 import { RegisterWizard } from "./RegisterWizard"
-import { OPEN_WIZARD } from "./registerCopy"
 import type { WizardController } from "./register/types"
-import { visibleConnectors } from "./connectors"
+import { connectLabel, walletChoices } from "./connectors"
 import { ErrorNotice } from "./ErrorNotice"
 import { errorText, isZeroAddress, sameAddress, shortAddress } from "./format"
 import { resolveWalletChainId } from "./guard"
@@ -74,6 +73,7 @@ export function IdentityGateway({
 }) {
   const account = useAccount()
   const { connect, connectors, isPending: connectPending, error: connectError } = useConnect()
+  const wallets = walletChoices(connectors)
   const { disconnect } = useDisconnect()
   const connectorChainId = useConnectorChainId(account.connector, account.isConnected)
   const walletChainId = account.isConnected ? resolveWalletChainId(account.chainId, connectorChainId) : null
@@ -191,13 +191,13 @@ export function IdentityGateway({
 
   return (
     <>
+    <RegisterWizard
+      controller={registerController}
+      live={registerController == null}
+      onRegistered={showAgentInLookup}
+    />
     <section className="card identity-gateway" aria-labelledby="identity-heading" data-testid="identity-gateway">
       <h2 id="identity-heading">ERC-8004 identity</h2>
-      <p>
-        <a href="#register-wizard" data-testid="register-jump">
-          {OPEN_WIZARD}
-        </a>
-      </p>
       <p className="muted" data-testid="checked-in-browser">
         {CHECKED_IN_BROWSER}. Base Sepolia only. Reads use {PUBLIC_RPC_HOST}. The signature is not a transaction.
       </p>
@@ -252,14 +252,17 @@ export function IdentityGateway({
             Disconnect
           </button>
         ) : zeroWallet ? null : (
-          visibleConnectors(connectors).map((connector) => (
+          wallets.choices.map((connector) => (
             <button
               key={connector.uid}
               type="button"
+              className={connector === wallets.preselected ? undefined : "secondary"}
+              data-testid="identity-wallet-choice"
+              data-preselected={connector === wallets.preselected ? "true" : "false"}
               disabled={connectPending}
               onClick={() => connect({ connector })}
             >
-              {connectPending ? "Connecting…" : connector.name === "Injected" ? "Connect wallet" : `Connect ${connector.name}`}
+              {connectPending ? "Connecting…" : connectLabel(connector, "Connect wallet")}
             </button>
           ))
         )}
@@ -300,11 +303,6 @@ export function IdentityGateway({
 
       {record ? <IdentityRecordView record={record} hideParties={hideParties} /> : null}
     </section>
-    <RegisterWizard
-      controller={registerController}
-      live={registerController == null}
-      onRegistered={showAgentInLookup}
-    />
     </>
   )
 }

@@ -22,7 +22,7 @@ import {
   sizeText,
 } from "../registerCopy"
 import { KvRow, RegisterAlerts, StepActions } from "./rows"
-import type { ConnectNotice, ParsedRegistration, RegisterErrorCode, RegisterUiNotice } from "./types"
+import type { ConnectNotice, ParsedRegistration, RegisterErrorCode, RegisterUiNotice, WalletChoice } from "./types"
 
 const URI_PREVIEW = 96
 
@@ -35,6 +35,8 @@ export function CheckStep({
   walletConnected,
   connectPending,
   connectNotice,
+  walletChoices,
+  chosenWallet,
   onContinue,
   onConnect,
   onBack,
@@ -47,8 +49,10 @@ export function CheckStep({
   walletConnected: boolean
   connectPending: boolean
   connectNotice: ConnectNotice
+  walletChoices: WalletChoice[]
+  chosenWallet: string | null
   onContinue: () => void
-  onConnect: () => void
+  onConnect: (walletId?: string) => void
   onBack: () => void
 }) {
   const passed = parsed != null && errorKind == null && notice == null
@@ -83,10 +87,24 @@ export function CheckStep({
           <button type="button" disabled={!passed || connectPending} onClick={onContinue}>
             {connectPending ? CONNECTING : CONTINUE}
           </button>
-        ) : (
-          <button type="button" disabled={connectPending} onClick={onConnect}>
+        ) : walletChoices.length === 0 ? (
+          <button type="button" disabled={connectPending} onClick={() => onConnect()}>
             {connectPending ? WAITING_WALLET : CONNECT_WALLET}
           </button>
+        ) : (
+          walletChoices.map((choice) => (
+            <button
+              key={choice.id}
+              type="button"
+              className={choice.preselected ? undefined : "secondary"}
+              data-testid="wallet-choice"
+              data-preselected={choice.preselected ? "true" : "false"}
+              disabled={connectPending}
+              onClick={() => onConnect(choice.id)}
+            >
+              {connectPending && chosenWallet === choice.id ? WAITING_WALLET : choice.label}
+            </button>
+          ))
         )}
       </StepActions>
     </div>
