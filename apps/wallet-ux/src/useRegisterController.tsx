@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import { formatEther, getAddress, isAddress, isAddressEqual, keccak256, toBytes, type Address, type Hex } from "viem"
-import { useConnect } from "wagmi"
+import { useAccount, useConnect } from "wagmi"
 import { WALLET_HINT_MS } from "./actionButton"
 import { BASE_SEPOLIA_CHAIN_ID } from "./addresses"
+import { connectLabel, walletChoices, type ConnectChoice } from "./connectors"
 import type { CallPreview } from "./preview"
 import {
   Cancelled,
@@ -38,10 +39,11 @@ import type {
   SwitchNotice,
   TxStatus,
   WizardController,
+  WalletChoice,
   WizardGas,
   WizardStep,
 } from "./register/types"
-import { insufficientGas, isRegisterErrorCode, ownsAfterReplacement } from "./registerCopy"
+import { CONNECT_WALLET, insufficientGas, isRegisterErrorCode, ownsAfterReplacement } from "./registerCopy"
 import { createSepoliaClient, rpcUrlFromEnv } from "./read"
 import { WalletOnlySubmit, type WalletSubmitHandle } from "./WalletOnlySubmit"
 
@@ -107,6 +109,7 @@ type Fields = {
   walletConnected: boolean
   connectPending: boolean
   connectNotice: ConnectNotice
+  chosenWallet: string | null
   chainName: string | null
   switchNotice: SwitchNotice
   pendingSlow: boolean
@@ -161,6 +164,7 @@ function blankFields(): Fields {
     walletConnected: false,
     connectPending: false,
     connectNotice: null,
+    chosenWallet: null,
     chainName: null,
     switchNotice: null,
     pendingSlow: false,
@@ -187,11 +191,25 @@ function fieldsFrom(stored: StoredPending | null): Fields {
   }
 }
 
-function provider(): EipProvider | null {
-  if (typeof window === "undefined") return null
-  const eth = (window as Window & { ethereum?: EipProvider }).ethereum
-  if (!eth || typeof eth.request !== "function") return null
-  return eth
+type WalletConnector = ConnectChoice & { uid?: string; getProvider?: () => Promise<unknown> }
+
+function choiceId(connector: WalletConnector): string {
+  return connector.uid ?? connector.id
+}
+
+/**
+ * The chosen wallet's own provider. There is no window.ethereum fallback: another wallet
+ * (Phantom, for one) can own that slot, so a missing or broken provider reads as no wallet.
+ */
+async function providerOf(connector: WalletConnector | null): Promise<EipProvider | null> {
+  if (!connector || typeof connector.getProvider !== "function") return null
+  try {
+    const eth = (await connector.getProvider()) as EipProvider | null | undefined
+    if (!eth || typeof eth.request !== "function") return null
+    return eth
+  } catch {
+    return null
+  }
 }
 
 function numericCode(value: unknown): number | null {
@@ -327,6 +345,14 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
   const reader = readerRef.current
 
   const { connectAsync, connectors } = useConnect()
+  const accountConnector = (useAccount().connector ?? null) as WalletConnector | null
+  const wallets = walletChoices(connectors as readonly WalletConnector[])
+  const walletsRef = useRef(wallets)
+  walletsRef.current = wallets
+  const accountConnectorRef = useRef(accountConnector)
+  accountConnectorRef.current = accountConnector
+  /** Set only by a click on a wallet. Never set to Phantom without that click. */
+  const chosenConnectorRef = useRef<WalletConnector | null>(null)
   const [fields, setFields] = useState<Fields>(() => fieldsFrom(readStored()))
   const [followNonce, setFollowNonce] = useState(() => (readStored() ? 1 : 0))
   const stateRef = useRef(fields)
@@ -376,8 +402,26 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
     if (mountedRef.current) setFields(next)
   }
 
+  /**
+   * The wallet every request goes to: the one the user clicked, else the one wagmi is
+   * connected to, else MetaMask when it is present. The generic injected fallback is only
+   * used when it is the single wallet the browser exposes. Phantom is never picked here.
+   */
+  function activeConnector(): WalletConnector | null {
+    if (chosenConnectorRef.current) return chosenConnectorRef.current
+    if (accountConnectorRef.current) return accountConnectorRef.current
+    const { choices, preselected } = walletsRef.current
+    if (preselected) return preselected
+    const only = choices.length === 1 ? choices[0] : undefined
+    return only && only.id === "injected" ? only : null
+  }
+
+  async function provider(): Promise<EipProvider | null> {
+    return providerOf(activeConnector())
+  }
+
   async function fetchAccounts(): Promise<Address | null> {
-    const eth = provider()
+    const eth = await provider()
     if (!eth) return null
     try {
       const value = await eth.request({ method: "eth_accounts" })
@@ -389,13 +433,14 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
     }
   }
 
+  /** Fails closed. No provider or a failed read is null, which every caller treats as WrongChain. */
   async function fetchChain(): Promise<number | null> {
-    const eth = provider()
-    if (!eth) return chainRef.current
+    const eth = await provider()
+    if (!eth) return null
     try {
       return parseChainId(await eth.request({ method: "eth_chainId" }))
     } catch {
-      return chainRef.current
+      return null
     }
   }
 
@@ -658,13 +703,28 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
 
   useEffect(() => {
     mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      window.clearTimeout(promptTimer.current)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const activeWallet = activeConnector()
+  const activeKey = activeWallet ? choiceId(activeWallet) : ""
+
+  useEffect(() => {
     const onAccounts = (payload: unknown) => onAccountsRef.current(payload)
     const onChain = (payload: unknown) => onChainRef.current(payload)
-    const eth = provider()
-    eth?.on?.("accountsChanged", onAccounts)
-    eth?.on?.("chainChanged", onChain)
+    let eth: EipProvider | null = null
+    let stopped = false
     const gen = ++readGen.current
     void (async () => {
+      const found = await provider()
+      if (stopped) return
+      eth = found
+      eth?.on?.("accountsChanged", onAccounts)
+      eth?.on?.("chainChanged", onChain)
       const account = await fetchAccounts()
       const chainId = await fetchChain()
       if (!mountedRef.current || gen !== readGen.current) return
@@ -678,7 +738,8 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
         })
         return
       }
-      if (!account) return
+      // onConnect owns the connect state while its prompt is open.
+      if (!account || connectLock.current) return
       connectedRef.current = account
       fromRef.current = account
       connectBlock.current = false
@@ -690,14 +751,14 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
       })
     })()
     return () => {
-      mountedRef.current = false
+      stopped = true
       eth?.removeListener?.("accountsChanged", onAccounts)
       eth?.removeListener?.("chainChanged", onChain)
-      window.clearTimeout(promptTimer.current)
     }
-    // Subscription is once per mount. Handlers read the latest refs.
+    // Subscribes to the active wallet only, and moves when the user picks another one.
+    // Handlers read the latest refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [activeKey])
 
   useEffect(() => {
     if (phaseRef.current !== "sent") return
@@ -809,22 +870,36 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [followNonce])
 
-  async function onConnect() {
+  async function onConnect(walletId?: string) {
     if (connectLock.current || connectBlock.current || phaseRef.current === "sent") return
-    if (!provider()) {
-      patch({ connectNotice: "no-wallet", connectPending: false })
-      return
-    }
-    const connector = connectors[0]
+    const { choices, preselected } = walletsRef.current
+    // No wallet id means the single generic Connect wallet button. It may use MetaMask or the
+    // lone generic injected wallet, never a named wallet such as Phantom without its own click.
+    const lone = choices.length === 1 ? choices[0] : undefined
+    const connector =
+      walletId != null
+        ? choices.find((choice) => choiceId(choice) === walletId) ?? null
+        : preselected ?? (lone && lone.id === "injected" ? lone : null)
     if (!connector) {
-      patch({ connectNotice: "failed", connectPending: false })
+      patch({ connectNotice: choices.length === 0 ? "no-wallet" : "failed", connectPending: false })
       return
     }
     connectLock.current = true
+    const eth = await providerOf(connector)
+    if (!mountedRef.current) {
+      connectLock.current = false
+      return
+    }
+    if (!eth) {
+      connectLock.current = false
+      patch({ connectNotice: "no-wallet", connectPending: false })
+      return
+    }
+    chosenConnectorRef.current = connector
     readGen.current += 1
-    patch({ connectPending: true, connectNotice: null })
+    patch({ connectPending: true, connectNotice: null, chosenWallet: choiceId(connector) })
     try {
-      await connectAsync({ connector })
+      await connectAsync({ connector } as Parameters<typeof connectAsync>[0])
       const account = await fetchAccounts()
       const chainId = await fetchChain()
       if (!mountedRef.current) return
@@ -862,7 +937,7 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
 
   async function onSwitchChain() {
     if (switchLock.current || phaseRef.current !== "form") return
-    const eth = provider()
+    const eth = await provider()
     if (!eth) {
       patch({ switchNotice: "unavailable" })
       return
@@ -1184,7 +1259,7 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
     livePreviewRef.current = null
     clearStored()
     clearPromptTimer()
-    const next = { ...blankFields(), expanded: true }
+    const next = { ...blankFields(), expanded: true, chosenWallet: stateRef.current.chosenWallet }
     stateRef.current = next
     if (mountedRef.current) setFields(next)
     setFollowNonce((value) => value + 1)
@@ -1231,6 +1306,14 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
     walletConnected: fields.walletConnected,
     connectPending: fields.connectPending,
     connectNotice: fields.connectNotice,
+    walletChoices: wallets.choices.map(
+      (connector): WalletChoice => ({
+        id: choiceId(connector),
+        label: connectLabel(connector, CONNECT_WALLET),
+        preselected: connector === wallets.preselected,
+      }),
+    ),
+    chosenWallet: fields.chosenWallet,
     chainName: fields.chainName,
     switchNotice: fields.switchNotice,
     pendingSlow: fields.pendingSlow,
@@ -1259,8 +1342,8 @@ export function useRegisterController(options?: { reader?: RegisterReader; onReg
     onAcknowledge: (checked) => patch({ acknowledged: checked }),
     onSelectTab: (tab) => patch({ fileTab: tab }),
     onPaste: (text) => patch({ pasteText: text }),
-    onConnect: () => {
-      void onConnect()
+    onConnect: (walletId?: string) => {
+      void onConnect(walletId)
     },
     onSwitchChain: () => {
       void onSwitchChain()

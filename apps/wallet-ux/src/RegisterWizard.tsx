@@ -153,6 +153,8 @@ function RegisterWizardBody({
               walletConnected={view.walletConnected}
               connectPending={view.connectPending}
               connectNotice={view.connectNotice}
+              walletChoices={view.walletChoices}
+              chosenWallet={view.chosenWallet}
               onContinue={view.onDryRun}
               onConnect={view.onConnect}
               onBack={view.onBack}
