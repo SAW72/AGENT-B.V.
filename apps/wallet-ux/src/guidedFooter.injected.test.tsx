@@ -4,7 +4,7 @@ import { useState } from "react"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { parseEther, type Address, type Hex } from "viem"
+import { parseEther, type Address } from "viem"
 import { disconnect } from "wagmi/actions"
 import { useAccount, WagmiProvider } from "wagmi"
 import { ADDRESSES } from "./addresses"
@@ -18,22 +18,35 @@ import { previewCreateEscrow } from "./preview"
 import { navigate, STEP_IGNORED, useWalletRoute, walletHome } from "./routes"
 import { useConnectorChainId } from "./useWalletChain"
 import { wagmiConfig } from "./wagmi"
+import {
+  BINDING_PAYEE_BOT_ID,
+  BINDING_PAYER,
+  BINDING_PAYER_ADDRESS,
+  BINDING_PAYER_AGENT_ID,
+  BINDING_PAYER_BOT_ID,
+  BINDING_PAYEE_AGENT_ID,
+  bindingMessageFromRpc,
+  completeBindingStep,
+  installFundBindingMocks,
+} from "./binding/testKit.test"
+import { buildBindingTypedData } from "./binding/typedData"
 
-const ACCOUNT = "0x6dBe4B1c56494Ee00d6f97FFE9f853F42299D6Ac"
+const ACCOUNT = BINDING_PAYER_ADDRESS
 const PAYEE = "0x6C756dacfEcEeA12D5D39536d2eCC175f18bc5A4" as Address
-const PAYER_BOT = "0x2c2859b9e712890799696d217e9fe2eec1151822ed1b7168785b38991dc42637" as Hex
-const PAYEE_BOT = "0xc62c848cf38434b66945ed12b266365ef9390b0281b0ca6bc20ba7ab46a06d2f" as Hex
+const PAYER_BOT = BINDING_PAYER_BOT_ID
+const PAYEE_BOT = BINDING_PAYEE_BOT_ID
 const CONNECT = "Connect a wallet to continue."
 const SWITCH = "Switch your wallet to Base Sepolia to continue."
 const AMOUNT = FORM_ERRORS.valueEmpty
 const SEND_METHODS = [
   "eth_sendTransaction",
   "eth_signTransaction",
+]
+const SIGN_METHODS = [
   "personal_sign",
   "eth_sign",
   "eth_signTypedData",
   "eth_signTypedData_v3",
-  "eth_signTypedData_v4",
 ]
 
 type Wallet = {
@@ -56,7 +69,7 @@ function installProvider(initialChain: string): Wallet {
     for (const cb of listeners.get(event) ?? []) cb(...args)
   }
   const ethereum = {
-    request: async ({ method }: { method: string; params?: unknown }) => {
+    request: async ({ method, params }: { method: string; params?: unknown }) => {
       wallet.calls.push(method)
       if (method === "eth_chainId") return wallet.chainId
       if (method === "eth_accounts") return wallet.accounts.slice()
@@ -69,7 +82,12 @@ function installProvider(initialChain: string): Wallet {
         return null
       }
       if (method === "wallet_switchEthereumChain" || method === "wallet_addEthereumChain") return null
-      if (SEND_METHODS.includes(method)) {
+      if (method === "eth_signTypedData_v4") {
+        const typedJson = String(Array.isArray(params) ? params[1] : "")
+        const parsed = JSON.parse(typedJson) as { message: Record<string, string> }
+        return BINDING_PAYER.signTypedData(buildBindingTypedData(bindingMessageFromRpc(parsed.message)))
+      }
+      if (SEND_METHODS.includes(method) || SIGN_METHODS.includes(method)) {
         const rejected = new Error("rejected") as Error & { code: number }
         rejected.code = 4001
         throw rejected
@@ -251,19 +269,19 @@ function fill(label: string, value: string) {
 async function goToBots() {
   fill("Payee wallet", PAYEE)
   fireEvent.click(screen.getByRole("button", { name: "Next" }))
-  await waitFor(() => expect(screen.getByLabelText("Payer bot identifier")).toBeTruthy())
+  await waitFor(() => expect(screen.getByLabelText("From agent")).toBeTruthy())
 }
 
 async function goToAmount() {
   await goToBots()
-  fill("Payer bot identifier", PAYER_BOT)
-  fill("Payee bot identifier", PAYEE_BOT)
+  await completeBindingStep(screen)
   fireEvent.click(screen.getByRole("button", { name: "Next" }))
   await waitFor(() => expect(screen.getByLabelText("Amount in ETH")).toBeTruthy())
 }
 
 beforeEach(() => {
   stubRpc()
+  installFundBindingMocks({ payeeWallet: PAYEE, attachEthereum: false })
   window.localStorage.clear()
   window.sessionStorage.clear()
   resetMemory()
@@ -352,8 +370,8 @@ describe("guided footer with an injected connector", () => {
     renderFund()
     await connectWallet()
     await goToBots()
-    fill("Payer bot identifier", PAYER_BOT)
-    fill("Payee bot identifier", PAYEE_BOT)
+    fill("From agent", BINDING_PAYER_AGENT_ID.toString())
+    fill("To agent", BINDING_PAYEE_AGENT_ID.toString())
     await act(async () => {
       wallet.setChain("0x1", true)
     })
@@ -362,13 +380,13 @@ describe("guided footer with an injected connector", () => {
     expect(screen.queryByRole("button", { name: "Next" })).toBeNull()
     expect(screen.getByTestId("chain-probe").textContent).toBe("yes:1:1")
     expect(screen.getByTestId("step-count").textContent).toBe("Step 2 of 4")
-    expect((screen.getByLabelText("Payer bot identifier") as HTMLInputElement).value).toBe(PAYER_BOT)
-    expect((screen.getByLabelText("Payee bot identifier") as HTMLInputElement).value).toBe(PAYEE_BOT)
+    expect((screen.getByLabelText("From agent") as HTMLInputElement).value).toBe(BINDING_PAYER_AGENT_ID.toString())
+    expect((screen.getByLabelText("To agent") as HTMLInputElement).value).toBe(BINDING_PAYEE_AGENT_ID.toString())
     wallet.setChain("0x14a34", true)
     await waitFor(() => expect(screen.getByRole("button", { name: "Next" })).toBeTruthy())
     expect(reasonLine().textContent).toBe("")
     expect(reasonLine()).toBe(reason)
-    expect((screen.getByLabelText("Payer bot identifier") as HTMLInputElement).value).toBe(PAYER_BOT)
+    expect((screen.getByLabelText("From agent") as HTMLInputElement).value).toBe(BINDING_PAYER_AGENT_ID.toString())
     fireEvent.click(screen.getByRole("button", { name: "Back" }))
     expect((screen.getByLabelText("Payee wallet") as HTMLInputElement).value).toBe(PAYEE)
   })
@@ -378,7 +396,7 @@ describe("guided footer with an injected connector", () => {
     renderFund()
     await connectWallet()
     await goToBots()
-    fill("Payer bot identifier", PAYER_BOT)
+    fill("From agent", BINDING_PAYER_AGENT_ID.toString())
     await act(async () => {
       await disconnect(wagmiConfig)
     })
@@ -390,12 +408,12 @@ describe("guided footer with an injected connector", () => {
     expect(connect.getAttribute("aria-describedby")).toBe(reason.id)
     expect(screen.queryByRole("button", { name: "Next" })).toBeNull()
     expect(screen.getByTestId("step-count").textContent).toBe("Step 2 of 4")
-    expect((screen.getByLabelText("Payer bot identifier") as HTMLInputElement).value).toBe(PAYER_BOT)
+    expect((screen.getByLabelText("From agent") as HTMLInputElement).value).toBe(BINDING_PAYER_AGENT_ID.toString())
     fireEvent.click(connect)
     await waitFor(() => expect(screen.getByRole("button", { name: "Next" })).toBeTruthy())
     expect(reasonLine().textContent).toBe("")
     expect(screen.getByTestId("step-count").textContent).toBe("Step 2 of 4")
-    expect((screen.getByLabelText("Payer bot identifier") as HTMLInputElement).value).toBe(PAYER_BOT)
+    expect((screen.getByLabelText("From agent") as HTMLInputElement).value).toBe(BINDING_PAYER_AGENT_ID.toString())
     fireEvent.click(screen.getByRole("button", { name: "Back" }))
     expect((screen.getByLabelText("Payee wallet") as HTMLInputElement).value).toBe(PAYEE)
   })
@@ -695,7 +713,7 @@ describe("guided footer with an injected connector", () => {
     fill("Payee wallet", PAYEE)
     fireEvent.submit(document.getElementById("create-claim")!)
     expect(screen.getByTestId("step-count").textContent).toBe("Step 1 of 4")
-    expect(screen.queryByLabelText("Payer bot identifier")).toBeNull()
+    expect(screen.queryByLabelText("From agent")).toBeNull()
     expect(reasonLine().textContent).toBe(SWITCH)
     expect(paragraphCopies(SWITCH)).toHaveLength(1)
   })
@@ -711,7 +729,7 @@ describe("guided footer with an injected connector", () => {
 
   function expectStillOnWrongChainStep1(wallet: Wallet) {
     expect(screen.getByTestId("step-count").textContent).toBe("Step 1 of 4")
-    expect(screen.queryByLabelText("Payer bot identifier")).toBeNull()
+    expect(screen.queryByLabelText("From agent")).toBeNull()
     expect(screen.queryByTestId("review-step")).toBeNull()
     expect(screen.queryByRole("button", { name: "Next" })).toBeNull()
     expect(screen.getByTestId("journey-switch").textContent).toBe("Switch to Base Sepolia")
@@ -745,7 +763,7 @@ describe("guided footer with an injected connector", () => {
     expect(screen.getByRole("button", { name: "Next" })).toBeTruthy()
     fireEvent.click(screen.getByRole("button", { name: "Next" }))
     expect(screen.getByTestId("step-count").textContent).toBe("Step 1 of 4")
-    expect(screen.queryByLabelText("Payer bot identifier")).toBeNull()
+    expect(screen.queryByLabelText("From agent")).toBeNull()
     expect(screen.queryByTestId("review-step")).toBeNull()
     expect((screen.getByLabelText("Payee wallet") as HTMLInputElement).value).toBe(PAYEE)
     expect(wallet.calls.some((method) => SEND_METHODS.includes(method))).toBe(false)

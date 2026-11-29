@@ -5,13 +5,24 @@ import { fileURLToPath } from "node:url"
 import puppeteer from "puppeteer-core"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { createServer } from "vite"
+import { buildBindingTypedData } from "../src/binding/typedData.ts"
+import {
+  BINDING_PAYEE_ADDRESS,
+  BINDING_PAYEE_AGENT_ID,
+  BINDING_PAYER,
+  BINDING_PAYER_ADDRESS,
+  BINDING_PAYER_AGENT_ID,
+  BINDING_RELAYER_URL,
+  agentFixture,
+  bindingMessageFromRpc,
+  lookupBody,
+  verifyBody,
+} from "../src/binding/testKit.test.ts"
 
 const appRoot = join(dirname(fileURLToPath(import.meta.url)), "..")
 const VIEWPORT = { width: 390, height: 844, deviceScaleFactor: 1 }
-const ACCOUNT = "0x6dBe4B1c56494Ee00d6f97FFE9f853F42299D6Ac"
+const ACCOUNT = BINDING_PAYER_ADDRESS
 const PAYEE = "0x6C756dacfEcEeA12D5D39536d2eCC175f18bc5A4"
-const PAYER_BOT = "0x2c2859b9e712890799696d217e9fe2eec1151822ed1b7168785b38991dc42637"
-const PAYEE_BOT = "0xc62c848cf38434b66945ed12b266365ef9390b0281b0ca6bc20ba7ab46a06d2f"
 const CONNECT = "Connect a wallet to continue."
 const SWITCH = "Switch your wallet to Base Sepolia to continue."
 const AMOUNT = "Enter an amount of test ETH, such as 0.001."
@@ -105,6 +116,55 @@ async function openFund(chainId) {
     throw error
   }
   await page.setViewport(VIEWPORT)
+  await page.exposeFunction("__signBindingTypedData", async (typedJson) => {
+    const parsed = JSON.parse(String(typedJson))
+    return BINDING_PAYER.signTypedData(buildBindingTypedData(bindingMessageFromRpc(parsed.message)))
+  })
+  await page.setRequestInterception(true)
+  page.on("request", async (request) => {
+    try {
+      const url = new URL(request.url())
+      const cors = {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET,POST,OPTIONS",
+        "access-control-allow-headers": "content-type,accept",
+      }
+      if (request.method() === "OPTIONS" && url.pathname.includes("/v1/binding/")) {
+        await request.respond({ status: 204, headers: cors })
+        return
+      }
+      if (url.pathname.endsWith("/v1/binding/lookup")) {
+        const agentId = url.searchParams.get("agentId")
+        const agents = []
+        if (agentId === BINDING_PAYER_AGENT_ID.toString()) {
+          agents.push(agentFixture({ agentId: BINDING_PAYER_AGENT_ID, agentWallet: ACCOUNT }))
+        } else if (agentId === BINDING_PAYEE_AGENT_ID.toString()) {
+          agents.push(agentFixture({ agentId: BINDING_PAYEE_AGENT_ID, agentWallet: PAYEE }))
+        }
+        await request.respond({
+          status: 200,
+          contentType: "application/json",
+          headers: cors,
+          body: JSON.stringify(lookupBody(agents)),
+        })
+        return
+      }
+      if (url.pathname.endsWith("/v1/binding/verify")) {
+        const payload = JSON.parse(request.postData() || "{}")
+        const message = bindingMessageFromRpc((payload.message ?? payload))
+        await request.respond({
+          status: 200,
+          contentType: "application/json",
+          headers: cors,
+          body: JSON.stringify(verifyBody(message, ACCOUNT)),
+        })
+        return
+      }
+      await request.continue()
+    } catch {
+      await request.abort()
+    }
+  })
   await page.evaluateOnNewDocument(
     (startChain, account) => {
       try {
@@ -147,6 +207,9 @@ async function openFund(chainId) {
               emit("chainChanged", chain)
             }
             return null
+          }
+          if (method === "eth_signTypedData_v4") {
+            return window.__signBindingTypedData(String(params?.[1] ?? ""))
           }
           const unsupported = new Error("unsupported")
           unsupported.code = -32601
@@ -243,6 +306,33 @@ async function clickNext(page) {
   })
 }
 
+async function completeBinding(page) {
+  await setInput(page, "#binding-from-agent", BINDING_PAYER_AGENT_ID.toString())
+  await setInput(page, "#binding-to-agent", BINDING_PAYEE_AGENT_ID.toString())
+  await clickWhen(page, () => {
+    const button = document.querySelector("[data-testid=binding-from-lookup]")
+    if (!(button instanceof HTMLButtonElement) || button.disabled) return false
+    button.click()
+    return true
+  })
+  await clickWhen(page, () => {
+    const button = document.querySelector("[data-testid=binding-to-lookup]")
+    if (!(button instanceof HTMLButtonElement) || button.disabled) return false
+    button.click()
+    return true
+  })
+  await page.waitForFunction(() => {
+    return Boolean(document.querySelector("[data-testid=binding-from-gate]") && document.querySelector("[data-testid=binding-to-gate]"))
+  }, { timeout: 15_000 })
+  await clickWhen(page, () => {
+    const button = document.querySelector("[data-testid=binding-sign]")
+    if (!(button instanceof HTMLButtonElement) || button.disabled) return false
+    button.click()
+    return true
+  })
+  await page.waitForFunction(() => Boolean(document.querySelector("[data-testid=binding-signed]")), { timeout: 15_000 })
+}
+
 async function actionOffset(page) {
   return page.evaluate(() => {
     const footer = document.querySelector("[data-testid=guided-footer]")
@@ -310,6 +400,9 @@ describe("guided footer reasons at 390x844", () => {
     server = await createServer({
       configFile: join(appRoot, "vite.config.ts"),
       logLevel: "error",
+      define: {
+        "import.meta.env.VITE_CLAIM_RELAYER_URL": JSON.stringify(BINDING_RELAYER_URL),
+      },
       // Coverage files land while other workers run. A watching dev server
       // would full-reload this page and destroy the puppeteer context.
       server: { host: "127.0.0.1", port: 0, strictPort: false, watch: null },
@@ -530,8 +623,7 @@ describe("guided footer reasons at 390x844", () => {
       await connect(page)
       await setInput(page, "#create-payee", PAYEE)
       await clickNext(page)
-      await setInput(page, "#create-payer-bot", PAYER_BOT)
-      await setInput(page, "#create-payee-bot", PAYEE_BOT)
+      await completeBinding(page)
       await clickNext(page)
       await waitForReason(page, AMOUNT)
       expect(await reasonId(page)).toBe(before)

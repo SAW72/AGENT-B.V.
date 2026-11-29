@@ -25,10 +25,17 @@ import { PENDING_CLOCK_TEXT, PENDING_EXPIRED_TEXT, PENDING_NOT_FOUND_TEXT, PENDI
 import { FlowPreview } from "./FlowPreview"
 import { FORM_ERRORS, durationValidationMessage } from "./submit"
 import { MAX_DURATION_SECONDS } from "./preview"
+import {
+  BINDING_PAYER_ADDRESS,
+  BINDING_PAYER_AGENT_ID,
+  BINDING_PAYER_SECOND_AGENT_ID,
+  completeBindingStep,
+  installFundBindingMocks,
+} from "./binding/testKit.test"
 import { VoteScreen } from "./VoteScreen"
 import { WithdrawScreen } from "./WithdrawScreen"
 
-const ACCOUNT = "0x6dBe4B1c56494Ee00d6f97FFE9f853F42299D6Ac" as Address
+const ACCOUNT = BINDING_PAYER_ADDRESS
 const escrow = "0x3d660502D75f1e97b08c110255921b437A3C4C42" as Address
 const panel = "0x31a92f9A25396968E14d2b55B6B0BB1482ECf1Bb" as Address
 const claim = `0x${"ab".repeat(32)}` as Hex
@@ -144,8 +151,7 @@ async function fillCreate(scope: ReturnType<typeof within>) {
   fireEvent.click(scope.getByRole("button", { name: "Use my own" }))
   fireEvent.change(scope.getByLabelText("Escrow ID"), { target: { value: claim } })
   fireEvent.change(scope.getByLabelText("Payee wallet"), { target: { value: payee } })
-  fireEvent.change(scope.getByLabelText("Payer bot identifier"), { target: { value: claim } })
-  fireEvent.change(scope.getByLabelText("Payee bot identifier"), { target: { value: disputeId } })
+  await completeBindingStep(scope)
   fireEvent.change(scope.getByLabelText("Amount in ETH"), { target: { value: "0.001" } })
 }
 
@@ -168,7 +174,7 @@ beforeEach(() => {
     throw Object.assign(new Error("missing transaction"), { name: "TransactionNotFoundError" })
   }
   // A real send always has a wallet provider. The send path now refuses to run without one.
-  ;(window as Window & { ethereum?: unknown }).ethereum = { request: async () => "0x14a34" }
+  installFundBindingMocks({ payeeWallet: payee })
   receiptWatchConfig.pollMs = 15_000
   receiptWatchConfig.waitMs = 180_000
   receiptWatchConfig.unknownGraceMs = 3 * 60 * 1000
@@ -701,8 +707,7 @@ describe("phase 1 wallet forms", () => {
       const newId = (again.getByLabelText("Escrow ID") as HTMLInputElement).value
       expect(newId.toLowerCase()).not.toBe(claim)
       fireEvent.change(again.getByLabelText("Payee wallet"), { target: { value: payee } })
-      fireEvent.change(again.getByLabelText("Payer bot identifier"), { target: { value: claim } })
-      fireEvent.change(again.getByLabelText("Payee bot identifier"), { target: { value: disputeId } })
+      await completeBindingStep(again)
       fireEvent.change(again.getByLabelText("Amount in ETH"), { target: { value: "0.001" } })
       fireEvent.click(again.getByRole("button", { name: "Prepare this escrow" }))
       await waitFor(() => expect(again.getByTestId("calldata-preview")).toBeTruthy())
@@ -892,18 +897,19 @@ describe("phase 1 wallet forms", () => {
 
     fireEvent.change(create.getByLabelText("Payee wallet"), { target: { value: ACCOUNT } })
     expect(create.getByTestId("payee-self-warning").textContent).toBe(PAYEE_SELF_WARNING)
+    await completeBindingStep(create, { to: BINDING_PAYER_SECOND_AGENT_ID.toString() })
     fireEvent.click(create.getByRole("button", { name: "Prepare this escrow" }))
     await waitFor(() => expect(create.getByTestId("calldata-preview")).toBeTruthy())
 
-    fireEvent.change(create.getByLabelText("Payee bot identifier"), { target: { value: claim } })
+    await completeBindingStep(create, { from: BINDING_PAYER_AGENT_ID.toString(), to: BINDING_PAYER_AGENT_ID.toString() })
     expect(create.queryByTestId("calldata-preview")).toBeNull()
     expect(create.queryByTestId("sepolia-submit")).toBeNull()
     fireEvent.click(create.getByRole("button", { name: "Prepare this escrow" }))
     await waitFor(() => expect(create.getByRole("alert").textContent).toBe(FORM_ERRORS.sameBots))
 
-    fireEvent.change(create.getByLabelText("Payee bot identifier"), { target: { value: disputeId } })
     fireEvent.change(create.getByLabelText("Escrow ID"), { target: { value: `0X${claim.slice(2).toUpperCase()}` } })
     fireEvent.change(create.getByLabelText("Payee wallet"), { target: { value: `0X${payee.slice(2).toLowerCase()}` } })
+    await completeBindingStep(create)
     fireEvent.click(create.getByRole("button", { name: "Prepare this escrow" }))
     await waitFor(() => expect(create.getByTestId("calldata-preview")).toBeTruthy())
 

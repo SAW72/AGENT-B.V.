@@ -26,6 +26,7 @@ import {
 import { actionProgress, CONTRACT_LABELS, GAS_FEE_TEXT, BALANCE_WARN_TEXT, ANOTHER_PENDING_REASON, REFUND_ALREADY_PENDING_REASON } from "./actionProgress"
 import { BASE_SEPOLIA_CHAIN_ID } from "./addresses"
 import { isZeroBytes32, parseBytes32, randomBytes32 } from "./bytes32"
+import { BindingCard, EMPTY_BINDING_STATE, type BindingCardState } from "./binding/BindingCard"
 import { readUrlBytes32, useCarriedIds, useSyncedPrefill } from "./carriedIds"
 import { DEFAULT_DURATION_SECONDS, DURATION_PRESETS, parseWholeSeconds } from "./duration"
 import { ESCROW_UNREAD_TEXT, READING_ESCROW_TEXT, escrowStepReason, useEscrowActionGate } from "./escrowGate"
@@ -1095,6 +1096,7 @@ function firstFundProblem(
     payee: string
     payerBotId: string
     payeeBotId: string
+    bindingSigned: boolean
     value: string
     preset: number | "custom"
     customDuration: string
@@ -1111,11 +1113,12 @@ function firstFundProblem(
   if (targetStep <= 2) return null
   const payerBot = parseBytes32(fields.payerBotId)
   const payeeBot = parseBytes32(fields.payeeBotId)
-  if (!payerBot || !payeeBot) return { step: 2, message: FORM_ERRORS.createIds }
+  if (!payerBot || !payeeBot) return { step: 2, message: FORM_ERRORS.bindingRequired }
   if (isZeroBytes32(payerBot) || isZeroBytes32(payeeBot)) {
-    return { step: 2, message: "Enter bot identifiers that are not all zeros." }
+    return { step: 2, message: FORM_ERRORS.bindingRequired }
   }
   if (payerBot === payeeBot) return { step: 2, message: FORM_ERRORS.sameBots }
+  if (!fields.bindingSigned) return { step: 2, message: FORM_ERRORS.bindingRequired }
   if (targetStep <= 3) return null
   if (fields.value.trim() === "") return { step: 3, message: FORM_ERRORS.valueEmpty }
   try {
@@ -1161,6 +1164,7 @@ function CreateForm({
   const [payee, setPayee] = useState("")
   const [payerBotId, setPayerBotId] = useState("")
   const [payeeBotId, setPayeeBotId] = useState("")
+  const [binding, setBinding] = useState<BindingCardState>(EMPTY_BINDING_STATE)
   const [preset, setPreset] = useState<number | "custom">(DEFAULT_DURATION_SECONDS)
   const [customDuration, setCustomDuration] = useState("")
   const [value, setValue] = useState("")
@@ -1179,7 +1183,7 @@ function CreateForm({
     fundReady,
     guided ? flowHref("fund", 1, { escrow: escrowHex }) : null,
   )
-  const fundFields = { escrowId, payee, payerBotId, payeeBotId, value, preset, customDuration }
+  const fundFields = { escrowId, payee, payerBotId, payeeBotId, bindingSigned: binding.ready, value, preset, customDuration }
   const problem = guided && guided.step > 1 ? firstFundProblem(guided.step, fundFields) : null
   // Highest step this visit asked for. The URL is rewritten down to the first
   // invalid step, so the banner has to keep asking about the original step.
@@ -1254,23 +1258,13 @@ function CreateForm({
       const id = parseBytes32(escrowId)
       const payerBot = parseBytes32(payerBotId)
       const payeeBot = parseBytes32(payeeBotId)
-      if (!id || !payerBot || !payeeBot) {
+      if (!id) {
         session.publish(FORM_ERRORS.createIds, null)
         onActivate("create")
         return false
       }
       if (isZeroBytes32(id)) {
         session.publish(FORM_ERRORS.zeroEscrowId, null)
-        onActivate("create")
-        return false
-      }
-      if (isZeroBytes32(payerBot) || isZeroBytes32(payeeBot)) {
-        session.publish("Enter bot identifiers that are not all zeros.", null)
-        onActivate("create")
-        return false
-      }
-      if (payerBot.toLowerCase() === payeeBot.toLowerCase()) {
-        session.publish(FORM_ERRORS.sameBots, null)
         onActivate("create")
         return false
       }
@@ -1287,6 +1281,16 @@ function CreateForm({
       }
       if (isZeroAddress(payeeParsed)) {
         session.publish(FORM_ERRORS.payeeZero, null)
+        onActivate("create")
+        return false
+      }
+      if (!binding.ready || !payerBot || !payeeBot || isZeroBytes32(payerBot) || isZeroBytes32(payeeBot)) {
+        session.publish(FORM_ERRORS.bindingRequired, null)
+        onActivate("create")
+        return false
+      }
+      if (payerBot.toLowerCase() === payeeBot.toLowerCase()) {
+        session.publish(FORM_ERRORS.sameBots, null)
         onActivate("create")
         return false
       }
@@ -1368,12 +1372,8 @@ function CreateForm({
     if (step === 2) {
       const payerBot = parseBytes32(payerBotId)
       const payeeBot = parseBytes32(payeeBotId)
-      if (!payerBot || !payeeBot) {
-        session.publish(FORM_ERRORS.createIds, null)
-        return
-      }
-      if (isZeroBytes32(payerBot) || isZeroBytes32(payeeBot)) {
-        session.publish("Enter bot identifiers that are not all zeros.", null)
+      if (!binding.ready || !payerBot || !payeeBot || isZeroBytes32(payerBot) || isZeroBytes32(payeeBot)) {
+        session.publish(FORM_ERRORS.bindingRequired, null)
         return
       }
       if (payerBot.toLowerCase() === payeeBot.toLowerCase()) {
@@ -1451,20 +1451,25 @@ function CreateForm({
           </>
         ) : null}
         {show(2) ? (
-          <>
-        <Field
-          id="create-payer-bot"
-          label="Payer bot identifier"
-          value={payerBotId}
-          onChange={(next) => edit(() => setPayerBotId(next))}
-        />
-        <Field
-          id="create-payee-bot"
-          label="Payee bot identifier"
-          value={payeeBotId}
-          onChange={(next) => edit(() => setPayeeBotId(next))}
-        />
-          </>
+          <BindingCard
+            payeeWallet={payee}
+            relayerUrl={relayerConfigFromEnv({ VITE_CLAIM_RELAYER_URL: import.meta.env.VITE_CLAIM_RELAYER_URL }).url}
+            onChange={(next) => {
+              if (
+                next.payer?.botId === (binding.payer?.botId ?? undefined) &&
+                next.payee?.botId === (binding.payee?.botId ?? undefined) &&
+                next.signature === binding.signature &&
+                next.ready === binding.ready
+              ) {
+                return
+              }
+              edit(() => {
+                setBinding(next)
+                setPayerBotId(next.payer?.botId ?? "")
+                setPayeeBotId(next.payee?.botId ?? "")
+              })
+            }}
+          />
         ) : null}
         {show(3) ? (
           <>

@@ -54,3 +54,36 @@ export {
   type WalletMatchGateInput,
   type WalletMatchGateResult,
 } from "./walletMatch"
+
+export {
+  BindingRequestError,
+  bindingLookupUrl,
+  bindingRoot,
+  bindingVerifyUrl,
+  lookupBindingAgents,
+  parseAgentQuery,
+  parseLookupResponse,
+  parseVerifyResponse,
+  verifyBindingOnWorker,
+  type BindingAgentRecord,
+  type BindingLookupResult,
+  type BindingVerifyResult,
+  type BindingVaultHashes,
+} from "./client"
+export {
+  ADVANCED_VAULT_HASHES_LABEL,
+  BindingCard,
+  BINDING_WORKER_NOTE,
+  EMPTY_BINDING_STATE,
+  LOOKUP_HINT,
+  SIGN_BINDING_LABEL,
+  type BindingCardState,
+} from "./BindingCard"
+export {
+  BINDING_SIGNATURE_TTL_SECONDS,
+  bindingMessageWindow,
+  bindingRpcBody,
+  requestBindingSignature,
+  type Eip1193Provider,
+} from "./signBinding"
+

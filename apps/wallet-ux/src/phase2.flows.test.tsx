@@ -47,8 +47,15 @@ import {
   WITHDRAW_READING_TEXT,
 } from "./walletCopy"
 import { FLOW_STEP_LABELS as WALKTHROUGH_STEP_LABELS, CONNECT_NOTE, TEST_ETH_NOTE, WRONG_NETWORK_NOTE } from "./walkthrough"
+import {
+  BINDING_PAYEE_BOT_ID,
+  BINDING_PAYER_ADDRESS,
+  BINDING_PAYER_BOT_ID,
+  completeBindingStep,
+  installFundBindingMocks,
+} from "./binding/testKit.test"
 
-const ACCOUNT = "0x6dBe4B1c56494Ee00d6f97FFE9f853F42299D6Ac" as Address
+const ACCOUNT = BINDING_PAYER_ADDRESS
 const escrow = "0x3d660502D75f1e97b08c110255921b437A3C4C42" as Address
 const panel = "0x31a92f9A25396968E14d2b55B6B0BB1482ECf1Bb" as Address
 const payee = "0x6C756dacfEcEeA12D5D39536d2eCC175f18bc5A4" as Address
@@ -58,7 +65,7 @@ const ZERO = "0x0000000000000000000000000000000000000000" as Address
 
 const PINNED = {
   createEscrow:
-    "0x6acad9caabababababababababababababababababababababababababababababababab0000000000000000000000006c756dacfeceea12d5d39536d2ecc175f18bc5a4ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0000000000000000000000000000000000000000000000000000000000015180",
+    "0x6acad9caabababababababababababababababababababababababababababababababab0000000000000000000000006c756dacfeceea12d5d39536d2ecc175f18bc5a40bf6ee34a7f5bd619fd4a96621adf4f0595591432f72d036530fe6cfcb854330f4ecf6d44435fdcbf54c052b9d27cd21027232608b22b944358baae7a7d3609f0000000000000000000000000000000000000000000000000000000000015180",
   release: "0x67d42a8babababababababababababababababababababababababababababababababab",
   refund: "0x7249fbb6abababababababababababababababababababababababababababababababab",
   dispute:
@@ -190,6 +197,7 @@ function calldataOf(scope: HTMLElement): string {
 }
 
 beforeEach(() => {
+  installFundBindingMocks({ payeeWallet: payee })
   world.arbitrator = true
   world.voted = false
   world.state = 0
@@ -316,8 +324,7 @@ describe("phase 2 guided flows", () => {
     fireEvent.change(screen.getByLabelText("Escrow ID"), { target: { value: id } })
     fireEvent.change(screen.getByLabelText("Payee wallet"), { target: { value: payee } })
     fireEvent.click(screen.getByRole("button", { name: "Next" }))
-    fireEvent.change(screen.getByLabelText("Payer bot identifier"), { target: { value: id } })
-    fireEvent.change(screen.getByLabelText("Payee bot identifier"), { target: { value: disputeId } })
+    await completeBindingStep(screen)
     fireEvent.click(screen.getByRole("button", { name: "Next" }))
     fireEvent.change(screen.getByLabelText("Amount in ETH"), { target: { value: "0.001" } })
     const ethNote = screen.getByTestId("test-eth-note")
@@ -350,8 +357,8 @@ describe("phase 2 guided flows", () => {
       escrow,
       escrowId: id,
       payee,
-      payerBotId: id,
-      payeeBotId: disputeId,
+      payerBotId: BINDING_PAYER_BOT_ID,
+      payeeBotId: BINDING_PAYEE_BOT_ID,
       durationSeconds: 86400n,
       valueWei: 10n ** 15n,
     })
@@ -866,8 +873,7 @@ describe("phase 2 guided flows", () => {
     fireEvent.change(screen.getByLabelText("Escrow ID"), { target: { value: id } })
     fireEvent.change(screen.getByLabelText("Payee wallet"), { target: { value: payee } })
     fireEvent.click(screen.getByRole("button", { name: "Next" }))
-    fireEvent.change(screen.getByLabelText("Payer bot identifier"), { target: { value: id } })
-    fireEvent.change(screen.getByLabelText("Payee bot identifier"), { target: { value: disputeId } })
+    await completeBindingStep(screen)
     fireEvent.click(screen.getByRole("button", { name: "Next" }))
     fireEvent.change(screen.getByLabelText("Amount in ETH"), { target: { value: "0.001" } })
     fireEvent.click(screen.getByRole("button", { name: "Next" }))
@@ -881,8 +887,7 @@ describe("phase 2 guided flows", () => {
     fireEvent.change(screen.getByLabelText("Escrow ID"), { target: { value: other } })
     fireEvent.change(screen.getByLabelText("Payee wallet"), { target: { value: payee } })
     fireEvent.click(screen.getByRole("button", { name: "Next" }))
-    fireEvent.change(screen.getByLabelText("Payer bot identifier"), { target: { value: id } })
-    fireEvent.change(screen.getByLabelText("Payee bot identifier"), { target: { value: disputeId } })
+    await completeBindingStep(screen)
     fireEvent.click(screen.getByRole("button", { name: "Next" }))
     fireEvent.click(screen.getByRole("button", { name: "Next" }))
     const fundB = await waitFor(() => screen.getByTestId("review-step"))

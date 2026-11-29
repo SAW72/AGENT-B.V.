@@ -116,6 +116,7 @@ export function previewCardCopy(functionName: string, relayerConfigured: boolean
 
 export const FORM_ERRORS = {
   createIds: "Enter the Escrow ID and both bot identifiers before funding an escrow.",
+  bindingRequired: "Look up both agents and sign the From-agent binding before funding an escrow.",
   payee: "Enter the payee wallet address.",
   payeeChecksum: "This address has a checksum error. Paste it again exactly, or use all lowercase.",
   payeeZero: "Enter a payee wallet that is not the zero address.",
