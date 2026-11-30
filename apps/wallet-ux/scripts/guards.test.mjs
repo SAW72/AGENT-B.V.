@@ -1235,6 +1235,204 @@ describe("guard-escrow-addresses", () => {
     expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
   })
 
+  it("fails when a retiredEscrows array sits after an identifier-dot-quoted regex after if(1) (X1)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(1)/a."/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after a backslash-quoted regex after an identifier after if(1) (X2)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(1)/a\\"/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after a comma-quoted regex after an identifier after if(1) (X3)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(1)/a,"/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after an equals-quoted regex after an identifier after if(1) (X4)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(1)/a="/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after a bang-quoted regex after an identifier after if(1) (X5)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(1)/a!"/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after an identifier-dot-quoted regex after a block (X6)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\n{}/a."/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after an identifier-dot-quoted regex after function qf8 (X7)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nfunction qf8(){}/a."/;var k1={retiredEscrows:["${unknown}"]};var e1="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after an identifier-dot-quoted regex after while(1) (X8)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nwhile(1)/a."/;var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after a unary-minus identifier-dot-quoted regex (X9)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nvar z9=-/a."/.lastIndex;var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after an identifier-dot-quoted regex after do (X10)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\ndo/a."/.test("");while(0);var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after an identifier-dot-quoted regex after if(a) (X11)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(a)/a."/;var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when retiredEscrows.push sits after an identifier-dot-quoted regex after if(1) (X12)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nvar qz8=\`${unknown}\`;if(1)/a."/.test("");EM.retiredEscrows.push(qz8);var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/assignment or method call/)
+  })
+
+  it("fails when retiredEscrows is assigned after an identifier-dot-quoted regex after if(1) (X13)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(1)/a."/.test("");EM.retiredEscrows=["${unknown}"];var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/assignment or method call/)
+  })
+
+  it("fails when a retiredEscrows identifier sits after an identifier-dot-quoted regex after if(1) (X14)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nvar qy8=["${unknown}"];if(1)/a."/.test("");var k9={retiredEscrows:qy8};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/not a literal array/)
+  })
+
+  it("fails when a single-quoted retiredEscrows array sits after an identifier-dot-quoted regex after if(1) (X15)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(1)/a.'/.test('');var k9={retiredEscrows:['${unknown}']};var e9='';\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after a backtick-quoted regex after an identifier after if(1) (X16)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(1)/a.\`/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after an underscore-dot-quoted regex after if(1) (X17)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(1)/_."/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after a dollar-dot-quoted regex after if(1) (X18)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(1)/$."/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after a q-dot-quoted regex after if(1) (X19)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(1)/q."/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after a double-backslash-quoted regex after an identifier after if(1) (X20)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(1)/a\\\\"/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after a character-class identifier-quoted regex after if(1) (X21)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(1)/a[."]/;var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after a closing-class identifier-quoted regex after if(1) (X22)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nif(1)/a]."/;var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
   it("fails when retiredEscrows is assigned inside a template interpolation", () => {
     const expected = allowlistedRetiredCount(RETIRED_ESCROW)
     const directory = mutateBundle(
