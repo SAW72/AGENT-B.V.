@@ -13,7 +13,7 @@ export const PHRASES = [
   "Submit the refund request through the refund service, or send it from your wallet.",
 ]
 
-const ADDRESS_RE = /0[xX][0-9a-fA-F]{40}/g
+const ADDRESS_RE = /0[xX][0-9a-fA-F]{40}(?![0-9a-fA-F])/g
 
 export class GuardError extends Error {
   constructor(message) {
@@ -72,13 +72,20 @@ export function assertPhase1Binding(book) {
   return book
 }
 
-export function loadPhase1Binding(url = PHASE1_BINDING_URL) {
+function defaultPhase1BindingUrl() {
+  const override = process.env.AGENT_BV_PHASE1_BINDING
+  if (typeof override === "string" && override.length > 0) return override
+  return PHASE1_BINDING_URL
+}
+
+export function loadPhase1Binding(url = defaultPhase1BindingUrl()) {
   let book
   try {
     book = JSON.parse(readFileSync(url, "utf8"))
   } catch (error) {
     fail(`phase1-binding could not be read or parsed: ${error.message}`)
   }
+  if (!book || typeof book !== "object") fail("phase1-binding could not be read or parsed: not an object.")
   return assertPhase1Binding(book)
 }
 
@@ -186,9 +193,7 @@ export function phase1BindingOccurrences(address, book = PHASE1_BINDING) {
   return { count, paths: hits.map((hit) => `${hit.path} (${hit.count})`) }
 }
 
-function constantsRetiredOccurrences(address) {
-  const retiredLower = address.toLowerCase()
-  const text = readFileSync(new URL("../src/binding/constants.ts", import.meta.url), "utf8")
+export function assertConstantsRetiredSource(text) {
   const block = text.match(/const PINNED_RETIRED_ESCROWS = \[[\s\S]*?\] as const/)
   if (!block || block.index === undefined) fail("src/binding/constants.ts has no PINNED_RETIRED_ESCROWS list.")
   const allowedRetired = new Set(RETIRED_ESCROWS.map((value) => normalizeAddress(value)))
@@ -201,6 +206,13 @@ function constantsRetiredOccurrences(address) {
       fail(`src/binding/constants.ts PINNED_RETIRED_ESCROWS contains unknown escrow ${found}.`)
     }
   }
+  return block
+}
+
+function constantsRetiredOccurrences(address) {
+  const retiredLower = address.toLowerCase()
+  const text = readFileSync(new URL("../src/binding/constants.ts", import.meta.url), "utf8")
+  const block = assertConstantsRetiredSource(text)
   const start = block.index
   const end = start + block[0].length
   let from = 0
@@ -389,43 +401,126 @@ function assertBundleLivePins(text, target) {
   }
 }
 
+function assertStrictQuotedAddressArray(body, label, allowedRetired) {
+  if (typeof body !== "string" || body[0] !== "[" || body[body.length - 1] !== "]") {
+    fail(`${label} is not a closed array.`)
+  }
+  const inner = body.slice(1, -1)
+  const item = /(['"`])(0[xX][0-9a-fA-F]{40})(?![0-9a-fA-F])\1/y
+  let pos = 0
+  const skipWs = () => {
+    while (pos < inner.length && /\s/.test(inner[pos])) pos += 1
+  }
+  skipWs()
+  if (pos >= inner.length) {
+    fail(`${label} must contain only quoted 0x-addresses, commas and whitespace.`)
+  }
+  while (pos < inner.length) {
+    item.lastIndex = pos
+    const matched = item.exec(inner)
+    if (!matched || matched.index !== pos) {
+      fail(`${label} must contain only quoted 0x-addresses, commas and whitespace.`)
+    }
+    pos = item.lastIndex
+    skipWs()
+    if (pos >= inner.length) break
+    if (inner[pos] !== ",") {
+      fail(`${label} must contain only quoted 0x-addresses, commas and whitespace.`)
+    }
+    pos += 1
+    skipWs()
+    if (pos >= inner.length) break
+  }
+  assertRetiredAddressList(body, label, allowedRetired)
+}
+
+function assertNoArrayTailExpression(text, end, label) {
+  let i = end
+  while (i < text.length && /\s/.test(text[i])) i += 1
+  if (i < text.length && text[i] === ".") {
+    fail(`${label} is followed by a method or property expression.`)
+  }
+}
+
+function requireLiteralAddressArray(text, afterKey, label, allowedRetired) {
+  let i = afterKey
+  while (i < text.length && /\s/.test(text[i])) i += 1
+  if (text[i] !== "[") {
+    fail(`${label} is not a literal array.`)
+  }
+  const body = extractBalancedArray(text, i)
+  if (!body) fail(`${label} is unclosed or unparseable.`)
+  assertStrictQuotedAddressArray(body, label, allowedRetired)
+  assertNoArrayTailExpression(text, i + body.length, label)
+}
+
+function scanRetiredEscrowsKeys(source, label, allowedRetired) {
+  const key = /(['"`]?)retiredEscrows\1\s*:/g
+  for (const match of source.matchAll(key)) {
+    requireLiteralAddressArray(source, match.index + match[0].length, label, allowedRetired)
+  }
+  const computed = /\[\s*(['"`])retiredEscrows\1\s*\]\s*:/g
+  for (const match of source.matchAll(computed)) {
+    requireLiteralAddressArray(source, match.index + match[0].length, `${label} computed key`, allowedRetired)
+  }
+}
+
 function assertBundleRetiredShapes(text, target, allowedRetired) {
   if (!/retiredEscrows\s*:\s*\[/.test(text)) {
     fail(`${target} has no plain retiredEscrows:[ array.`)
   }
 
-  const key = /(['"`]?)retiredEscrows\1\s*:/g
-  for (const match of text.matchAll(key)) {
-    let i = match.index + match[0].length
-    while (i < text.length && /\s/.test(text[i])) i += 1
-    if (text[i] !== "[") continue
-    const body = extractBalancedArray(text, i)
-    if (!body) continue
-    assertRetiredAddressList(body, `${target} retiredEscrows`, allowedRetired)
+  scanRetiredEscrowsKeys(text, `${target} retiredEscrows`, allowedRetired)
+  const unescaped = text.replace(/\\(['"`])/g, "$1")
+  if (unescaped !== text) {
+    scanRetiredEscrowsKeys(unescaped, `${target} escaped retiredEscrows`, allowedRetired)
   }
 
   for (const match of text.matchAll(/PINNED_RETIRED_ESCROWS\s*=\s*\[/g)) {
     const open = match.index + match[0].length - 1
     const body = extractBalancedArray(text, open)
-    if (!body) continue
-    assertRetiredAddressList(body, `${target} PINNED_RETIRED_ESCROWS`, allowedRetired)
+    if (!body) fail(`${target} PINNED_RETIRED_ESCROWS is unclosed or unparseable.`)
+    assertStrictQuotedAddressArray(body, `${target} PINNED_RETIRED_ESCROWS`, allowedRetired)
+    assertNoArrayTailExpression(text, open + body.length, `${target} PINNED_RETIRED_ESCROWS`)
   }
 
-  // Scan non-nested array literals. A full JS-aware walk misses later arrays once
-  // it hits a regex character class (common in the production bundle).
-  for (const match of text.matchAll(/\[[^\[\]]*\]/g)) {
-    const body = match[0]
+  const quotedStart = /\[(\s*)(['"`])0[xX][0-9a-fA-F]{40}(?![0-9a-fA-F])\2/g
+  for (const match of text.matchAll(quotedStart)) {
+    const open = match.index
+    const body = extractBalancedArray(text, open)
+    if (!body) fail(`${target} has an unclosed address array.`)
     const found = extractAddresses(body)
-    if (found.some((address) => allowedRetired.has(normalizeAddress(address)))) {
-      assertRetiredAddressList(body, `${target} retired-address array`, allowedRetired)
+    if (!found.some((address) => allowedRetired.has(normalizeAddress(address)))) continue
+    assertStrictQuotedAddressArray(body, `${target} retired-address array`, allowedRetired)
+    assertNoArrayTailExpression(text, open + body.length, `${target} retired-address array`)
+    const prefix = text.slice(Math.max(0, open - 120), open)
+    const pinned = prefix.match(
+      /=\s*(['"`])(0[xX][0-9a-fA-F]{40})(?![0-9a-fA-F])\1\s*,\s*[A-Za-z_$][\w$]*\s*=\s*$/,
+    )
+    if (pinned && normalizeAddress(pinned[2]) !== normalizeAddress(LIVE_ESCROW)) {
+      fail(`${target} minified PINNED_ESCROW is ${pinned[2]}, not the live escrow ${LIVE_ESCROW}.`)
+    }
+  }
+
+  for (const match of text.matchAll(/PINNED_ESCROW\s*=\s*(['"`])(0[xX][0-9a-fA-F]{40})(?![0-9a-fA-F])\1/g)) {
+    if (normalizeAddress(match[2]) !== normalizeAddress(LIVE_ESCROW)) {
+      fail(`${target} PINNED_ESCROW is ${match[2]}, not the live escrow ${LIVE_ESCROW}.`)
     }
   }
 
   for (const match of text.matchAll(/JSON\.parse\(\s*(['"`])([\s\S]*?)\1\s*\)/g)) {
     const raw = match[2]
     if (!/retiredEscrows/i.test(raw)) continue
-    const unescaped = raw.replace(/\\(['"\\])/g, "$1")
-    assertRetiredAddressList(unescaped, `${target} JSON.parse retiredEscrows`, allowedRetired)
+    const jsonText = raw.replace(/\\(['"\\])/g, "$1")
+    const key = /(['"`]?)retiredEscrows\1\s*:/g
+    let foundKey = false
+    for (const km of jsonText.matchAll(key)) {
+      foundKey = true
+      requireLiteralAddressArray(jsonText, km.index + km[0].length, `${target} JSON.parse retiredEscrows`, allowedRetired)
+    }
+    if (!foundKey) {
+      fail(`${target} JSON.parse string names retiredEscrows but has no array.`)
+    }
   }
 }
 
