@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url"
 // Cutover: this pin, the wallet book, the relayer book, and the superseded entries
 // for both retired escrows change together at the redeploy.
 export const LIVE_ESCROW = "0x3d660502D75f1e97b08c110255921b437A3C4C42"
+export const IDENTITY_REGISTRY = "0x8004A818BFB912233c491871b3d84c89A494BD9e"
 // Retired addresses are loaded below from config/phase1-binding.base-sepolia.json
 // after fail() is defined, so this file does not keep a second copy of that list.
 export const PHRASES = [
@@ -53,6 +54,12 @@ export function assertPhase1Binding(book) {
   if (typeof verifying !== "string" || verifying.toLowerCase() !== LIVE_ESCROW.toLowerCase()) {
     fail(`phase1-binding eip712.verifyingContract must be the live escrow ${LIVE_ESCROW}.`)
   }
+  if (
+    typeof book.identityRegistry !== "string" ||
+    book.identityRegistry.toLowerCase() !== IDENTITY_REGISTRY.toLowerCase()
+  ) {
+    fail(`phase1-binding identityRegistry must be the Identity Registry ${IDENTITY_REGISTRY}.`)
+  }
   const retired = book.retiredEscrows
   if (!Array.isArray(retired) || retired.length !== 2) {
     fail("phase1-binding retiredEscrows must list exactly the two retired escrows.")
@@ -72,13 +79,7 @@ export function assertPhase1Binding(book) {
   return book
 }
 
-function defaultPhase1BindingUrl() {
-  const override = process.env.AGENT_BV_PHASE1_BINDING
-  if (typeof override === "string" && override.length > 0) return override
-  return PHASE1_BINDING_URL
-}
-
-export function loadPhase1Binding(url = defaultPhase1BindingUrl()) {
+export function loadPhase1Binding(url = PHASE1_BINDING_URL) {
   let book
   try {
     book = JSON.parse(readFileSync(url, "utf8"))
@@ -105,7 +106,6 @@ const PHASE1_BINDING = loadPhase1BindingOrExit()
 export const RETIRED_ESCROWS = PHASE1_BINDING.retiredEscrows
 export const RETIRED_ESCROW = RETIRED_ESCROWS[0]
 export const RETIRED_ESCROW_ESC_M1 = RETIRED_ESCROWS[1]
-export const IDENTITY_REGISTRY = PHASE1_BINDING.identityRegistry
 
 function countAddress(text, address) {
   const matches = text.match(new RegExp(address.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"))
@@ -345,7 +345,7 @@ function assertRetiredAddressList(snippet, label, allowedRetired) {
 
 function* keyAddressPairs(text, key) {
   const pattern = new RegExp(
-    `(['"\`]?)${key}\\1\\s*:\\s*(?:(['"\`])(0[xX][0-9a-fA-F]{40})\\2|(0[xX][0-9a-fA-F]{40}))`,
+    `(['"\`]?)${key}\\1\\s*:\\s*(?:(['"\`])(0[xX][0-9a-fA-F]{40})(?![0-9a-fA-F])\\2|(0[xX][0-9a-fA-F]{40})(?![0-9a-fA-F]))`,
     "g",
   )
   for (const match of text.matchAll(pattern)) {
@@ -382,7 +382,7 @@ function assertBundleLivePins(text, target) {
       if (normalizeAddress(hit.address) !== normalizeAddress(LIVE_ESCROW)) {
         fail(`${target} AgentBVBinding verifyingContract is ${hit.address}, not the live escrow ${LIVE_ESCROW}.`)
       }
-    } else if (isChallenge && IDENTITY_REGISTRY) {
+    } else if (isChallenge) {
       if (normalizeAddress(hit.address) !== normalizeAddress(IDENTITY_REGISTRY)) {
         fail(
           `${target} ERC-8004 challenge verifyingContract is ${hit.address}, not the Identity Registry.`,
@@ -490,7 +490,14 @@ function assertBundleRetiredShapes(text, target, allowedRetired) {
     const body = extractBalancedArray(text, open)
     if (!body) fail(`${target} has an unclosed address array.`)
     const found = extractAddresses(body)
-    if (!found.some((address) => allowedRetired.has(normalizeAddress(address)))) continue
+    if (
+      !found.some(
+        (address) =>
+          allowedRetired.has(normalizeAddress(address)) || normalizeAddress(address) === normalizeAddress(LIVE_ESCROW),
+      )
+    ) {
+      continue
+    }
     assertStrictQuotedAddressArray(body, `${target} retired-address array`, allowedRetired)
     assertNoArrayTailExpression(text, open + body.length, `${target} retired-address array`)
     const prefix = text.slice(Math.max(0, open - 120), open)
@@ -500,6 +507,21 @@ function assertBundleRetiredShapes(text, target, allowedRetired) {
     if (pinned && normalizeAddress(pinned[2]) !== normalizeAddress(LIVE_ESCROW)) {
       fail(`${target} minified PINNED_ESCROW is ${pinned[2]}, not the live escrow ${LIVE_ESCROW}.`)
     }
+  }
+
+
+  // Backstop: any non-nested array that contains a retired or live address,
+  // including arrays whose first element is not a quoted address.
+  const liveLower = normalizeAddress(LIVE_ESCROW)
+  for (const match of text.matchAll(/\[[^\[\]]*\]/g)) {
+    const body = match[0]
+    const found = extractAddresses(body)
+    const hasRetiredOrLive = found.some(
+      (address) => allowedRetired.has(normalizeAddress(address)) || normalizeAddress(address) === liveLower,
+    )
+    if (!hasRetiredOrLive) continue
+    assertStrictQuotedAddressArray(body, `${target} retired-address array`, allowedRetired)
+    assertNoArrayTailExpression(text, match.index + body.length, `${target} retired-address array`)
   }
 
   for (const match of text.matchAll(/PINNED_ESCROW\s*=\s*(['"`])(0[xX][0-9a-fA-F]{40})(?![0-9a-fA-F])\1/g)) {
@@ -558,8 +580,33 @@ export function assertBundle(target, expectedRetired, extraRetired = undefined) 
   )
 }
 
+function isVitest() {
+  return process.env.VITEST === "true" || process.env.VITEST === "1"
+}
+
+function takePhase1BindingFlag(argv) {
+  const targets = []
+  let path = null
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === "--phase1-binding") {
+      const next = argv[i + 1]
+      if (!next || next.startsWith("-")) fail("--phase1-binding requires a path.")
+      path = next
+      i += 1
+      continue
+    }
+    targets.push(argv[i])
+  }
+  return { path, targets }
+}
+
 function runCli(addresses, fallbackPin, superseded) {
   try {
+    const parsed = takePhase1BindingFlag(process.argv.slice(2))
+    if (parsed.path) {
+      if (!isVitest()) fail("the --phase1-binding flag is test-only.")
+      loadPhase1Binding(parsed.path)
+    }
     assertConfiguredEscrow(addresses, fallbackPin, superseded)
     const expected = {}
     for (const address of RETIRED_ESCROWS) {
@@ -586,7 +633,7 @@ function runCli(addresses, fallbackPin, superseded) {
       "The top-level book notes sentence also names the retired escrows, so the bundle count is not blocked-list literals alone.",
     )
     const extra = { [RETIRED_ESCROW_ESC_M1]: expected[RETIRED_ESCROW_ESC_M1] }
-    for (const target of process.argv.slice(2)) assertBundle(target, expected[RETIRED_ESCROW], extra)
+    for (const target of parsed.targets) assertBundle(target, expected[RETIRED_ESCROW], extra)
   } catch (error) {
     if (error instanceof GuardError) {
       console.error(`Escrow address guard failed: ${error.message}`)

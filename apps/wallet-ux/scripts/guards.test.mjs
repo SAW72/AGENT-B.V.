@@ -9,6 +9,7 @@ import {
   assertConfiguredEscrow,
   assertConstantsRetiredSource,
   assertPhase1Binding,
+  loadPhase1Binding,
   phase1BindingOccurrences,
   GuardError,
   allowlistedRetiredCount,
@@ -559,14 +560,114 @@ describe("guard-escrow-addresses", () => {
     expect(() => assertConstantsRetiredSource(mutated)).toThrow(/lists the live escrow inside PINNED_RETIRED_ESCROWS/)
   })
 
-  it("prints the guard message when the CLI cannot load a bad phase1-binding file", () => {
+  it("fails when a minified retired-address array starts with a number before retired and unknown addresses", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(
+        `NM=[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+        `NM=[0,"${RETIRED_ESCROW}","${RETIRED_ESCROW_ESC_M1}","${unknown}"]`,
+      ),
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/only quoted 0x-addresses, commas and whitespace/)
+  })
+
+  it("fails when a minified retired-address array starts with an identifier before retired and unknown addresses", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(
+        `NM=[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+        `NM=[a,"${RETIRED_ESCROW}","${RETIRED_ESCROW_ESC_M1}","${unknown}"]`,
+      ),
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/only quoted 0x-addresses, commas and whitespace/)
+  })
+
+  it("fails when a minified retired-address array starts with a comment before retired and unknown addresses", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(
+        `NM=[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+        `NM=[/*x*/"${RETIRED_ESCROW}","${RETIRED_ESCROW_ESC_M1}","${unknown}"]`,
+      ),
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/only quoted 0x-addresses, commas and whitespace/)
+  })
+
+  it("fails when a minified retired-address array starts with a hole before retired and unknown addresses", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(
+        `NM=[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+        `NM=[,"${RETIRED_ESCROW}","${RETIRED_ESCROW_ESC_M1}","${unknown}"]`,
+      ),
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/only quoted 0x-addresses, commas and whitespace/)
+  })
+
+  it("fails when an unquoted liveEscrow pin has trailing hex", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(`liveEscrow:\`${LIVE_ESCROW}\``, `liveEscrow:${LIVE_ESCROW}ffff`),
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/has no liveEscrow address equal to the live pin/)
+  })
+
+  it("fails when phase1-binding identityRegistry is missing or is not the Identity Registry", () => {
+    expect(() => assertPhase1Binding(phase1Book({ identityRegistry: unknown }))).toThrow(
+      /identityRegistry must be the Identity Registry/,
+    )
+    const missing = phase1Book()
+    delete missing.identityRegistry
+    expect(() => assertPhase1Binding(missing)).toThrow(/identityRegistry must be the Identity Registry/)
+  })
+
+  it("fails when the phase1-binding file is missing or malformed", () => {
+    expect(() => loadPhase1Binding(join(tempDir(), "missing-phase1-binding.json"))).toThrow(
+      /could not be read or parsed/,
+    )
+    const malformed = join(tempDir(), "malformed-phase1-binding.json")
+    writeFileSync(malformed, "{")
+    expect(() => loadPhase1Binding(malformed)).toThrow(/could not be read or parsed/)
+  })
+
+  it("prints the guard message when the CLI is given a test-only --phase1-binding path", () => {
     const bad = join(tempDir(), "phase1-binding.base-sepolia.json")
-    const raw = phase1Book({ liveEscrow: unknown })
-    writeFileSync(bad, JSON.stringify(raw))
-    const cli = runNode("scripts/guard-escrow-addresses.mjs", [], { AGENT_BV_PHASE1_BINDING: bad })
+    writeFileSync(bad, JSON.stringify(phase1Book({ liveEscrow: unknown })))
+    const cli = runNode("scripts/guard-escrow-addresses.mjs", ["--phase1-binding", bad])
     expect(cli.status).toBe(1)
     expect(cli.stderr).toMatch(/Escrow address guard failed: phase1-binding liveEscrow must be the live escrow/)
     expect(cli.stderr).not.toMatch(/^\s*at /m)
+  })
+
+  it("prints the guard message when the CLI --phase1-binding path is missing or malformed", () => {
+    const missing = runNode("scripts/guard-escrow-addresses.mjs", ["--phase1-binding", join(tempDir(), "no-such.json")])
+    expect(missing.status).toBe(1)
+    expect(missing.stderr).toMatch(/Escrow address guard failed: phase1-binding could not be read or parsed/)
+    const malformed = join(tempDir(), "malformed-phase1-binding.json")
+    writeFileSync(malformed, "{")
+    const cli = runNode("scripts/guard-escrow-addresses.mjs", ["--phase1-binding", malformed])
+    expect(cli.status).toBe(1)
+    expect(cli.stderr).toMatch(/Escrow address guard failed: phase1-binding could not be read or parsed/)
+  })
+
+  it("ignores AGENT_BV_PHASE1_BINDING so it cannot swap the Identity Registry pin", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = writeBundle(expected)
+    const bad = join(tempDir(), "phase1-binding.base-sepolia.json")
+    writeFileSync(bad, JSON.stringify(phase1Book({ identityRegistry: unknown })))
+    const env = { AGENT_BV_PHASE1_BINDING: bad, VITEST: "", VITEST_WORKER_ID: "", VITEST_POOL_ID: "" }
+    const cli = runNode("scripts/guard-escrow-addresses.mjs", [directory], env)
+    expect(cli.status).toBe(0)
+    expect(cli.stdout).toContain(`retired escrow count ${expected} matches the allowlisted sources.`)
+  })
+
+  it("rejects --phase1-binding when the process is not the test runner", () => {
+    const bad = join(tempDir(), "phase1-binding.base-sepolia.json")
+    writeFileSync(bad, JSON.stringify(phase1Book({ identityRegistry: unknown })))
+    const env = { VITEST: "", VITEST_WORKER_ID: "", VITEST_POOL_ID: "" }
+    const cli = runNode("scripts/guard-escrow-addresses.mjs", ["--phase1-binding", bad], env)
+    expect(cli.status).toBe(1)
+    expect(cli.stderr).toMatch(/Escrow address guard failed: the --phase1-binding flag is test-only/)
   })
 })
 
