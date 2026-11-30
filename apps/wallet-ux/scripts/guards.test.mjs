@@ -10,6 +10,7 @@ import {
   assertConstantsRetiredSource,
   assertPhase1Binding,
   loadPhase1Binding,
+  countUnmaskedInterpolations,
   phase1BindingOccurrences,
   GuardError,
   allowlistedRetiredCount,
@@ -406,13 +407,13 @@ describe("guard-escrow-addresses", () => {
     expect(() => assertBundle(directory, expected)).toThrow(/only quoted 0x-addresses, commas and whitespace/)
   })
 
-  it("fails when a quote inside a regex makes retiredEscrows unparseable", () => {
+  it("fails when a quote inside a regex sits in a retiredEscrows array", () => {
     const expected = allowlistedRetiredCount(RETIRED_ESCROW)
     const directory = mutateBundle(
       expected,
       (text) => `${text}\nretiredEscrows:[/"/.source&&"${unknown}"]\n`,
     )
-    expect(() => assertBundle(directory, expected)).toThrow(/unclosed or unparseable/)
+    expect(() => assertBundle(directory, expected)).toThrow(/only quoted 0x-addresses, commas and whitespace/)
   })
 
   it("fails when a retiredEscrows array is unclosed", () => {
@@ -773,6 +774,88 @@ describe("guard-escrow-addresses", () => {
     expect(() => assertBundle(directory, expected)).toThrow(
       /verifyingContract is .* which is not the live escrow or the Identity Registry/,
     )
+  })
+
+  it("fails when a retiredEscrows array sits after a regex that contains a quote", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nr=/'/;o={retiredEscrows:["${unknown}"]};s='y';\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array sits after a character-class regex that contains quotes", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nr=/["']/g;o={retiredEscrows:[\`${unknown}\`]};s="y";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows array is built inside a template interpolation", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nt=\`\${JSON.stringify({retiredEscrows:["${unknown}"]})}\`\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when retiredEscrows.push sits after a regex that contains a quote", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nr=/'/;c.retiredEscrows.push("${unknown}");s='y'\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/assignment or method call/)
+  })
+
+  it("fails when retiredEscrows is assigned inside a template interpolation", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nconst x=\`pre\${retiredEscrows=["${unknown}"]}post\`\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/non-literal form/)
+  })
+
+  it("fails when a labeled retiredEscrows array sits inside a template interpolation", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nconst x=\`pre\${retiredEscrows:["${unknown}"]}post\`\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a minified retired-address array starts with a computed member", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(
+        `NM=[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+        `NM=[a[0],"${RETIRED_ESCROW}","${RETIRED_ESCROW_ESC_M1}","${unknown}"]`,
+      ),
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/only quoted 0x-addresses, commas and whitespace/)
+  })
+
+  it("fails when a minified retired-address array starts with a spread of an empty array", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(
+        `NM=[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+        `NM=[...[],"${RETIRED_ESCROW}","${RETIRED_ESCROW_ESC_M1}","${unknown}"]`,
+      ),
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/only quoted 0x-addresses, commas and whitespace/)
+  })
+
+  it("counts unmasked interpolations in a template fixture", () => {
+    const counts = countUnmaskedInterpolations("const x=`pre${1+2}mid${retiredEscrows}post`")
+    expect(counts.total).toBe(2)
+    expect(counts.unmasked).toBe(2)
   })
 })
 

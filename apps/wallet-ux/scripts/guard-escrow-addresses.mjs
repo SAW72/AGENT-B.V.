@@ -293,6 +293,10 @@ function skipString(text, index) {
           i = skipString(text, i)
           continue
         }
+        if (inner === "/" && isRegexOpener(text, i)) {
+          i = skipRegex(text, i)
+          continue
+        }
         if (inner === "{") depth += 1
         else if (inner === "}") depth -= 1
         i += 1
@@ -311,6 +315,19 @@ function extractBalancedArray(text, openIndex) {
   let depth = 0
   while (i < text.length) {
     const char = text[i]
+    if (char === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i += 1
+      continue
+    }
+    if (char === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2)
+      i = end < 0 ? text.length : end + 2
+      continue
+    }
+    if (char === "/" && isRegexOpener(text, i)) {
+      i = skipRegex(text, i)
+      continue
+    }
     if (char === "'" || char === '"' || char === "`") {
       i = skipString(text, i)
       continue
@@ -491,6 +508,85 @@ function skipWsAndComments(text, index) {
   return i
 }
 
+function isRegexOpener(text, index) {
+  if (text[index] !== "/") return false
+  if (text[index + 1] === "/" || text[index + 1] === "*") return false
+  let i = index - 1
+  while (i >= 0 && /\s/.test(text[i])) i -= 1
+  if (i < 0) return true
+  const prev = text[i]
+  if ("=([,?:;{!~&|+*^%<>,".includes(prev)) return true
+  if (prev === ")" || prev === "]" || prev === "}") return false
+  if (/[A-Za-z0-9_$]/.test(prev)) {
+    let start = i
+    while (start >= 0 && /[A-Za-z0-9_$]/.test(text[start])) start -= 1
+    const word = text.slice(start + 1, i + 1)
+    return /^(?:return|case|throw|new|void|typeof|delete|in|of|else|await|yield)$/.test(word)
+  }
+  return false
+}
+
+function skipRegex(text, index) {
+  let i = index + 1
+  let inClass = false
+  while (i < text.length) {
+    const char = text[i]
+    if (char === "\\") {
+      i += 2
+      continue
+    }
+    if (char === "[" && !inClass) {
+      inClass = true
+      i += 1
+      continue
+    }
+    if (char === "]" && inClass) {
+      inClass = false
+      i += 1
+      continue
+    }
+    if (char === "/" && !inClass) {
+      i += 1
+      while (i < text.length && /[a-zA-Z]/.test(text[i])) i += 1
+      return i
+    }
+    if (char === "\n") return i
+    i += 1
+  }
+  return text.length
+}
+
+function findInterpolationEnd(text, bodyStart) {
+  let depth = 1
+  let i = bodyStart
+  while (i < text.length && depth > 0) {
+    if (text[i] === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i += 1
+      continue
+    }
+    if (text[i] === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2)
+      i = end < 0 ? text.length : end + 2
+      continue
+    }
+    if (text[i] === "/" && isRegexOpener(text, i)) {
+      i = skipRegex(text, i)
+      continue
+    }
+    if ((text[i] === "'" || text[i] === '"' || text[i] === "`") && isStringOpener(text, i)) {
+      i = skipString(text, i)
+      continue
+    }
+    if (text[i] === "{") depth += 1
+    else if (text[i] === "}") {
+      depth -= 1
+      if (depth === 0) return i
+    }
+    i += 1
+  }
+  return -1
+}
+
 function isStringOpener(text, index) {
   let i = index - 1
   while (i >= 0 && /\s/.test(text[i])) i -= 1
@@ -507,35 +603,87 @@ function isStringOpener(text, index) {
   return true
 }
 
-function buildCodeMask(text) {
-  const mask = new Uint8Array(text.length)
-  mask.fill(1)
-  let i = 0
-  while (i < text.length) {
+function buildCodeMask(text, mask = null, from = 0, to = null) {
+  if (!mask) {
+    mask = new Uint8Array(text.length)
+    mask.fill(1)
+  }
+  const end = to == null ? text.length : to
+  let i = from
+  while (i < end) {
     if (text[i] === "/" && text[i + 1] === "/") {
       const start = i
       i += 2
-      while (i < text.length && text[i] !== "\n") i += 1
+      while (i < end && text[i] !== "\n") i += 1
       mask.fill(0, start, i)
       continue
     }
     if (text[i] === "/" && text[i + 1] === "*") {
       const start = i
-      const end = text.indexOf("*/", i + 2)
-      i = end < 0 ? text.length : end + 2
+      const endComment = text.indexOf("*/", i + 2)
+      i = endComment < 0 || endComment >= end ? end : endComment + 2
       mask.fill(0, start, i)
+      continue
+    }
+    if (text[i] === "/" && isRegexOpener(text, i)) {
+      i = Math.min(skipRegex(text, i), end)
       continue
     }
     if ((text[i] === "'" || text[i] === '"' || text[i] === "`") && isStringOpener(text, i)) {
       const start = i
-      const end = skipString(text, i)
-      mask.fill(0, start, end)
-      i = end
+      const closed = Math.min(skipString(text, i), end)
+      mask.fill(0, start, closed)
+      if (text[start] === "`") {
+        let j = start + 1
+        while (j < closed) {
+          if (text[j] === "\\") {
+            j += 2
+            continue
+          }
+          if (text[j] === "$" && text[j + 1] === "{") {
+            const bodyStart = j + 2
+            const bodyEnd = findInterpolationEnd(text, bodyStart)
+            if (bodyEnd < 0 || bodyEnd > closed) break
+            mask.fill(1, bodyStart, bodyEnd)
+            buildCodeMask(text, mask, bodyStart, bodyEnd)
+            j = bodyEnd + 1
+            continue
+          }
+          j += 1
+        }
+      }
+      i = closed
       continue
     }
     i += 1
   }
   return mask
+}
+
+export function countUnmaskedInterpolations(text) {
+  const mask = buildCodeMask(text)
+  let total = 0
+  let unmasked = 0
+  let i = 0
+  while (i < text.length) {
+    if (text[i] === "$" && text[i + 1] === "{") {
+      total += 1
+      const bodyStart = i + 2
+      const bodyEnd = findInterpolationEnd(text, bodyStart)
+      if (bodyEnd >= bodyStart) {
+        for (let j = bodyStart; j < bodyEnd; j += 1) {
+          if (mask[j] === 1) {
+            unmasked += 1
+            break
+          }
+        }
+        i = bodyEnd + 1
+        continue
+      }
+    }
+    i += 1
+  }
+  return { total, unmasked }
 }
 
 function nearestMinifiedHexPin(prefix) {
@@ -631,6 +779,57 @@ function scanJsonLikeStrings(text, target, allowedRetired) {
   }
 }
 
+function* eachCodeArrayOpen(text, from = 0, to = null) {
+  const end = to == null ? text.length : to
+  let i = from
+  while (i < end) {
+    if (text[i] === "/" && text[i + 1] === "/") {
+      while (i < end && text[i] !== "\n") i += 1
+      continue
+    }
+    if (text[i] === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2)
+      i = close < 0 || close >= end ? end : close + 2
+      continue
+    }
+    if (text[i] === "/" && isRegexOpener(text, i)) {
+      i = Math.min(skipRegex(text, i), end)
+      continue
+    }
+    if ((text[i] === "'" || text[i] === '"' || text[i] === "`") && isStringOpener(text, i)) {
+      if (text[i] === "`") {
+        const closed = Math.min(skipString(text, i), end)
+        let j = i + 1
+        while (j < closed) {
+          if (text[j] === "\\") {
+            j += 2
+            continue
+          }
+          if (text[j] === "$" && text[j + 1] === "{") {
+            const bodyStart = j + 2
+            const bodyEnd = findInterpolationEnd(text, bodyStart)
+            if (bodyEnd < 0 || bodyEnd > closed) break
+            yield* eachCodeArrayOpen(text, bodyStart, bodyEnd)
+            j = bodyEnd + 1
+            continue
+          }
+          j += 1
+        }
+        i = closed
+        continue
+      }
+      i = Math.min(skipString(text, i), end)
+      continue
+    }
+    if (text[i] === "[") {
+      yield i
+      i += 1
+      continue
+    }
+    i += 1
+  }
+}
+
 function assertBundleRetiredShapes(text, target, allowedRetired) {
   if (!/retiredEscrows\s*:\s*\[/.test(text)) {
     fail(`${target} has no plain retiredEscrows:[ array.`)
@@ -673,19 +872,20 @@ function assertBundleRetiredShapes(text, target, allowedRetired) {
   }
 
 
-  // Backstop: any non-nested array that contains a retired or live address,
-  // including arrays whose first element is not a quoted address.
+  // Backstop: every balanced array in code (including after a computed member
+  // or spread) that contains a retired or live address.
   const liveLower = normalizeAddress(LIVE_ESCROW)
-  for (const match of text.matchAll(/\[[^\[\]]*\]/g)) {
-    const body = match[0]
+  for (const open of eachCodeArrayOpen(text)) {
+    const body = extractBalancedArray(text, open)
+    if (!body) continue
     const found = extractAddresses(body)
     const hasRetiredOrLive = found.some(
       (address) => allowedRetired.has(normalizeAddress(address)) || normalizeAddress(address) === liveLower,
     )
     if (!hasRetiredOrLive) continue
     assertStrictQuotedAddressArray(body, `${target} retired-address array`, allowedRetired)
-    assertNoArrayTailExpression(text, match.index + body.length, `${target} retired-address array`)
-    const prefix = text.slice(Math.max(0, match.index - 180), match.index)
+    assertNoArrayTailExpression(text, open + body.length, `${target} retired-address array`)
+    const prefix = text.slice(Math.max(0, open - 180), open)
     const pinned = nearestMinifiedHexPin(prefix)
     if (pinned && normalizeAddress(pinned) !== normalizeAddress(LIVE_ESCROW)) {
       fail(`${target} minified PINNED_ESCROW is ${pinned}, not the live escrow ${LIVE_ESCROW}.`)
