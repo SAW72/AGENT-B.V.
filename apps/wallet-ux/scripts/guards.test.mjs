@@ -7,8 +7,11 @@ import { afterEach, describe, expect, it } from "vitest"
 import {
   assertBundle,
   assertConfiguredEscrow,
+  assertPhase1Binding,
+  phase1BindingOccurrences,
   GuardError,
   allowlistedRetiredCount,
+  IDENTITY_REGISTRY,
   LIVE_ESCROW,
   PHRASES,
   RETIRED_ESCROW,
@@ -42,13 +45,37 @@ function tempDir() {
   return directory
 }
 
+function phase1Book(overrides = {}) {
+  const raw = JSON.parse(readFileSync(new URL("../../../config/phase1-binding.base-sepolia.json", import.meta.url), "utf8"))
+  const book = {
+    ...raw,
+    ...overrides,
+    eip712: { ...raw.eip712, ...(overrides.eip712 || {}) },
+  }
+  if (Object.prototype.hasOwnProperty.call(overrides, "retiredEscrows")) {
+    book.retiredEscrows = overrides.retiredEscrows
+  } else {
+    book.retiredEscrows = [...raw.retiredEscrows]
+  }
+  return book
+}
+
 function bundleSource(retiredCount) {
   const escM1Count = allowlistedRetiredCount(RETIRED_ESCROW_ESC_M1)
-  return [
+  const header = [
     LIVE_ESCROW,
+    `liveEscrow:\`${LIVE_ESCROW}\``,
+    `eip712:{name:\`AgentBVBinding\`,version:\`1\`,chainId:84532,verifyingContract:\`${LIVE_ESCROW}\`,primaryType:\`AgentBVBinding\`}`,
+    `retiredEscrows:[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+    `NM=[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
     ...PHRASES,
-    ...Array.from({ length: retiredCount }, () => RETIRED_ESCROW),
-    ...Array.from({ length: escM1Count }, () => RETIRED_ESCROW_ESC_M1),
+  ].join("\n")
+  const padRetired = Math.max(0, retiredCount - 2)
+  const padEscM1 = Math.max(0, escM1Count - 2)
+  return [
+    header,
+    ...Array.from({ length: padRetired }, () => RETIRED_ESCROW),
+    ...Array.from({ length: padEscM1 }, () => RETIRED_ESCROW_ESC_M1),
   ].join("\n")
 }
 
@@ -123,16 +150,37 @@ function listen(handler) {
 }
 
 describe("guard-escrow-addresses", () => {
+  const unknown = "0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e"
+
+  function mutateBundle(expected, mutator) {
+    const directory = writeBundle(expected)
+    const file = join(directory, "assets", "app.js")
+    writeFileSync(file, mutator(readFileSync(file, "utf8")))
+    return directory
+  }
+
   it("accepts the configured book and a bundle whose retired count matches allowlisted sources", () => {
     const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const escM1 = allowlistedRetiredCount(RETIRED_ESCROW_ESC_M1)
     const cli = runNode("scripts/guard-escrow-addresses.mjs", [])
     expect(cli.status).toBe(0)
     expect(cli.stdout).toContain(LIVE_ESCROW)
     expect(cli.stdout).toContain("SUPERSEDED.botAttestationEscrow is " + RETIRED_ESCROW)
     expect(cli.stdout).toContain("phase1-binding.base-sepolia.json")
     expect(cli.stdout).toContain("PINNED_RETIRED_ESCROWS")
-    expect(expected).toBeGreaterThanOrEqual(5)
+    expect(expected).toBe(5)
+    expect(escM1).toBe(10)
     expect(() => assertBundle(writeBundle(expected), expected)).not.toThrow()
+  })
+
+  it("accepts an ERC-8004 challenge verifyingContract pinned to the Identity Registry", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) =>
+        `${text}\neip712:{name:\`Agent-BV Identity\`,version:\`1\`,chainId:84532,verifyingContract:\`${IDENTITY_REGISTRY}\`,primaryType:\`AgentBVChallenge\`}\n`,
+    )
+    expect(() => assertBundle(directory, expected)).not.toThrow()
   })
 
   it("fails when the bundle has one more retired occurrence than the allowlisted sources", () => {
@@ -142,14 +190,131 @@ describe("guard-escrow-addresses", () => {
     expect(() => assertBundle(directory, expected)).toThrow(/time\(s\).*time\(s\)/)
   })
 
+  it("fails when the bundle has one more ESC-M-1 occurrence than the allowlisted sources", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const escM1 = allowlistedRetiredCount(RETIRED_ESCROW_ESC_M1)
+    const directory = mutateBundle(expected, (text) => `${text}\n${RETIRED_ESCROW_ESC_M1}\n`)
+    expect(() => assertBundle(directory, expected, { [RETIRED_ESCROW_ESC_M1]: escM1 })).toThrow(GuardError)
+    expect(() => assertBundle(directory, expected, { [RETIRED_ESCROW_ESC_M1]: escM1 })).toThrow(/time\(s\).*time\(s\)/)
+  })
+
   it("fails when the bundle lists an unknown extra escrow in retiredEscrows", () => {
     const expected = allowlistedRetiredCount(RETIRED_ESCROW)
-    const directory = writeBundle(expected)
-    const file = join(directory, "assets", "app.js")
-    const unknown = "0x0000000000000000000000000000000000000001"
-    writeFileSync(file, `${readFileSync(file, "utf8")}\nretiredEscrows:["${unknown}"]\n`)
+    const directory = mutateBundle(expected, (text) => `${text}\nretiredEscrows:["${unknown}"]\n`)
     expect(() => assertBundle(directory, expected)).toThrow(GuardError)
     expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a minified retired-address array includes an unknown escrow", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(
+        `NM=[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+        `NM=[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`,\`${unknown}\`]`,
+      ),
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when PINNED_RETIRED_ESCROWS-shaped text lists an unknown escrow", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nconst PINNED_RETIRED_ESCROWS = ["${unknown}"]\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retired-address array swaps a known retired escrow for an unknown one", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(
+        `NM=[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+        `NM=[\`${unknown}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+      ) + `\n${RETIRED_ESCROW}\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when the live escrow appears inside retiredEscrows", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(
+        `retiredEscrows:[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+        `retiredEscrows:[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`,\`${LIVE_ESCROW}\`]`,
+      ),
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/live escrow .* inside retiredEscrows/)
+  })
+
+  it("fails when bundle liveEscrow is not the live pin", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(`liveEscrow:\`${LIVE_ESCROW}\``, `liveEscrow:\`${unknown}\``),
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/liveEscrow is .* not the live escrow/)
+  })
+
+  it("fails when bundle AgentBVBinding verifyingContract is not the live pin", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(
+        `eip712:{name:\`AgentBVBinding\`,version:\`1\`,chainId:84532,verifyingContract:\`${LIVE_ESCROW}\`,primaryType:\`AgentBVBinding\`}`,
+        `eip712:{name:\`AgentBVBinding\`,version:\`1\`,chainId:84532,verifyingContract:\`${unknown}\`,primaryType:\`AgentBVBinding\`}`,
+      ),
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/AgentBVBinding verifyingContract is .* not the live escrow/)
+  })
+
+  it("fails when the bundle has no liveEscrow pin", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) => text.replace(`liveEscrow:\`${LIVE_ESCROW}\``, "liveEscrow:missing"))
+    expect(() => assertBundle(directory, expected)).toThrow(/has no liveEscrow address equal to the live pin/)
+  })
+
+  it("fails when the bundle does not contain the live escrow", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) => text.replaceAll(LIVE_ESCROW, unknown))
+    expect(() => assertBundle(directory, expected)).toThrow(/does not contain the live escrow/)
+  })
+
+  it("fails when a JSON-quoted retiredEscrows key lists an unknown escrow", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) => `${text}\n"retiredEscrows":["${unknown}"]\n`)
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a JSON.parse string lists an unknown retiredEscrows address", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nJSON.parse('{"retiredEscrows":["${unknown}"]}')\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a 0X-prefixed unknown address appears in retiredEscrows", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const prefixed = `0X${unknown.slice(2)}`
+    const directory = mutateBundle(expected, (text) => `${text}\nretiredEscrows:["${prefixed}"]\n`)
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a nested bracket in retiredEscrows hides an unknown escrow", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) => `${text}\nretiredEscrows:[a[0],"${unknown}"]\n`)
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when the bundle has no plain retiredEscrows:[ array", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(
+        `retiredEscrows:[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+        `${RETIRED_ESCROW}\n${RETIRED_ESCROW_ESC_M1}`,
+      ),
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/no plain retiredEscrows:\[ array/)
   })
 
   it("fails when the configured escrow is not the live address", () => {
@@ -160,6 +325,62 @@ describe("guard-escrow-addresses", () => {
         { botAttestationEscrow: RETIRED_ESCROW },
       ),
     ).toThrow(/not the live escrow/)
+  })
+
+  it("fails when phase1-binding liveEscrow is not the live pin", () => {
+    expect(() => assertPhase1Binding(phase1Book({ liveEscrow: unknown }))).toThrow(GuardError)
+    expect(() => assertPhase1Binding(phase1Book({ liveEscrow: unknown }))).toThrow(/liveEscrow must be the live escrow/)
+  })
+
+  it("fails when phase1-binding eip712.verifyingContract is not the live pin", () => {
+    expect(() => assertPhase1Binding(phase1Book({ eip712: { verifyingContract: unknown } }))).toThrow(
+      /verifyingContract must be the live escrow/,
+    )
+  })
+
+  it("fails when phase1-binding eip712.verifyingContract is missing or null", () => {
+    expect(() => assertPhase1Binding(phase1Book({ eip712: { verifyingContract: null } }))).toThrow(
+      /verifyingContract must be the live escrow/,
+    )
+    const missing = phase1Book()
+    delete missing.eip712.verifyingContract
+    expect(() => assertPhase1Binding(missing)).toThrow(/verifyingContract must be the live escrow/)
+    const noDomain = phase1Book()
+    delete noDomain.eip712
+    expect(() => assertPhase1Binding(noDomain)).toThrow(/verifyingContract must be the live escrow/)
+  })
+
+  it("fails when phase1-binding retiredEscrows length is not 2", () => {
+    expect(() =>
+      assertPhase1Binding(phase1Book({ retiredEscrows: [RETIRED_ESCROW, RETIRED_ESCROW_ESC_M1, unknown] })),
+    ).toThrow(/exactly the two retired escrows/)
+  })
+
+  it("fails when phase1-binding retiredEscrows includes the live escrow", () => {
+    expect(() =>
+      assertPhase1Binding(phase1Book({ retiredEscrows: [LIVE_ESCROW, RETIRED_ESCROW_ESC_M1] })),
+    ).toThrow(/must not include the live escrow/)
+  })
+
+  it("fails when phase1-binding retiredEscrows contains duplicates", () => {
+    expect(() => assertPhase1Binding(phase1Book({ retiredEscrows: [RETIRED_ESCROW, RETIRED_ESCROW] }))).toThrow(
+      /duplicates/,
+    )
+  })
+
+  it("fails when phase1-binding chainId is not Base Sepolia", () => {
+    expect(() => assertPhase1Binding(phase1Book({ chainId: 1 }))).toThrow(/84532/)
+  })
+
+  it("fails when phase1-binding is not test-only Base Sepolia phase 1", () => {
+    expect(() => assertPhase1Binding(phase1Book({ mainnet: true }))).toThrow(/test-only/)
+    expect(() => assertPhase1Binding(phase1Book({ testOnly: false }))).toThrow(/test-only/)
+    expect(() => assertPhase1Binding(phase1Book({ phase: 2 }))).toThrow(/test-only/)
+  })
+
+  it("fails when a retired escrow appears outside retiredEscrows in phase1-binding", () => {
+    const book = phase1Book({ notes: RETIRED_ESCROW })
+    expect(() => phase1BindingOccurrences(RETIRED_ESCROW, book)).toThrow(/appears at/)
   })
 })
 
