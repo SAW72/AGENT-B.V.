@@ -21,7 +21,7 @@ forge script script/UpgradeSafeTo2Of3.s.sol:UpgradeSafeTo2Of3 \
   --rpc-url "$BASE_SEPOLIA_RPC_URL" -vv
 ```
 
-The script refuses `--broadcast` and `--resume`. It prints:
+The script refuses `--broadcast` and `--resume`, and every chain-reading entrypoint (`run`, `preview`, `verifyPreCutoverPrerequisite`, `assertBook`, and in `DeployERC8004VaultAdapter`: `run`, `simulateDeploy`, `assertBookAndPins`, `assertSafe2Of3Prerequisite`) reverts `WrongChain(actual, 84532)` unless `block.chainid == 84532`. It prints:
 - Live owner count and threshold (`2` and `2` before upgrade)
 - Action (`upgrade-required` before upgrade, `already-2-of-3` after)
 - Safe self-call target (`0x12b3683A30De9845767c1f27a5D23591cA83dD54`), value `0`, and `addOwnerWithThreshold(SAFE_HARDWARE_OWNER, 2)` calldata.

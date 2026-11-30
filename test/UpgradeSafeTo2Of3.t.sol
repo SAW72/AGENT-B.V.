@@ -194,6 +194,71 @@ contract UpgradeSafeTo2Of3Test is Test {
         assertFalse(ready);
     }
 
+    function _expectWrongChain(
+        uint256 chainId
+    ) internal {
+        vm.expectRevert(abi.encodeWithSelector(UpgradeSafeTo2Of3.WrongChain.selector, chainId, 84532));
+    }
+
+    function _expectDeployWrongChain(
+        uint256 chainId
+    ) internal {
+        vm.expectRevert(abi.encodeWithSelector(DeployERC8004VaultAdapter.WrongChain.selector, chainId, 84532));
+    }
+
+    /// @notice Checklist item 9: both Phase 2 scripts refuse every chain-reading entrypoint off Base Sepolia.
+    function test_scriptsRevertOffBaseSepolia() public {
+        // Upgrade Safe to 2-of-3 first so only the chain guard can fail below.
+        mockSafe.addOwnerWithThreshold(hwOwner, 2);
+        MockERC8004IdentityRegistry reg = new MockERC8004IdentityRegistry();
+        vm.prank(address(timelock));
+        Vault v = new Vault(address(new Denylist()));
+        DummyEscrowContract esc = new DummyEscrowContract();
+
+        uint256[2] memory wrongChains = [uint256(1), uint256(8453)];
+        for (uint256 i = 0; i < wrongChains.length; i++) {
+            uint256 cid = wrongChains[i];
+            vm.chainId(cid);
+
+            _expectWrongChain(cid);
+            upgradeScript.requireBaseSepolia();
+            _expectWrongChain(cid);
+            upgradeScript.run();
+            _expectWrongChain(cid);
+            upgradeScript.preview(address(mockSafe), hwOwner);
+            _expectWrongChain(cid);
+            upgradeScript.verifyPreCutoverPrerequisite(address(mockSafe), address(timelock));
+            _expectWrongChain(cid);
+            upgradeScript.assertBook();
+
+            _expectDeployWrongChain(cid);
+            deployScript.requireBaseSepolia();
+            _expectDeployWrongChain(cid);
+            deployScript.run();
+            _expectDeployWrongChain(cid);
+            deployScript.assertBookAndPins();
+            _expectDeployWrongChain(cid);
+            deployScript.assertSafe2Of3Prerequisite(upgradeScript, address(mockSafe), address(timelock));
+            _expectDeployWrongChain(cid);
+            deployScript.simulateDeploy(
+                upgradeScript, address(mockSafe), address(timelock), address(reg), address(v), address(esc)
+            );
+        }
+
+        // Back on Base Sepolia the same calls pass the guard.
+        vm.chainId(84532);
+        upgradeScript.requireBaseSepolia();
+        deployScript.requireBaseSepolia();
+        upgradeScript.assertBook();
+        deployScript.assertBookAndPins();
+        (bool ready,,) = upgradeScript.verifyPreCutoverPrerequisite(address(mockSafe), address(timelock));
+        assertTrue(ready);
+        ERC8004VaultAdapter adapter = deployScript.simulateDeploy(
+            upgradeScript, address(mockSafe), address(timelock), address(reg), address(v), address(esc)
+        );
+        assertEq(adapter.owner(), address(timelock));
+    }
+
     function test_deployAdapterBlockedUntilSafe2Of3PrerequisiteMet() public {
         MockERC8004IdentityRegistry reg = new MockERC8004IdentityRegistry();
         vm.startPrank(address(timelock));

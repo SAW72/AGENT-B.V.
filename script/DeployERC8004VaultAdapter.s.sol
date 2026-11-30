@@ -26,6 +26,14 @@ contract DeployERC8004VaultAdapter is Script {
     address public constant RETIRED_ESCROW_V1 = 0x141214F04b0E1d949B6e6bf32D019Ad7Ab5B284c;
     address public constant RETIRED_ESCROW_ESCM1 = 0x1069aA6597f08F1E8B8ad39AA40EDE1D0c77298d;
 
+    error WrongChain(uint256 actual, uint256 expected);
+
+    /// @notice Live-chain guard: every chain-reading entrypoint reverts unless `block.chainid == 84532`.
+    /// @dev The book-file `.chainId` check is not a live-chain guard; this is.
+    function requireBaseSepolia() public view {
+        if (block.chainid != BASE_SEPOLIA_CHAIN_ID) revert WrongChain(block.chainid, BASE_SEPOLIA_CHAIN_ID);
+    }
+
     function broadcasting() public view returns (bool) {
         return vm.isContext(VmSafe.ForgeContext.ScriptBroadcast) || vm.isContext(VmSafe.ForgeContext.ScriptResume);
     }
@@ -39,6 +47,7 @@ contract DeployERC8004VaultAdapter is Script {
     }
 
     function assertBookAndPins() public view {
+        requireBaseSepolia();
         string memory book = vm.readFile("deployments/base-sepolia.json");
         if (book.readUint(".chainId") != BASE_SEPOLIA_CHAIN_ID) {
             revert("DeployERC8004VaultAdapter: book chainId mismatch");
@@ -63,6 +72,7 @@ contract DeployERC8004VaultAdapter is Script {
         address safe,
         address timelock
     ) public view {
+        requireBaseSepolia();
         (bool ready, uint256 ownerCount, uint256 threshold) = checker.verifyPreCutoverPrerequisite(safe, timelock);
         if (!ready) {
             console.log("Safe prerequisite NOT met. owners:", ownerCount, "threshold:", threshold);
@@ -78,12 +88,14 @@ contract DeployERC8004VaultAdapter is Script {
         address vaultAddr,
         address escrowAddr
     ) public returns (ERC8004VaultAdapter adapter) {
+        requireBaseSepolia();
         requireNotBroadcasting(broadcasting());
         assertSafe2Of3Prerequisite(checker, safe, timelock);
         adapter = new ERC8004VaultAdapter(registry, vaultAddr, escrowAddr, timelock);
     }
 
     function run() external {
+        requireBaseSepolia();
         requireNotBroadcasting(broadcasting());
         assertBookAndPins();
         UpgradeSafeTo2Of3 checker = new UpgradeSafeTo2Of3();

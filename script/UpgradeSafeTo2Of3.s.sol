@@ -40,6 +40,14 @@ contract UpgradeSafeTo2Of3 is Script {
     bytes32 public constant EXECUTOR_ROLE = keccak256("EXECUTOR_ROLE");
     bytes32 public constant CANCELLER_ROLE = keccak256("CANCELLER_ROLE");
 
+    error WrongChain(uint256 actual, uint256 expected);
+
+    /// @notice Live-chain guard: every chain-reading entrypoint reverts unless `block.chainid == 84532`.
+    /// @dev The book-file `.chainId` check is not a live-chain guard; this is.
+    function requireBaseSepolia() public view {
+        if (block.chainid != BASE_SEPOLIA_CHAIN_ID) revert WrongChain(block.chainid, BASE_SEPOLIA_CHAIN_ID);
+    }
+
     function broadcasting() public view returns (bool) {
         return vm.isContext(VmSafe.ForgeContext.ScriptBroadcast) || vm.isContext(VmSafe.ForgeContext.ScriptResume);
     }
@@ -73,6 +81,7 @@ contract UpgradeSafeTo2Of3 is Script {
         view
         returns (bytes memory calldataBytes, string memory action, uint256 liveOwners, uint256 liveThreshold)
     {
+        requireBaseSepolia();
         if (safe == address(0) || safe.code.length == 0) {
             revert("UpgradeSafeTo2Of3: safe has no code");
         }
@@ -105,6 +114,7 @@ contract UpgradeSafeTo2Of3 is Script {
         address safe,
         address timelock
     ) public view returns (bool ready, uint256 ownerCount, uint256 threshold) {
+        requireBaseSepolia();
         if (safe == address(0) || safe.code.length == 0) return (false, 0, 0);
         if (timelock == address(0) || timelock.code.length == 0) return (false, 0, 0);
 
@@ -137,6 +147,7 @@ contract UpgradeSafeTo2Of3 is Script {
 
     /// @notice Cross-check `deployments/base-sepolia.json` so pinned Safe and Timelock match the deployment book.
     function assertBook() public view {
+        requireBaseSepolia();
         string memory json = vm.readFile("deployments/base-sepolia.json");
         if (json.readUint(".chainId") != BASE_SEPOLIA_CHAIN_ID) {
             revert("UpgradeSafeTo2Of3: book chainId mismatch");
@@ -153,6 +164,7 @@ contract UpgradeSafeTo2Of3 is Script {
     }
 
     function run() external view {
+        requireBaseSepolia();
         requireNotBroadcasting(broadcasting());
         assertBook();
 
