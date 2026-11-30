@@ -388,6 +388,13 @@ function assertBundleLivePins(text, target) {
           `${target} ERC-8004 challenge verifyingContract is ${hit.address}, not the Identity Registry.`,
         )
       }
+    } else if (
+      normalizeAddress(hit.address) !== normalizeAddress(LIVE_ESCROW) &&
+      normalizeAddress(hit.address) !== normalizeAddress(IDENTITY_REGISTRY)
+    ) {
+      fail(
+        `${target} verifyingContract is ${hit.address}, which is not the live escrow or the Identity Registry.`,
+      )
     }
   }
   if (bindingHits === 0) {
@@ -442,6 +449,109 @@ function assertNoArrayTailExpression(text, end, label) {
   }
 }
 
+function escapedIdentPattern(name) {
+  return name
+    .split("")
+    .map((char) => {
+      const hex4 = char.charCodeAt(0).toString(16).padStart(4, "0")
+      const hex2 = char.charCodeAt(0).toString(16).padStart(2, "0")
+      return `(?:${char}|\\\\u${hex4}|\\\\u\\{0*${hex4}\\}|\\\\x${hex2})`
+    })
+    .join("")
+}
+
+const RETIRED_ESCROWS_IDENT = escapedIdentPattern("retiredEscrows")
+
+function decodeJsEscapes(text) {
+  return text
+    .replace(/\\u\{([0-9a-fA-F]+)\}/g, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
+}
+
+function skipWsAndComments(text, index) {
+  let i = index
+  while (i < text.length) {
+    if (/\s/.test(text[i])) {
+      i += 1
+      continue
+    }
+    if (text[i] === "/" && text[i + 1] === "/") {
+      i += 2
+      while (i < text.length && text[i] !== "\n") i += 1
+      continue
+    }
+    if (text[i] === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2)
+      i = end < 0 ? text.length : end + 2
+      continue
+    }
+    break
+  }
+  return i
+}
+
+function isStringOpener(text, index) {
+  let i = index - 1
+  while (i >= 0 && /\s/.test(text[i])) i -= 1
+  if (i < 0) return true
+  const prev = text[i]
+  if ("=([,?:;{!~&|+*^%<>,".includes(prev)) return true
+  if (prev === ")" || prev === "]" || prev === "}") return false
+  if (/[A-Za-z0-9_$]/.test(prev)) {
+    let start = i
+    while (start >= 0 && /[A-Za-z0-9_$]/.test(text[start])) start -= 1
+    const word = text.slice(start + 1, i + 1)
+    return /^(?:return|case|throw|new|void|typeof|delete|in|of|else|await|yield)$/.test(word)
+  }
+  return true
+}
+
+function buildCodeMask(text) {
+  const mask = new Uint8Array(text.length)
+  mask.fill(1)
+  let i = 0
+  while (i < text.length) {
+    if (text[i] === "/" && text[i + 1] === "/") {
+      const start = i
+      i += 2
+      while (i < text.length && text[i] !== "\n") i += 1
+      mask.fill(0, start, i)
+      continue
+    }
+    if (text[i] === "/" && text[i + 1] === "*") {
+      const start = i
+      const end = text.indexOf("*/", i + 2)
+      i = end < 0 ? text.length : end + 2
+      mask.fill(0, start, i)
+      continue
+    }
+    if ((text[i] === "'" || text[i] === '"' || text[i] === "`") && isStringOpener(text, i)) {
+      const start = i
+      const end = skipString(text, i)
+      mask.fill(0, start, end)
+      i = end
+      continue
+    }
+    i += 1
+  }
+  return mask
+}
+
+function nearestMinifiedHexPin(prefix) {
+  if (!/[A-Za-z_$][\w$]*\s*=\s*$/.test(prefix)) return null
+  const pins = [
+    ...prefix.matchAll(/=\s*(['"\`])(0[xX][0-9a-fA-F]{40})(?![0-9a-fA-F])\1/g),
+  ]
+  if (pins.length === 0) return null
+  const last = pins[pins.length - 1]
+  const after = prefix.slice(last.index + last[0].length)
+  if (!/^(?:\s*,\s*[A-Za-z_$][\w$]*\s*=\s*(?!(['"\`])0[xX][0-9a-fA-F]{40})[^,]*)*\s*,\s*[A-Za-z_$][\w$]*\s*=\s*$/.test(after)) {
+    return null
+  }
+  return last[2]
+}
+
 function requireLiteralAddressArray(text, afterKey, label, allowedRetired) {
   let i = afterKey
   while (i < text.length && /\s/.test(text[i])) i += 1
@@ -454,14 +564,70 @@ function requireLiteralAddressArray(text, afterKey, label, allowedRetired) {
   assertNoArrayTailExpression(text, i + body.length, label)
 }
 
-function scanRetiredEscrowsKeys(source, label, allowedRetired) {
-  const key = /(['"`]?)retiredEscrows\1\s*:/g
+function scanRetiredEscrowsKeys(source, label, allowedRetired, codeMask = null) {
+  const key = new RegExp(
+    `(['"\`]?)${RETIRED_ESCROWS_IDENT}\\1(?:\\s|/\\*[\\s\\S]*?\\*/)*:`,
+    "g",
+  )
   for (const match of source.matchAll(key)) {
+    const tightQuotedKey = Boolean(match[1])
+    if (codeMask && !codeMask[match.index] && !tightQuotedKey) continue
     requireLiteralAddressArray(source, match.index + match[0].length, label, allowedRetired)
   }
-  const computed = /\[\s*(['"`])retiredEscrows\1\s*\]\s*:/g
+  const computed = new RegExp(`\\[\\s*(['"\`])${RETIRED_ESCROWS_IDENT}\\1\\s*\\]\\s*:`, "g")
   for (const match of source.matchAll(computed)) {
     requireLiteralAddressArray(source, match.index + match[0].length, `${label} computed key`, allowedRetired)
+  }
+}
+
+function assertNonLiteralRetiredEscrows(text, target, codeMask) {
+  const name = new RegExp(RETIRED_ESCROWS_IDENT, "g")
+  for (const match of text.matchAll(name)) {
+    if (codeMask && !codeMask[match.index]) continue
+    const start = match.index
+    const end = start + match[0].length
+    let pre = start - 1
+    while (pre >= 0 && /\s/.test(text[pre])) pre -= 1
+    const after = skipWsAndComments(text, end)
+    const dotted = pre >= 0 && text[pre] === "."
+    if (dotted) {
+      if (text[after] === "." || text[after] === "=") {
+        fail(
+          `${target} mutates retiredEscrows by assignment or method call; only a literal retiredEscrows:[ array or a property read is allowed.`,
+        )
+      }
+      continue
+    }
+    if (text[after] === ":") continue
+    fail(
+      `${target} names retiredEscrows in a non-literal form; only a literal retiredEscrows:[ array or a property read is allowed.`,
+    )
+  }
+}
+
+function scanJsonLikeStrings(text, target, allowedRetired) {
+  let i = 0
+  while (i < text.length) {
+    if (text[i] === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i += 1
+      continue
+    }
+    if (text[i] === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2)
+      i = end < 0 ? text.length : end + 2
+      continue
+    }
+    if ((text[i] === "'" || text[i] === '"' || text[i] === "`") && isStringOpener(text, i)) {
+      const end = skipString(text, i)
+      const inner = text.slice(i + 1, end > i + 1 ? end - 1 : end)
+      const unescaped = decodeJsEscapes(inner.replace(/\\(['"\`\\])/g, "$1"))
+      if (new RegExp(`(['"\`])${RETIRED_ESCROWS_IDENT}\\1\\s*:`).test(unescaped)) {
+        scanRetiredEscrowsKeys(unescaped, `${target} escaped retiredEscrows`, allowedRetired)
+      }
+      i = end
+      continue
+    }
+    i += 1
   }
 }
 
@@ -470,11 +636,10 @@ function assertBundleRetiredShapes(text, target, allowedRetired) {
     fail(`${target} has no plain retiredEscrows:[ array.`)
   }
 
-  scanRetiredEscrowsKeys(text, `${target} retiredEscrows`, allowedRetired)
-  const unescaped = text.replace(/\\(['"`])/g, "$1")
-  if (unescaped !== text) {
-    scanRetiredEscrowsKeys(unescaped, `${target} escaped retiredEscrows`, allowedRetired)
-  }
+  const codeMask = buildCodeMask(text)
+  scanRetiredEscrowsKeys(text, `${target} retiredEscrows`, allowedRetired, codeMask)
+  assertNonLiteralRetiredEscrows(text, target, codeMask)
+  scanJsonLikeStrings(text, target, allowedRetired)
 
   for (const match of text.matchAll(/PINNED_RETIRED_ESCROWS\s*=\s*\[/g)) {
     const open = match.index + match[0].length - 1
@@ -500,12 +665,10 @@ function assertBundleRetiredShapes(text, target, allowedRetired) {
     }
     assertStrictQuotedAddressArray(body, `${target} retired-address array`, allowedRetired)
     assertNoArrayTailExpression(text, open + body.length, `${target} retired-address array`)
-    const prefix = text.slice(Math.max(0, open - 120), open)
-    const pinned = prefix.match(
-      /=\s*(['"`])(0[xX][0-9a-fA-F]{40})(?![0-9a-fA-F])\1\s*,\s*[A-Za-z_$][\w$]*\s*=\s*$/,
-    )
-    if (pinned && normalizeAddress(pinned[2]) !== normalizeAddress(LIVE_ESCROW)) {
-      fail(`${target} minified PINNED_ESCROW is ${pinned[2]}, not the live escrow ${LIVE_ESCROW}.`)
+    const prefix = text.slice(Math.max(0, open - 180), open)
+    const pinned = nearestMinifiedHexPin(prefix)
+    if (pinned && normalizeAddress(pinned) !== normalizeAddress(LIVE_ESCROW)) {
+      fail(`${target} minified PINNED_ESCROW is ${pinned}, not the live escrow ${LIVE_ESCROW}.`)
     }
   }
 
@@ -522,6 +685,11 @@ function assertBundleRetiredShapes(text, target, allowedRetired) {
     if (!hasRetiredOrLive) continue
     assertStrictQuotedAddressArray(body, `${target} retired-address array`, allowedRetired)
     assertNoArrayTailExpression(text, match.index + body.length, `${target} retired-address array`)
+    const prefix = text.slice(Math.max(0, match.index - 180), match.index)
+    const pinned = nearestMinifiedHexPin(prefix)
+    if (pinned && normalizeAddress(pinned) !== normalizeAddress(LIVE_ESCROW)) {
+      fail(`${target} minified PINNED_ESCROW is ${pinned}, not the live escrow ${LIVE_ESCROW}.`)
+    }
   }
 
   for (const match of text.matchAll(/PINNED_ESCROW\s*=\s*(['"`])(0[xX][0-9a-fA-F]{40})(?![0-9a-fA-F])\1/g)) {
@@ -532,9 +700,9 @@ function assertBundleRetiredShapes(text, target, allowedRetired) {
 
   for (const match of text.matchAll(/JSON\.parse\(\s*(['"`])([\s\S]*?)\1\s*\)/g)) {
     const raw = match[2]
-    if (!/retiredEscrows/i.test(raw)) continue
-    const jsonText = raw.replace(/\\(['"\\])/g, "$1")
-    const key = /(['"`]?)retiredEscrows\1\s*:/g
+    const jsonText = decodeJsEscapes(raw.replace(/\\(['"\\])/g, "$1"))
+    if (!new RegExp(RETIRED_ESCROWS_IDENT, "i").test(jsonText) && !/retiredEscrows/i.test(jsonText)) continue
+    const key = new RegExp(`(['"\`]?)${RETIRED_ESCROWS_IDENT}\\1(?:\\s|/\\*[\\s\\S]*?\\*/)*:`, "g")
     let foundKey = false
     for (const km of jsonText.matchAll(key)) {
       foundKey = true
