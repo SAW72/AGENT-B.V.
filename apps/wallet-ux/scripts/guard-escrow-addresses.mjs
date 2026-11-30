@@ -293,7 +293,7 @@ function skipString(text, index) {
           i = skipString(text, i)
           continue
         }
-        if (inner === "/" && isRegexOpener(text, i)) {
+        if (inner === "/" && shouldTreatAsRegex(text, i)) {
           i = skipRegex(text, i)
           continue
         }
@@ -324,7 +324,7 @@ function extractBalancedArray(text, openIndex) {
       i = end < 0 ? text.length : end + 2
       continue
     }
-    if (char === "/" && isRegexOpener(text, i)) {
+    if (char === "/" && shouldTreatAsRegex(text, i)) {
       i = skipRegex(text, i)
       continue
     }
@@ -569,7 +569,7 @@ function findInterpolationEnd(text, bodyStart) {
       i = end < 0 ? text.length : end + 2
       continue
     }
-    if (text[i] === "/" && isRegexOpener(text, i)) {
+    if (text[i] === "/" && shouldTreatAsRegex(text, i)) {
       i = skipRegex(text, i)
       continue
     }
@@ -587,11 +587,22 @@ function findInterpolationEnd(text, bodyStart) {
   return -1
 }
 
+function shouldTreatAsRegex(text, index) {
+  if (isRegexOpener(text, index)) return true
+  if (text[index] !== "/") return false
+  if (text[index + 1] === "/" || text[index + 1] === "*") return false
+  let i = index + 1
+  while (i < text.length && /\s/.test(text[i])) i += 1
+  const next = text[i]
+  return next === "'" || next === '"' || next === "`" || next === "["
+}
+
 function isStringOpener(text, index) {
   let i = index - 1
   while (i >= 0 && /\s/.test(text[i])) i -= 1
   if (i < 0) return true
   const prev = text[i]
+  if (prev === "/") return false
   if ("=([,?:;{!~&|+*^%<>,".includes(prev)) return true
   if (prev === ")" || prev === "]" || prev === "}") return false
   if (/[A-Za-z0-9_$]/.test(prev)) {
@@ -625,7 +636,7 @@ function buildCodeMask(text, mask = null, from = 0, to = null) {
       mask.fill(0, start, i)
       continue
     }
-    if (text[i] === "/" && isRegexOpener(text, i)) {
+    if (text[i] === "/" && shouldTreatAsRegex(text, i)) {
       i = Math.min(skipRegex(text, i), end)
       continue
     }
@@ -712,6 +723,7 @@ function requireLiteralAddressArray(text, afterKey, label, allowedRetired) {
   assertNoArrayTailExpression(text, i + body.length, label)
 }
 
+
 function scanRetiredEscrowsKeys(source, label, allowedRetired, codeMask = null) {
   const key = new RegExp(
     `(['"\`]?)${RETIRED_ESCROWS_IDENT}\\1(?:\\s|/\\*[\\s\\S]*?\\*/)*:`,
@@ -792,7 +804,7 @@ function* eachCodeArrayOpen(text, from = 0, to = null) {
       i = close < 0 || close >= end ? end : close + 2
       continue
     }
-    if (text[i] === "/" && isRegexOpener(text, i)) {
+    if (text[i] === "/" && shouldTreatAsRegex(text, i)) {
       i = Math.min(skipRegex(text, i), end)
       continue
     }
