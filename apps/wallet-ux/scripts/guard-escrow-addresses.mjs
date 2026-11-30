@@ -13,6 +13,8 @@ export const PHRASES = [
   "Submit the refund request through the refund service, or send it from your wallet.",
 ]
 
+const ADDRESS_RE = /0[xX][0-9a-fA-F]{40}/g
+
 export class GuardError extends Error {
   constructor(message) {
     super(message)
@@ -24,10 +26,22 @@ function fail(message) {
   throw new GuardError(message)
 }
 
+function isDirectCli() {
+  const entry = process.argv[1]
+  return Boolean(entry && import.meta.url === pathToFileURL(entry).href)
+}
+
 const PHASE1_BINDING_URL = new URL("../../../config/phase1-binding.base-sepolia.json", import.meta.url)
 
-function loadPhase1Binding() {
-  const book = JSON.parse(readFileSync(PHASE1_BINDING_URL, "utf8"))
+export function normalizeAddress(address) {
+  return `0x${address.slice(2).toLowerCase()}`
+}
+
+function extractAddresses(text) {
+  return text.match(ADDRESS_RE) || []
+}
+
+export function assertPhase1Binding(book) {
   if (book.chainId !== 84532) fail("Phase 1 binding is Base Sepolia (84532) only.")
   if (book.testOnly !== true || book.mainnet !== false || book.phase !== 1) {
     fail("Phase 1 binding config must stay test-only Base Sepolia, phase 1, no mainnet.")
@@ -36,7 +50,7 @@ function loadPhase1Binding() {
     fail(`phase1-binding liveEscrow must be the live escrow ${LIVE_ESCROW}.`)
   }
   const verifying = book.eip712?.verifyingContract
-  if (typeof verifying === "string" && verifying.toLowerCase() !== LIVE_ESCROW.toLowerCase()) {
+  if (typeof verifying !== "string" || verifying.toLowerCase() !== LIVE_ESCROW.toLowerCase()) {
     fail(`phase1-binding eip712.verifyingContract must be the live escrow ${LIVE_ESCROW}.`)
   }
   const retired = book.retiredEscrows
@@ -45,11 +59,11 @@ function loadPhase1Binding() {
   }
   const seen = new Set()
   for (const address of retired) {
-    if (typeof address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(address)) {
+    if (typeof address !== "string" || !/^0[xX][0-9a-fA-F]{40}$/.test(address)) {
       fail("phase1-binding retiredEscrows entries must be 20-byte hex addresses.")
     }
-    const lower = address.toLowerCase()
-    if (lower === LIVE_ESCROW.toLowerCase()) {
+    const lower = normalizeAddress(address)
+    if (lower === normalizeAddress(LIVE_ESCROW)) {
       fail("phase1-binding retiredEscrows must not include the live escrow.")
     }
     if (seen.has(lower)) fail("phase1-binding retiredEscrows must not contain duplicates.")
@@ -58,10 +72,33 @@ function loadPhase1Binding() {
   return book
 }
 
-const PHASE1_BINDING = loadPhase1Binding()
+export function loadPhase1Binding(url = PHASE1_BINDING_URL) {
+  let book
+  try {
+    book = JSON.parse(readFileSync(url, "utf8"))
+  } catch (error) {
+    fail(`phase1-binding could not be read or parsed: ${error.message}`)
+  }
+  return assertPhase1Binding(book)
+}
+
+function loadPhase1BindingOrExit() {
+  try {
+    return loadPhase1Binding()
+  } catch (error) {
+    if (error instanceof GuardError && isDirectCli()) {
+      console.error(`Escrow address guard failed: ${error.message}`)
+      process.exit(1)
+    }
+    throw error
+  }
+}
+
+const PHASE1_BINDING = loadPhase1BindingOrExit()
 export const RETIRED_ESCROWS = PHASE1_BINDING.retiredEscrows
 export const RETIRED_ESCROW = RETIRED_ESCROWS[0]
 export const RETIRED_ESCROW_ESC_M1 = RETIRED_ESCROWS[1]
+export const IDENTITY_REGISTRY = PHASE1_BINDING.identityRegistry
 
 function countAddress(text, address) {
   const matches = text.match(new RegExp(address.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"))
@@ -132,9 +169,9 @@ function jsonOccurrences(address = RETIRED_ESCROW) {
   return { count, paths: hits.map((hit) => `${hit.path} (${hit.count})`) }
 }
 
-function phase1BindingOccurrences(address) {
+export function phase1BindingOccurrences(address, book = PHASE1_BINDING) {
   const hits = []
-  walkJson(PHASE1_BINDING, "$", hits, address)
+  walkJson(book, "$", hits, address)
   let count = 0
   for (const hit of hits) {
     const allowed = hit.path === "$.retiredEscrows" || hit.path.startsWith("$.retiredEscrows[")
@@ -154,6 +191,16 @@ function constantsRetiredOccurrences(address) {
   const text = readFileSync(new URL("../src/binding/constants.ts", import.meta.url), "utf8")
   const block = text.match(/const PINNED_RETIRED_ESCROWS = \[[\s\S]*?\] as const/)
   if (!block || block.index === undefined) fail("src/binding/constants.ts has no PINNED_RETIRED_ESCROWS list.")
+  const allowedRetired = new Set(RETIRED_ESCROWS.map((value) => normalizeAddress(value)))
+  for (const found of extractAddresses(block[0])) {
+    const lower = normalizeAddress(found)
+    if (lower === normalizeAddress(LIVE_ESCROW)) {
+      fail("src/binding/constants.ts lists the live escrow inside PINNED_RETIRED_ESCROWS.")
+    }
+    if (!allowedRetired.has(lower)) {
+      fail(`src/binding/constants.ts PINNED_RETIRED_ESCROWS contains unknown escrow ${found}.`)
+    }
+  }
   const start = block.index
   const end = start + block[0].length
   let from = 0
@@ -216,6 +263,172 @@ function javascriptFrom(target) {
   return chunks
 }
 
+function skipString(text, index) {
+  const quote = text[index]
+  let i = index + 1
+  while (i < text.length) {
+    const char = text[i]
+    if (char === "\\") {
+      i += 2
+      continue
+    }
+    if (quote === "`" && char === "$" && text[i + 1] === "{") {
+      i += 2
+      let depth = 1
+      while (i < text.length && depth > 0) {
+        const inner = text[i]
+        if (inner === "'" || inner === '"' || inner === "`") {
+          i = skipString(text, i)
+          continue
+        }
+        if (inner === "{") depth += 1
+        else if (inner === "}") depth -= 1
+        i += 1
+      }
+      continue
+    }
+    if (char === quote) return i + 1
+    i += 1
+  }
+  return text.length
+}
+
+function extractBalancedArray(text, openIndex) {
+  if (text[openIndex] !== "[") return null
+  let i = openIndex
+  let depth = 0
+  while (i < text.length) {
+    const char = text[i]
+    if (char === "'" || char === '"' || char === "`") {
+      i = skipString(text, i)
+      continue
+    }
+    if (char === "[") {
+      depth += 1
+      i += 1
+      continue
+    }
+    if (char === "]") {
+      depth -= 1
+      if (depth === 0) return text.slice(openIndex, i + 1)
+      i += 1
+      continue
+    }
+    i += 1
+  }
+  return null
+}
+
+function assertRetiredAddressList(snippet, label, allowedRetired) {
+  for (const address of extractAddresses(snippet)) {
+    const lower = normalizeAddress(address)
+    if (lower === normalizeAddress(LIVE_ESCROW)) {
+      fail(`${label} lists the live escrow ${LIVE_ESCROW} inside retiredEscrows.`)
+    }
+    if (!allowedRetired.has(lower)) {
+      fail(`${label} contains unknown escrow ${address}.`)
+    }
+  }
+}
+
+function* keyAddressPairs(text, key) {
+  const pattern = new RegExp(
+    `(['"\`]?)${key}\\1\\s*:\\s*(?:(['"\`])(0[xX][0-9a-fA-F]{40})\\2|(0[xX][0-9a-fA-F]{40}))`,
+    "g",
+  )
+  for (const match of text.matchAll(pattern)) {
+    const address = match[3] || match[4]
+    if (address) {
+      yield { address, index: match.index, end: match.index + match[0].length }
+    }
+  }
+}
+
+function windowAround(text, start, end) {
+  return text.slice(Math.max(0, start - 300), Math.min(text.length, end + 220))
+}
+
+function assertBundleLivePins(text, target) {
+  let liveEscrowHits = 0
+  for (const hit of keyAddressPairs(text, "liveEscrow")) {
+    liveEscrowHits += 1
+    if (normalizeAddress(hit.address) !== normalizeAddress(LIVE_ESCROW)) {
+      fail(`${target} liveEscrow is ${hit.address}, not the live escrow ${LIVE_ESCROW}.`)
+    }
+  }
+  if (liveEscrowHits === 0) {
+    fail(`${target} has no liveEscrow address equal to the live pin ${LIVE_ESCROW}.`)
+  }
+
+  let bindingHits = 0
+  for (const hit of keyAddressPairs(text, "verifyingContract")) {
+    const context = windowAround(text, hit.index, hit.end)
+    const isBinding = context.includes("AgentBVBinding")
+    const isChallenge = context.includes("AgentBVChallenge")
+    if (isBinding || (!isChallenge && /liveEscrow|retiredEscrows/.test(context))) {
+      bindingHits += 1
+      if (normalizeAddress(hit.address) !== normalizeAddress(LIVE_ESCROW)) {
+        fail(`${target} AgentBVBinding verifyingContract is ${hit.address}, not the live escrow ${LIVE_ESCROW}.`)
+      }
+    } else if (isChallenge && IDENTITY_REGISTRY) {
+      if (normalizeAddress(hit.address) !== normalizeAddress(IDENTITY_REGISTRY)) {
+        fail(
+          `${target} ERC-8004 challenge verifyingContract is ${hit.address}, not the Identity Registry.`,
+        )
+      }
+    }
+  }
+  if (bindingHits === 0) {
+    fail(`${target} has no AgentBVBinding verifyingContract equal to the live pin ${LIVE_ESCROW}.`)
+  }
+
+  for (const hit of keyAddressPairs(text, "escrow")) {
+    if (normalizeAddress(hit.address) !== normalizeAddress(LIVE_ESCROW)) {
+      fail(`${target} escrow call target is ${hit.address}, not the live escrow ${LIVE_ESCROW}.`)
+    }
+  }
+}
+
+function assertBundleRetiredShapes(text, target, allowedRetired) {
+  if (!/retiredEscrows\s*:\s*\[/.test(text)) {
+    fail(`${target} has no plain retiredEscrows:[ array.`)
+  }
+
+  const key = /(['"`]?)retiredEscrows\1\s*:/g
+  for (const match of text.matchAll(key)) {
+    let i = match.index + match[0].length
+    while (i < text.length && /\s/.test(text[i])) i += 1
+    if (text[i] !== "[") continue
+    const body = extractBalancedArray(text, i)
+    if (!body) continue
+    assertRetiredAddressList(body, `${target} retiredEscrows`, allowedRetired)
+  }
+
+  for (const match of text.matchAll(/PINNED_RETIRED_ESCROWS\s*=\s*\[/g)) {
+    const open = match.index + match[0].length - 1
+    const body = extractBalancedArray(text, open)
+    if (!body) continue
+    assertRetiredAddressList(body, `${target} PINNED_RETIRED_ESCROWS`, allowedRetired)
+  }
+
+  // Scan non-nested array literals. A full JS-aware walk misses later arrays once
+  // it hits a regex character class (common in the production bundle).
+  for (const match of text.matchAll(/\[[^\[\]]*\]/g)) {
+    const body = match[0]
+    const found = extractAddresses(body)
+    if (found.some((address) => allowedRetired.has(normalizeAddress(address)))) {
+      assertRetiredAddressList(body, `${target} retired-address array`, allowedRetired)
+    }
+  }
+
+  for (const match of text.matchAll(/JSON\.parse\(\s*(['"`])([\s\S]*?)\1\s*\)/g)) {
+    const raw = match[2]
+    if (!/retiredEscrows/i.test(raw)) continue
+    const unescaped = raw.replace(/\\(['"\\])/g, "$1")
+    assertRetiredAddressList(unescaped, `${target} JSON.parse retiredEscrows`, allowedRetired)
+  }
+}
+
 export function assertBundle(target, expectedRetired, extraRetired = undefined) {
   const chunks = javascriptFrom(target)
   if (chunks.length === 0) fail(`${target} has no JavaScript bundle.`)
@@ -223,18 +436,9 @@ export function assertBundle(target, expectedRetired, extraRetired = undefined) 
   if (!text.toLowerCase().includes(LIVE_ESCROW.toLowerCase())) {
     fail(`${target} does not contain the live escrow ${LIVE_ESCROW}.`)
   }
-  const allowedRetired = new Set(RETIRED_ESCROWS.map((address) => address.toLowerCase()))
-  for (const match of text.matchAll(/retiredEscrows\s*:\s*\[([\s\S]*?)\]/g)) {
-    const found = match[1].match(/0x[0-9a-fA-F]{40}/g) || []
-    for (const address of found) {
-      if (address.toLowerCase() === LIVE_ESCROW.toLowerCase()) {
-        fail(`${target} lists the live escrow ${LIVE_ESCROW} inside retiredEscrows.`)
-      }
-      if (!allowedRetired.has(address.toLowerCase())) {
-        fail(`${target} retiredEscrows contains unknown escrow ${address}.`)
-      }
-    }
-  }
+  const allowedRetired = new Set(RETIRED_ESCROWS.map((address) => normalizeAddress(address)))
+  assertBundleLivePins(text, target)
+  assertBundleRetiredShapes(text, target, allowedRetired)
   for (const phrase of PHRASES) {
     if (!text.includes(phrase)) fail(`${target} does not contain ${JSON.stringify(phrase)}.`)
   }

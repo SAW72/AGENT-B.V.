@@ -234,3 +234,5 @@ jobs:
       - name: Reject non-ASCII dashes in the claim domain name
         # Source domain-name lines, claimIntent files, and the built dist.
         run: node scripts/guard-domain-dashes.mjs
+      - name: Reject unexpected escrow addresses in the built bundle
+        run: node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/guard-escrow-addresses.mjs dist
