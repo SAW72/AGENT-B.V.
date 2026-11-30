@@ -70,7 +70,7 @@ contract AdapterHandler is Test {
         uint256 idx
     ) external {
         uint256 agentId = trackedAgents[idx % trackedAgents.length];
-        (, bytes32 oldBotId,,,,,,,,,,) = adapter.enrollments(agentId);
+        bytes32 oldBotId = adapter.getEnrollment(agentId).activeBotId;
         address wallet = registry.getAgentWallet(agentId);
         if (wallet == address(0)) return;
         vm.prank(wallet);
@@ -181,11 +181,11 @@ contract ERC8004VaultAdapterInvariantTest is StdInvariant, Test {
 
     function invariant_divergedIdentityNeverValid() public view {
         for (uint256 agentId = 1; agentId <= 4; agentId++) {
-            (uint256 ver,, address attOwner, address attWallet,,,,, bool active,,,) = adapter.enrollments(agentId);
-            if (ver == 0 || !active) continue;
+            ERC8004VaultAdapter.EnrollmentRecord memory rec = adapter.getEnrollment(agentId);
+            if (rec.activeVersion == 0 || !rec.active) continue;
             address liveOwner = registry.ownerOf(agentId);
             address liveWallet = registry.getAgentWallet(agentId);
-            if (liveOwner != attOwner || liveWallet != attWallet || liveWallet == address(0)) {
+            if (liveOwner != rec.attestedOwner || liveWallet != rec.attestedAgentWallet || liveWallet == address(0)) {
                 assertFalse(adapter.isAttestationValid(agentId));
                 assertTrue(adapter.needsReattestation(agentId));
             }

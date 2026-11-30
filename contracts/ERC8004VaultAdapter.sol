@@ -62,6 +62,13 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         uint256 expiresAt;
     }
 
+    struct BotSpec {
+        bytes32 weightHash;
+        bytes32 behaviorSig;
+        bytes32 promptHash;
+        IVault.Tier tier;
+    }
+
     struct EnrollmentRecord {
         uint256 activeVersion;
         bytes32 activeBotId;
@@ -212,6 +219,13 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         );
     }
 
+    /// @notice Full enrollment record for `agentId` as a single struct.
+    function getEnrollment(
+        uint256 agentId
+    ) external view returns (EnrollmentRecord memory) {
+        return enrollments[agentId];
+    }
+
     /// @notice Domain-separated versioned botId matching Phase 1 spec.
     function deriveVersionedBotId(
         uint256 agentId,
@@ -255,10 +269,10 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         bytes32 behaviorSig,
         bytes32 promptHash,
         IVault.Tier tier
-    ) external onlyPinnedChain nonReentrant returns (bytes32 botId) {
+    ) external nonReentrant onlyPinnedChain returns (bytes32 botId) {
         (address liveOwner, address liveAgentWallet) = _readLiveIdentity(agentId);
         if (msg.sender != liveAgentWallet) revert UnauthorizedAgentWallet(msg.sender, liveAgentWallet);
-        return _enroll(agentId, liveOwner, liveAgentWallet, weightHash, behaviorSig, promptHash, tier);
+        return _enroll(agentId, liveOwner, liveAgentWallet, BotSpec(weightHash, behaviorSig, promptHash, tier));
     }
 
     /// @notice Open third-party enrollment authorized by an EIP-712 `AgentBVBinding` signature from `liveAgentWallet`.
@@ -269,11 +283,11 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         bytes32 behaviorSig,
         bytes32 promptHash,
         IVault.Tier tier
-    ) external onlyPinnedChain nonReentrant returns (bytes32 botId) {
+    ) external nonReentrant onlyPinnedChain returns (bytes32 botId) {
         if (message.version != 1) revert InvalidVersion(message.version);
         (address liveOwner, address liveAgentWallet) = _readLiveIdentity(message.agentId);
         _verifyAndConsumeBinding(message, signature, liveAgentWallet);
-        return _enroll(message.agentId, liveOwner, liveAgentWallet, weightHash, behaviorSig, promptHash, tier);
+        return _enroll(message.agentId, liveOwner, liveAgentWallet, BotSpec(weightHash, behaviorSig, promptHash, tier));
     }
 
     /// @notice Mandatory re-attestation after an ERC-8004 NFT transfer or agentWallet change (direct caller).
@@ -285,10 +299,11 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         bytes32 behaviorSig,
         bytes32 promptHash,
         IVault.Tier tier
-    ) external onlyPinnedChain nonReentrant returns (bytes32 newBotId) {
+    ) external nonReentrant onlyPinnedChain returns (bytes32 newBotId) {
         (address liveOwner, address liveAgentWallet) = _readLiveIdentity(agentId);
         if (msg.sender != liveAgentWallet) revert UnauthorizedAgentWallet(msg.sender, liveAgentWallet);
-        return _reattestOnTransfer(agentId, liveOwner, liveAgentWallet, weightHash, behaviorSig, promptHash, tier);
+        return
+            _reattestOnTransfer(agentId, liveOwner, liveAgentWallet, BotSpec(weightHash, behaviorSig, promptHash, tier));
     }
 
     /// @notice Mandatory re-attestation after an ERC-8004 NFT transfer using an EIP-712 `AgentBVBinding` signature.
@@ -299,14 +314,15 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         bytes32 behaviorSig,
         bytes32 promptHash,
         IVault.Tier tier
-    ) external onlyPinnedChain nonReentrant returns (bytes32 newBotId) {
+    ) external nonReentrant onlyPinnedChain returns (bytes32 newBotId) {
         EnrollmentRecord storage rec = enrollments[message.agentId];
         if (rec.activeVersion == 0) revert NotEnrolled(message.agentId);
         if (message.version != rec.activeVersion + 1) revert InvalidVersion(message.version);
         (address liveOwner, address liveAgentWallet) = _readLiveIdentity(message.agentId);
         _verifyAndConsumeBinding(message, signature, liveAgentWallet);
-        return
-            _reattestOnTransfer(message.agentId, liveOwner, liveAgentWallet, weightHash, behaviorSig, promptHash, tier);
+        return _reattestOnTransfer(
+            message.agentId, liveOwner, liveAgentWallet, BotSpec(weightHash, behaviorSig, promptHash, tier)
+        );
     }
 
     /// @notice Open the single pending-dispute window for `botId` in the current epoch.
@@ -315,7 +331,7 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
     function openPendingDisputeWindow(
         bytes32 botId,
         DisputeWindowKind kind
-    ) external onlyPinnedChain nonReentrant returns (uint256 epochIndex) {
+    ) external nonReentrant onlyPinnedChain returns (uint256 epochIndex) {
         if (!botIdRegistered[botId]) revert UnknownBotId(botId);
         uint256 agentId = botIdToAgentId[botId];
         EnrollmentRecord storage rec = enrollments[agentId];
@@ -395,7 +411,7 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
     /// Vault).
     function burnAgent(
         uint256 agentId
-    ) external onlyOwner onlyPinnedChain nonReentrant {
+    ) external nonReentrant onlyOwner onlyPinnedChain {
         EnrollmentRecord storage rec = enrollments[agentId];
         if (rec.activeVersion == 0) revert NotEnrolled(agentId);
         if (rec.burned) revert AgentIsBurned(agentId);
@@ -441,41 +457,35 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         uint256 agentId,
         address liveOwner,
         address liveAgentWallet,
-        bytes32 weightHash,
-        bytes32 behaviorSig,
-        bytes32 promptHash,
-        IVault.Tier tier
+        BotSpec memory spec
     ) internal returns (bytes32 botId) {
         EnrollmentRecord storage rec = enrollments[agentId];
         if (rec.burned) revert AgentIsBurned(agentId);
         if (rec.activeVersion != 0) revert AlreadyEnrolled(agentId);
-        _validateSelfEnrollTier(tier);
-        _enforceDenylist(weightHash, behaviorSig, promptHash);
+        _validateSelfEnrollTier(spec.tier);
+        _enforceDenylist(spec.weightHash, spec.behaviorSig, spec.promptHash);
 
-        uint256 version = 1;
-        botId = deriveVersionedBotId(agentId, version);
-        bool syncedToVault = _syncVaultRegistration(botId, weightHash, behaviorSig, promptHash, tier, liveAgentWallet);
+        botId = deriveVersionedBotId(agentId, 1);
+        bool syncedToVault = _syncVaultRegistration(botId, spec, liveAgentWallet);
 
-        enrollments[agentId] = EnrollmentRecord({
-            activeVersion: version,
-            activeBotId: botId,
-            attestedOwner: liveOwner,
-            attestedAgentWallet: liveAgentWallet,
-            weightHash: weightHash,
-            behaviorSig: behaviorSig,
-            promptHash: promptHash,
-            tier: tier,
-            active: true,
-            burned: false,
-            enrolledAt: block.timestamp,
-            lastAttestedAt: block.timestamp
-        });
+        rec.activeVersion = 1;
+        rec.activeBotId = botId;
+        rec.attestedOwner = liveOwner;
+        rec.attestedAgentWallet = liveAgentWallet;
+        rec.weightHash = spec.weightHash;
+        rec.behaviorSig = spec.behaviorSig;
+        rec.promptHash = spec.promptHash;
+        rec.tier = spec.tier;
+        rec.active = true;
+        rec.burned = false;
+        rec.enrolledAt = block.timestamp;
+        rec.lastAttestedAt = block.timestamp;
 
         botIdToAgentId[botId] = agentId;
-        botIdToVersion[botId] = version;
+        botIdToVersion[botId] = 1;
         botIdRegistered[botId] = true;
 
-        emit Enrolled(agentId, version, botId, liveOwner, liveAgentWallet, tier, syncedToVault);
+        emit Enrolled(agentId, 1, botId, liveOwner, liveAgentWallet, spec.tier, syncedToVault);
     }
 
     function _burnVaultBotIfOwned(
@@ -493,10 +503,7 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         uint256 agentId,
         address liveOwner,
         address liveAgentWallet,
-        bytes32 weightHash,
-        bytes32 behaviorSig,
-        bytes32 promptHash,
-        IVault.Tier tier
+        BotSpec memory spec
     ) internal returns (bytes32 newBotId) {
         EnrollmentRecord storage rec = enrollments[agentId];
         if (rec.activeVersion == 0) revert NotEnrolled(agentId);
@@ -505,8 +512,8 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
             revert ReattestationNotRequired(agentId);
         }
 
-        _validateSelfEnrollTier(tier);
-        _enforceDenylist(weightHash, behaviorSig, promptHash);
+        _validateSelfEnrollTier(spec.tier);
+        _enforceDenylist(spec.weightHash, spec.behaviorSig, spec.promptHash);
 
         uint256 oldVersion = rec.activeVersion;
         bytes32 oldBotId = rec.activeBotId;
@@ -520,10 +527,10 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         rec.activeBotId = newBotId;
         rec.attestedOwner = liveOwner;
         rec.attestedAgentWallet = liveAgentWallet;
-        rec.weightHash = weightHash;
-        rec.behaviorSig = behaviorSig;
-        rec.promptHash = promptHash;
-        rec.tier = tier;
+        rec.weightHash = spec.weightHash;
+        rec.behaviorSig = spec.behaviorSig;
+        rec.promptHash = spec.promptHash;
+        rec.tier = spec.tier;
         rec.active = true;
         rec.lastAttestedAt = block.timestamp;
 
@@ -531,29 +538,23 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         botIdToVersion[newBotId] = oldVersion + 1;
         botIdRegistered[newBotId] = true;
 
-        bool syncedToVault = _syncVaultRegistration(
-            newBotId, rec.weightHash, rec.behaviorSig, rec.promptHash, rec.tier, rec.attestedAgentWallet
-        );
-
+        bool syncedToVault = _syncVaultRegistration(newBotId, spec, liveAgentWallet);
         emit ReattestedOnTransfer(
             agentId,
             oldVersion,
-            rec.activeVersion,
+            oldVersion + 1,
             oldBotId,
             newBotId,
-            rec.attestedOwner,
-            rec.attestedAgentWallet,
-            rec.tier,
+            liveOwner,
+            liveAgentWallet,
+            spec.tier,
             syncedToVault
         );
     }
 
     function _syncVaultRegistration(
         bytes32 botId,
-        bytes32 weightHash,
-        bytes32 behaviorSig,
-        bytes32 promptHash,
-        IVault.Tier tier,
+        BotSpec memory spec,
         address liveAgentWallet
     ) internal returns (bool synced) {
         (,,,,, uint256 registeredAt) = vault.bots(botId);
@@ -565,7 +566,7 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
             return false;
         }
         if (vault.owner() == address(this)) {
-            vault.register(botId, weightHash, behaviorSig, promptHash, tier, liveAgentWallet);
+            vault.register(botId, spec.weightHash, spec.behaviorSig, spec.promptHash, spec.tier, liveAgentWallet);
             return true;
         }
         return false;
