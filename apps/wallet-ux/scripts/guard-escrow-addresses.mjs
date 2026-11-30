@@ -587,14 +587,44 @@ function findInterpolationEnd(text, bodyStart) {
   return -1
 }
 
+function isIdentifierTerminatedSlash(text, index) {
+  let i = index - 1
+  while (i >= 0 && /\s/.test(text[i])) i -= 1
+  if (i < 0) return false
+  if (!/[A-Za-z0-9_$]/.test(text[i])) return false
+  let start = i
+  while (start >= 0 && /[A-Za-z0-9_$]/.test(text[start])) start -= 1
+  const word = text.slice(start + 1, i + 1)
+  return !/^(?:return|case|throw|new|void|typeof|delete|in|of|else|await|yield|do)$/.test(word)
+}
+
+function quoteAfterRegexPunctuationPrefix(text, slash, end) {
+  let i = slash + 1
+  while (i < end) {
+    const char = text[i]
+    if (char === "\\") {
+      i += 1
+      if (i < end && (text[i] === "'" || text[i] === '"' || text[i] === "`")) return true
+      i += 1
+      continue
+    }
+    if (char === "'" || char === '"' || char === "`") return true
+    if (/[A-Za-z0-9_$]/.test(char)) return false
+    i += 1
+  }
+  return false
+}
+
 function shouldTreatAsRegex(text, index) {
   if (isRegexOpener(text, index)) return true
   if (text[index] !== "/") return false
   if (text[index + 1] === "/" || text[index + 1] === "*") return false
+  if (isIdentifierTerminatedSlash(text, index)) return false
   let i = index + 1
   while (i < text.length && /\s/.test(text[i])) i += 1
   const next = text[i]
-  return next === "'" || next === '"' || next === "`" || next === "["
+  if (next === "'" || next === '"' || next === "`" || next === "[") return true
+  return quoteAfterRegexPunctuationPrefix(text, index, skipRegex(text, index))
 }
 
 function isStringOpener(text, index) {
