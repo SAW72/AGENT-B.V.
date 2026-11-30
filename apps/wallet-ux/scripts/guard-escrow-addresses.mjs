@@ -872,14 +872,49 @@ function* eachCodeArrayOpen(text, from = 0, to = null) {
   }
 }
 
+
+function collectUntreatedCodeSlashes(text, codeMask) {
+  const slashes = []
+  for (let i = 0; i < text.length; i += 1) {
+    if (!codeMask[i]) continue
+    if (text[i] !== "/") continue
+    if (text[i + 1] === "/" || text[i + 1] === "*") continue
+    if (shouldTreatAsRegex(text, i)) continue
+    slashes.push(i)
+  }
+  return slashes
+}
+
+function buildAltCodeMask(text, slash, defaultMask) {
+  const mask = new Uint8Array(defaultMask)
+  const end = skipRegex(text, slash)
+  mask.fill(0, slash, end)
+  mask.fill(1, end)
+  buildCodeMask(text, mask, end)
+  return mask
+}
+
+function assertRetiredEscrowsOnMask(text, target, allowedRetired, codeMask) {
+  scanRetiredEscrowsKeys(text, `${target} retiredEscrows`, allowedRetired, codeMask)
+  assertNonLiteralRetiredEscrows(text, target, codeMask)
+}
+
 function assertBundleRetiredShapes(text, target, allowedRetired) {
   if (!/retiredEscrows\s*:\s*\[/.test(text)) {
     fail(`${target} has no plain retiredEscrows:[ array.`)
   }
 
   const codeMask = buildCodeMask(text)
-  scanRetiredEscrowsKeys(text, `${target} retiredEscrows`, allowedRetired, codeMask)
-  assertNonLiteralRetiredEscrows(text, target, codeMask)
+  assertRetiredEscrowsOnMask(text, target, allowedRetired, codeMask)
+  // Per-slash alt mask: force skipRegex at each untreated non-comment /
+  // that is in code under the default walk, then continue the walk from
+  // that end. Refuse if an alt mask exposes an unknown-escrow, mutate,
+  // or not-a-literal-array problem. shouldTreatAsRegex is unchanged
+  // (no next-token list extension, no punctuation walk past identifiers).
+  // The retired-count check stays on the default mask.
+  for (const slash of collectUntreatedCodeSlashes(text, codeMask)) {
+    assertRetiredEscrowsOnMask(text, target, allowedRetired, buildAltCodeMask(text, slash, codeMask))
+  }
   scanJsonLikeStrings(text, target, allowedRetired)
 
   for (const match of text.matchAll(/PINNED_RETIRED_ESCROWS\s*=\s*\[/g)) {
