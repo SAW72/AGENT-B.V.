@@ -70,6 +70,7 @@ function bundleSource(retiredCount) {
     `eip712:{name:\`AgentBVBinding\`,version:\`1\`,chainId:84532,verifyingContract:\`${LIVE_ESCROW}\`,primaryType:\`AgentBVBinding\`}`,
     `retiredEscrows:[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
     `NM=[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+    `({className:\`card\`,"aria-labelledby":\`bvt-heading\`})`,
     ...PHRASES,
   ].join("\n")
   const padRetired = Math.max(0, retiredCount - 2)
@@ -668,6 +669,110 @@ describe("guard-escrow-addresses", () => {
     const cli = runNode("scripts/guard-escrow-addresses.mjs", ["--phase1-binding", bad], env)
     expect(cli.status).toBe(1)
     expect(cli.stderr).toMatch(/Escrow address guard failed: the --phase1-binding flag is test-only/)
+  })
+
+  it("fails when a comment sits between the retiredEscrows key and the colon", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) => `${text}\nvar q1={retiredEscrows/**/:["${unknown}"]}\n`)
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when the retiredEscrows key is unicode-escaped", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) => `${text}\nvar q2={retiredEscrow\\u0073:["${unknown}"]}\n`)
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when retiredEscrows is used as an object shorthand property", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nvar retiredEscrows=["${unknown}"];var q3={retiredEscrows}\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/non-literal form/)
+  })
+
+  it("fails when retiredEscrows is mutated with push", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) => `${text}\nEM.retiredEscrows.push("${unknown}")\n`)
+    expect(() => assertBundle(directory, expected)).toThrow(/assignment or method call/)
+  })
+
+  it("fails when retiredEscrows is assigned later", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) => `${text}\nvar q4={};q4.retiredEscrows=["${unknown}"]\n`)
+    expect(() => assertBundle(directory, expected)).toThrow(/assignment or method call/)
+  })
+
+  it("fails when a JSON.parse string uses a unicode-escaped retiredEscrows key", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nvar q11=JSON.parse('{"retiredEscrow\\\\u0073":["${unknown}"]}')\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a minified retired-address array starts with an expression before retired and unknown addresses", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(
+        `NM=[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+        `NM=[void 0||\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`,\`${unknown}\`]`,
+      ),
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/only quoted 0x-addresses, commas and whitespace/)
+  })
+
+  it("fails when an extra declarator sits between a swapped minified live pin and the retired list", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) =>
+      text.replace(
+        `NM=[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+        `MM=\`${unknown}\`,ZZ=1,NM=[\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`]`,
+      ),
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/minified PINNED_ESCROW is .* not the live escrow/)
+  })
+
+  it("accepts a harmless prose string that mentions retiredEscrows", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nvar m1="see retiredEscrows: [list] in the docs"\nvar m2="retiredEscrows: none"\nlet e=FM(EM.retiredEscrows),t=FM(NM);var BM=FM(EM.retiredEscrows)\n`,
+    )
+    expect(() => assertBundle(directory, expected)).not.toThrow()
+  })
+
+  it("still refuses a retiredEscrows variable binding so the N9d hole stays closed", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) => `${text}\nvar q10={retiredEscrows:BM}\n`)
+    expect(() => assertBundle(directory, expected)).toThrow(/is not a literal array/)
+  })
+
+  it("fails when a planted PINNED_ESCROW literal is not the live escrow", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) => `${text}\nconst PINNED_ESCROW = "${unknown}"\n`)
+    expect(() => assertBundle(directory, expected)).toThrow(/PINNED_ESCROW is .* not the live escrow/)
+  })
+
+  it("fails with a clean guard error when the phase1-binding file is JSON null", () => {
+    const empty = join(tempDir(), "null-phase1-binding.json")
+    writeFileSync(empty, "null")
+    expect(() => loadPhase1Binding(empty)).toThrow(/could not be read or parsed: not an object/)
+    const cli = runNode("scripts/guard-escrow-addresses.mjs", ["--phase1-binding", empty])
+    expect(cli.status).toBe(1)
+    expect(cli.stderr).toMatch(/Escrow address guard failed: phase1-binding could not be read or parsed: not an object/)
+    expect(cli.stderr).not.toMatch(/TypeError/)
+    expect(cli.stderr).not.toMatch(/^\s*at /m)
+  })
+
+  it("fails when a verifyingContract address has no binding or challenge context", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) => `${text}\nvar dd={name:"Other",verifyingContract:"${unknown}"}\n`)
+    expect(() => assertBundle(directory, expected)).toThrow(
+      /verifyingContract is .* which is not the live escrow or the Identity Registry/,
+    )
   })
 })
 
