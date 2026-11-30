@@ -131,6 +131,69 @@ contract UpgradeSafeTo2Of3Test is Test {
         assertEq(threshAfter, 2);
     }
 
+    function _safeWith(
+        address a,
+        address b,
+        address c
+    ) internal returns (MockSafeOwnerManager) {
+        address[] memory owners = new address[](3);
+        owners[0] = a;
+        owners[1] = b;
+        owners[2] = c;
+        return new MockSafeOwnerManager(owners, 2);
+    }
+
+    function _timelockFor(
+        address safe
+    ) internal returns (TimelockController) {
+        address[] memory roles = new address[](1);
+        roles[0] = safe;
+        return new TimelockController(86_400, roles, roles, address(0));
+    }
+
+    function test_prerequisiteRejectsZeroSentinelAndDuplicateOwners() public {
+        MockSafeOwnerManager zeroSafe = _safeWith(owner1, address(0), hwOwner);
+        TimelockController tlZero = _timelockFor(address(zeroSafe));
+        vm.expectRevert("UpgradeSafeTo2Of3: zero Safe owner");
+        upgradeScript.verifyPreCutoverPrerequisite(address(zeroSafe), address(tlZero));
+
+        MockSafeOwnerManager sentinelSafe = _safeWith(owner1, owner2, address(0x1));
+        TimelockController tlSentinel = _timelockFor(address(sentinelSafe));
+        vm.expectRevert("UpgradeSafeTo2Of3: sentinel Safe owner");
+        upgradeScript.verifyPreCutoverPrerequisite(address(sentinelSafe), address(tlSentinel));
+
+        // 3 slots but only 2 real signers: threshold 2 of "3" would freeze on one key loss.
+        MockSafeOwnerManager dupSafe = _safeWith(owner1, owner2, owner1);
+        TimelockController tlDup = _timelockFor(address(dupSafe));
+        vm.expectRevert("UpgradeSafeTo2Of3: duplicate Safe owner");
+        upgradeScript.verifyPreCutoverPrerequisite(address(dupSafe), address(tlDup));
+
+        // Duplicate-owner Safe also blocks the adapter deploy gate.
+        vm.expectRevert("UpgradeSafeTo2Of3: duplicate Safe owner");
+        deployScript.assertSafe2Of3Prerequisite(upgradeScript, address(dupSafe), address(tlDup));
+
+        // Three distinct real owners pass.
+        MockSafeOwnerManager goodSafe = _safeWith(owner1, owner2, hwOwner);
+        TimelockController tlGood = _timelockFor(address(goodSafe));
+        (bool ready, uint256 count, uint256 threshold) =
+            upgradeScript.verifyPreCutoverPrerequisite(address(goodSafe), address(tlGood));
+        assertTrue(ready);
+        assertEq(count, 3);
+        assertEq(threshold, 2);
+    }
+
+    function test_prerequisiteFalseForMissingCodeOrRoles() public {
+        (bool ready,,) = upgradeScript.verifyPreCutoverPrerequisite(address(0), address(timelock));
+        assertFalse(ready);
+        (ready,,) = upgradeScript.verifyPreCutoverPrerequisite(address(mockSafe), address(0));
+        assertFalse(ready);
+
+        // Real 2-of-3 Safe, but timelock roles held by someone else.
+        MockSafeOwnerManager goodSafe = _safeWith(owner1, owner2, hwOwner);
+        (ready,,) = upgradeScript.verifyPreCutoverPrerequisite(address(goodSafe), address(timelock));
+        assertFalse(ready);
+    }
+
     function test_deployAdapterBlockedUntilSafe2Of3PrerequisiteMet() public {
         MockERC8004IdentityRegistry reg = new MockERC8004IdentityRegistry();
         vm.startPrank(address(timelock));

@@ -12,9 +12,29 @@
 2. **ERC-8004-aware Vault adapter (`contracts/ERC8004VaultAdapter.sol`):**
    - Additive contract; live `contracts/Vault.sol`, `contracts/Denylist.sol`, and `contracts/BotAttestationEscrow.sol` remain untouched.
    - Pinned strictly to Base Sepolia (`chainId == 84532`), live ERC-8004 Identity Registry (`0x8004A818BFB912233c491871b3d84c89A494BD9e`), live Vault (`0x1463D664fA467FBCDA4B05443434494f05e565bc`), and live Escrow (`0x3d660502D75f1e97b08c110255921b437A3C4C42`).
-   - Explicitly rejects retired escrows (`0x141214F04b0E1d949B6e6bf32D019Ad7Ab5B284c`, `0x1069aA6597f08F1E8B8ad39AA40EDE1D0c77298d`) in both constructor and EIP-712 binding verification.
-   - Exact Phase 1 `botId` derivation: `keccak256(abi.encode(uint256(84532), address(identityRegistry), uint256(agentId), uint256(version)))` (`version >= 1`).
+   - Explicitly rejects retired escrows (`0x141214F04b0E1d949B6e6bf32D019Ad7Ab5B284c`, `0x1069aA6597f08F1E8B8ad39AA40EDE1D0c77298d`) in both constructor and EIP-712 binding verification, and rejects the superseded Vault (`0xa1a067D2F58Ae54d4bb5Ec06d893B29E23A45CB7`, `SupersededVault`) in the constructor.
+   - Constructor requires pairwise distinct `(identityRegistry, vault, escrow)` (`DuplicateAddress`), non-zero addresses, and code at each of the three.
+   - Exact Phase 1 `botId` derivation: `keccak256(abi.encode(uint256(84532), address(identityRegistry), uint256(agentId), uint256(version)))` (`version >= 1`). Vector: `(10976, 1)` = `0x0bf6ee34a7f5bd619fd4a96621adf4f0595591432f72d036530fe6cfcb854330`.
    - **Re-attestation on transfer:** `isAttestationValid(agentId)` and `isActiveVerifiedBot(botId)` read live `ownerOf(agentId)` and `getAgentWallet(agentId)`. Any ERC-8004 NFT transfer or wallet change immediately invalidates attestation until the new `agentWallet` calls `reattestOnTransfer` or `reattestOnTransferWithBinding`, which increments `version`, supersedes the prior `botId` (and burns it on `Vault` when the adapter owns `Vault`), re-checks `Denylist`, and binds the new `(owner, agentWallet)`.
-   - **Single hard pending-dispute cap per bot per epoch:** `1` per bot per epoch, `604800`s (7d) default, governance bounds `[86400, 2592000]` (`[24h, 30d]`). Recovery and hostile transfer share one pending dispute cap per bot per epoch, with no arbitrator discretion on a second window.
+   - **Per-botId attestation snapshot:** `botIdAttestation[botId] = (owner, agentWallet)` is written once at enroll / re-attest and never overwritten. `HostileTransfer` authorization uses this per-`botId` snapshot (or the live owner/wallet), so a thief re-attesting to `v2` cannot lock the displaced `v1` owner out of a `HostileTransfer` dispute on `v1`. `Recovery` requires the live owner or live agentWallet.
+   - **Single hard pending-dispute cap per agent:** one window per `agentId` across all versions. Opening a window sets `nextAllowedDisputeAt[agentId] = block.timestamp + epochLengthSeconds`; the next open reverts `PendingDisputeCapReached(agentId, nextAllowedAt, existingKind)` while `block.timestamp < nextAllowedDisputeAt[agentId]`. The value is monotonic, so `setEpochLengthSeconds` only affects windows opened after the change and never unlocks an active window early. Re-attesting to a new version does not reset the window. `epochLengthSeconds` defaults to `604800`s (7d) with governance bounds `[86400, 2592000]` (`[24h, 30d]`). Recovery and hostile transfer share the cap, with no arbitrator discretion on a second window. State: `nextAllowedDisputeAt`, `latestDisputeWindow` (`opened, kind, openedBy, botId, openedAt, closesAt`), `disputeWindowCount`. `canOpenPendingDisputeWindow(botId, ts)` returns `(allowed, nextAllowedAt, hasExisting, existingKind)`.
+   - **Vault ownership:** the live `Vault` is `Ownable2Step`. Governance hands it to the adapter with `Vault.transferOwnership(adapter)` and then `adapter.acceptVaultOwnership()` (`onlyOwner onlyPinnedChain`). `adapter.transferVaultOwnership(newOwner)` (`onlyOwner onlyPinnedChain`, non-zero) starts a handoff away from the adapter; `newOwner` completes it with `Vault.acceptOwnership()`. Events: `VaultOwnershipAccepted`, `VaultOwnershipTransferStarted`. `contracts/Vault.sol` is not modified; the adapter calls it through `IVaultOwnable2Step`.
+   - **Governance guards:** `renounceOwnership()` always reverts `RenounceOwnershipDisabled`. `setEpochLengthSeconds` and `setMaxSelfEnrollTier` are `onlyOwner onlyPinnedChain`.
 3. **Open third-party enrollment:**
-   - Any holder of an ERC-8004 `agentId` with a non-zero `getAgentWallet(agentId)` can self-enroll directly (`enroll`) or via EIP-712 `AgentBVBinding` signature (`enrollWithBinding`), gated by fail-closed `Denylist.check(...) == None` and `maxSelfEnrollTier` (default `Tier.Financial`).
+   - Any holder of an ERC-8004 `agentId` with a non-zero `getAgentWallet(agentId)` can self-enroll directly (`enroll`) or via a signed Phase 2 binding (`enrollWithBinding(message, signature)`), gated by fail-closed `Denylist.check(...) == None` and `maxSelfEnrollTier` (default `Tier.Financial`).
+
+## Phase 2 EIP-712 binding
+
+Phase 2 signatures use their own domain, so Phase 1 `AgentBVBinding` signatures (domain `"AgentBVBinding"` / `"1"`, `verifyingContract = escrow`) are never accepted by the adapter, and Phase 2 signatures are not valid for Phase 1.
+
+- Domain: `EIP712Domain(name = "AgentBV-ERC8004VaultAdapter", version = "2", chainId = 84532, verifyingContract = address(adapter))`.
+- Primary type:
+
+```
+AgentBVAdapterBinding(uint256 agentId,uint256 version,bytes32 botId,address vault,address escrow,address agentWallet,bytes32 weightHash,bytes32 behaviorSig,bytes32 promptHash,uint8 tier,uint8 actionKind,uint256 issuedAt,uint256 expiresAt)
+```
+
+- `actionKind`: `0 = Enroll` (only `enrollWithBinding`, `version == 1`), `1 = Reattest` (only `reattestOnTransferWithBinding`, `version == activeVersion + 1`). A mismatch reverts `WrongBindingAction`.
+- Every `BotSpec` field (`weightHash`, `behaviorSig`, `promptHash`, `tier`) is signed and is read only from the signed message, so a relayer cannot front-run with different fingerprints (reverts `SignerMismatch`).
+- Checks, in order: pinned chain, `vault == live Vault` (`UnpinnedVault`), escrow not retired (`RetiredEscrow`), `escrow == live Escrow` (`UnpinnedEscrow`), `version != 0`, `botId == deriveVersionedBotId(agentId, version)` (`BotIdMismatch`), `agentWallet == live getAgentWallet(agentId)` (`UnauthorizedAgentWallet`), `expiresAt > issuedAt` (`InvalidValidityWindow`), `block.timestamp < expiresAt` (`BindingExpired`), digest unused (`BindingAlreadyUsed`), signer is `agentWallet` (`SignerMismatch`).
+- `hashBindingMessage(message)` returns the digest; `bindingDomainSeparator()` returns the domain separator.

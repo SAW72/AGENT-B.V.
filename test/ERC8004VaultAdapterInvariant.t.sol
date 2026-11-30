@@ -20,8 +20,15 @@ contract AdapterHandler is Test {
 
     bytes32[] public supersededBotIds;
     bytes32[] public trackedBotIds;
-    mapping(bytes32 botId => mapping(uint256 epochIndex => uint256 opens)) public ghostWindowOpens;
-    uint256 public maxGhostOpensPerBotEpoch;
+    /// @notice Ghost wall-clock tracking per agentId (all versions share one cap).
+    mapping(uint256 agentId => uint256 ts) public ghostLastOpenAt;
+    mapping(uint256 agentId => uint256 len) public ghostLenAtLastOpen;
+    mapping(uint256 agentId => uint256 count) public ghostOpens;
+    mapping(uint256 agentId => uint256 ts) public ghostMaxNextAllowed;
+    uint256 public separationViolations;
+    uint256 public monotonicViolations;
+    uint256 public totalOpens;
+    uint256 public epochLengthChanges;
 
     constructor(
         ERC8004VaultAdapter adapter_,
@@ -91,16 +98,34 @@ contract AdapterHandler is Test {
         if (trackedBotIds.length == 0) return;
         bytes32 botId = trackedBotIds[botIdx % trackedBotIds.length];
         uint256 agentId = adapter.botIdToAgentId(botId);
-        address caller = registry.ownerOf(agentId);
+        // Hostile disputes come from this botId's attested (possibly displaced) owner; recovery from the live owner.
+        (address attestedOwner,) = adapter.botIdAttestation(botId);
+        address caller = hostile ? attestedOwner : registry.ownerOf(agentId);
         ERC8004VaultAdapter.DisputeWindowKind kind = hostile
             ? ERC8004VaultAdapter.DisputeWindowKind.HostileTransfer
             : ERC8004VaultAdapter.DisputeWindowKind.Recovery;
+        uint256 lenNow = adapter.epochLengthSeconds();
         vm.prank(caller);
-        try adapter.openPendingDisputeWindow(botId, kind) returns (uint256 epochIndex) {
-            uint256 opens = ghostWindowOpens[botId][epochIndex] + 1;
-            ghostWindowOpens[botId][epochIndex] = opens;
-            if (opens > maxGhostOpensPerBotEpoch) maxGhostOpensPerBotEpoch = opens;
+        try adapter.openPendingDisputeWindow(botId, kind) returns (uint256) {
+            if (ghostOpens[agentId] > 0 && block.timestamp < ghostLastOpenAt[agentId] + ghostLenAtLastOpen[agentId]) {
+                separationViolations++;
+            }
+            uint256 nextAllowed = adapter.nextAllowedDisputeAt(agentId);
+            if (nextAllowed < ghostMaxNextAllowed[agentId] || nextAllowed != block.timestamp + lenNow) {
+                monotonicViolations++;
+            }
+            ghostMaxNextAllowed[agentId] = nextAllowed;
+            ghostLastOpenAt[agentId] = block.timestamp;
+            ghostLenAtLastOpen[agentId] = lenNow;
+            ghostOpens[agentId]++;
+            totalOpens++;
         } catch { }
+    }
+
+    function warpSmall(
+        uint256 delta
+    ) external {
+        vm.warp(block.timestamp + bound(delta, 1, 2 days));
     }
 
     function warpForward(
@@ -115,6 +140,7 @@ contract AdapterHandler is Test {
         uint256 len = bound(rawLength, 86_400, 2_592_000);
         vm.prank(governance);
         adapter.setEpochLengthSeconds(len);
+        epochLengthChanges++;
     }
 
     function supersededCount() external view returns (uint256) {
@@ -153,8 +179,8 @@ contract ERC8004VaultAdapterInvariantTest is StdInvariant, Test {
 
         vm.prank(governance);
         v.transferOwnership(address(adapter));
-        vm.prank(address(adapter));
-        v.acceptOwnership();
+        vm.prank(governance);
+        adapter.acceptVaultOwnership();
 
         handler = new AdapterHandler(adapter, registry, governance);
         targetContract(address(handler));
@@ -166,8 +192,19 @@ contract ERC8004VaultAdapterInvariantTest is StdInvariant, Test {
         assertLe(len, adapter.MAX_EPOCH_LENGTH_SECONDS());
     }
 
-    function invariant_atMostOnePendingDisputePerBotPerEpoch() public view {
-        assertLe(handler.maxGhostOpensPerBotEpoch(), 1);
+    /// @notice Consecutive dispute opens for an agentId (any version) are separated by at least the epoch length
+    ///         in force at the earlier open, even across `setEpochLengthSeconds` changes.
+    function invariant_atMostOnePendingDisputePerAgentPerWindow() public view {
+        assertEq(handler.separationViolations(), 0);
+    }
+
+    /// @notice `nextAllowedDisputeAt[agentId]` never decreases and equals open time + epoch length at open.
+    function invariant_nextAllowedDisputeAtMonotonic() public view {
+        assertEq(handler.monotonicViolations(), 0);
+        for (uint256 agentId = 1; agentId <= 4; agentId++) {
+            assertEq(adapter.nextAllowedDisputeAt(agentId), handler.ghostMaxNextAllowed(agentId));
+            assertEq(adapter.disputeWindowCount(agentId), handler.ghostOpens(agentId));
+        }
     }
 
     function invariant_supersededBotIdsNeverActive() public view {

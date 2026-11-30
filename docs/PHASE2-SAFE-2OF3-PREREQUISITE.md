@@ -37,3 +37,13 @@ Re-run Step 1 and confirm:
 - `Live threshold: 2`
 - `Action: already-2-of-3`
 - `UpgradeSafeTo2Of3.verifyPreCutoverPrerequisite(SAFE, GOVERNANCE_TIMELOCK)` returns `ready == true` (which unblocks `script/DeployERC8004VaultAdapter.s.sol`).
+
+`verifyPreCutoverPrerequisite(safe, timelock)` returns `ready == true` only when:
+- `safe` and `timelock` both have code (otherwise `ready == false`).
+- Every Safe owner is a real, distinct address. A zero owner, the Safe sentinel `0x1`, or a duplicate owner reverts (`UpgradeSafeTo2Of3: zero Safe owner`, `sentinel Safe owner`, `duplicate Safe owner`), because the reported owner count would overstate real signers.
+- Owners `>= 3`, threshold `>= 2`, and threshold `<` owners (one lost key cannot freeze governance).
+- The same Safe still holds `PROPOSER_ROLE`, `EXECUTOR_ROLE`, and `CANCELLER_ROLE` on the timelock, and `address(0)` does not hold `EXECUTOR_ROLE`.
+
+## Step 4: Vault handoff to the adapter (after deploy, governance-only)
+
+After the adapter is deployed with `governance = GOVERNANCE_TIMELOCK`, governance (through the timelock) calls `Vault.transferOwnership(adapter)` and then `adapter.acceptVaultOwnership()`. To move `Vault` off the adapter later, governance calls `adapter.transferVaultOwnership(newOwner)` and `newOwner` calls `Vault.acceptOwnership()`. Adapter `renounceOwnership()` is disabled. None of this is part of the current draft; nothing is deployed or broadcast.

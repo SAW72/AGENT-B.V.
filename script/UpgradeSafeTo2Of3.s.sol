@@ -99,6 +99,8 @@ contract UpgradeSafeTo2Of3 is Script {
     ///      1. Safe has >= 3 owners, threshold >= 2, and threshold < owners (single key loss cannot freeze governance).
     ///      2. Same Safe address still holds PROPOSER_ROLE, EXECUTOR_ROLE, and CANCELLER_ROLE on GOVERNANCE_TIMELOCK
     ///         (zero role migrations required).
+    ///      3. Every Safe owner is a real, distinct address: reverts on `address(0)`, the Safe sentinel `0x1`, or a
+    ///         duplicate owner, because any of those means the reported owner count overstates real signers.
     function verifyPreCutoverPrerequisite(
         address safe,
         address timelock
@@ -107,7 +109,9 @@ contract UpgradeSafeTo2Of3 is Script {
         if (timelock == address(0) || timelock.code.length == 0) return (false, 0, 0);
 
         ISafeOwnerManager manager = ISafeOwnerManager(safe);
-        ownerCount = manager.getOwners().length;
+        address[] memory owners = manager.getOwners();
+        assertDistinctNonZeroOwners(owners);
+        ownerCount = owners.length;
         threshold = manager.getThreshold();
 
         bool safe2Of3Ready = ownerCount >= TARGET_OWNER_COUNT && threshold >= TARGET_THRESHOLD && threshold < ownerCount;
@@ -116,6 +120,19 @@ contract UpgradeSafeTo2Of3 is Script {
             && ac.hasRole(CANCELLER_ROLE, safe) && !ac.hasRole(EXECUTOR_ROLE, address(0));
 
         ready = safe2Of3Ready && rolesIntact;
+    }
+
+    /// @notice Revert on a zero, sentinel, or duplicate Safe owner.
+    function assertDistinctNonZeroOwners(
+        address[] memory owners
+    ) public pure {
+        for (uint256 i = 0; i < owners.length; i++) {
+            if (owners[i] == address(0)) revert("UpgradeSafeTo2Of3: zero Safe owner");
+            if (owners[i] == SENTINEL_OWNERS) revert("UpgradeSafeTo2Of3: sentinel Safe owner");
+            for (uint256 j = 0; j < i; j++) {
+                if (owners[i] == owners[j]) revert("UpgradeSafeTo2Of3: duplicate Safe owner");
+            }
+        }
     }
 
     /// @notice Cross-check `deployments/base-sepolia.json` so pinned Safe and Timelock match the deployment book.

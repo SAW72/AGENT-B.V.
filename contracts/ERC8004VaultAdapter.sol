@@ -11,18 +11,30 @@ import { IDenylist } from "./Denylist.sol";
 import { IVault } from "./interfaces/IVault.sol";
 import { IERC8004IdentityRegistry } from "./interfaces/IERC8004IdentityRegistry.sol";
 
+/// @notice Ownable2Step surface of the live `Vault` used by the adapter. `contracts/Vault.sol` is not modified.
+interface IVaultOwnable2Step {
+    function acceptOwnership() external;
+    function transferOwnership(
+        address newOwner
+    ) external;
+}
+
 /// @title ERC8004VaultAdapter
 /// @notice Phase 2 ERC-8004-aware Vault adapter for Base Sepolia (chainId 84532, test-only).
 /// @dev Enforces:
 ///      1. Domain-separated versioned botId derivation matching Phase 1:
 ///         keccak256(abi.encode(uint256(84532), address(identityRegistry), uint256(agentId), uint256(version))).
 ///      2. Open third-party enrollment gated by live ERC-8004 `getAgentWallet(agentId)` and fail-closed `Denylist`.
+///         Signed enrollment uses a Phase 2-only EIP-712 domain (`verifyingContract = address(this)`) that signs
+///         every `BotSpec` field, so Phase 1 `AgentBVBinding` signatures are never accepted here.
 ///      3. Mandatory re-attestation on ERC-8004 NFT transfer or agentWallet change (bumping `version` and superseding
-///         the prior `botId`).
-///      4. Single hard pending-dispute cap per bot per epoch (`1` per bot per epoch; 7-day default `604800`s;
-///         governance bounds `[86400, 2592000]`; recovery and hostile transfer share the single cap with no
-///         arbitrator discretion or override).
-///      5. Live Vault and live Escrow allowlist pinning with explicit rejection of retired escrows.
+///         the prior `botId`). Each `botId` keeps its own attested `(owner, agentWallet)` snapshot.
+///      4. Single hard pending-dispute cap per agent (`1` per `agentId` across all versions per window; a window
+///         is `epochLengthSeconds` of wall-clock time from the open, 7-day default `604800`s, governance bounds
+///         `[86400, 2592000]`). `nextAllowedDisputeAt[agentId]` is monotonic, so an epoch-length change never
+///         unlocks an active window early. Recovery and hostile transfer share the cap with no override.
+///      5. Live Vault and live Escrow allowlist pinning with explicit rejection of retired escrows and the
+///         superseded Vault.
 contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
     /// @notice Base Sepolia chain ID. Phase 2 is strictly test-only on Base Sepolia.
     uint256 public constant PINNED_CHAIN_ID = 84532;
@@ -31,19 +43,24 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
     address public constant RETIRED_ESCROW_V1 = 0x141214F04b0E1d949B6e6bf32D019Ad7Ab5B284c;
     address public constant RETIRED_ESCROW_ESCM1 = 0x1069aA6597f08F1E8B8ad39AA40EDE1D0c77298d;
 
-    /// @notice Single hard pending-dispute cap per bot per epoch.
-    uint256 public constant PENDING_DISPUTE_CAP_PER_BOT_PER_EPOCH = 1;
+    /// @notice Superseded Base Sepolia Vault (still points at the old Denylist). Never pinnable.
+    address public constant SUPERSEDED_VAULT = 0xa1a067D2F58Ae54d4bb5Ec06d893B29E23A45CB7;
+
+    /// @notice Single hard pending-dispute cap per agentId (all versions) per window.
+    uint256 public constant PENDING_DISPUTE_CAP_PER_AGENT_PER_WINDOW = 1;
     uint256 public constant DEFAULT_EPOCH_LENGTH_SECONDS = 604_800; // 7 days
     uint256 public constant MIN_EPOCH_LENGTH_SECONDS = 86_400; // 24 hours
     uint256 public constant MAX_EPOCH_LENGTH_SECONDS = 2_592_000; // 30 days
 
-    /// @notice EIP-712 domain and struct typehashes matching Phase 1 `AgentBVBinding` v1.
+    /// @notice Phase 2-only EIP-712 domain and struct typehash. Distinct name, version, verifyingContract, and
+    ///         primary type from Phase 1 `AgentBVBinding` (`"AgentBVBinding"`, `"1"`, escrow), so signatures are
+    ///         never interchangeable between phases.
     bytes32 public constant EIP712_DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
-    bytes32 public constant BINDING_DOMAIN_NAME_HASH = keccak256("AgentBVBinding");
-    bytes32 public constant BINDING_DOMAIN_VERSION_HASH = keccak256("1");
+    bytes32 public constant BINDING_DOMAIN_NAME_HASH = keccak256("AgentBV-ERC8004VaultAdapter");
+    bytes32 public constant BINDING_DOMAIN_VERSION_HASH = keccak256("2");
     bytes32 public constant BINDING_TYPEHASH = keccak256(
-        "AgentBVBinding(uint256 agentId,uint256 version,bytes32 botId,address vault,address escrow,address agentWallet,uint256 issuedAt,uint256 expiresAt)"
+        "AgentBVAdapterBinding(uint256 agentId,uint256 version,bytes32 botId,address vault,address escrow,address agentWallet,bytes32 weightHash,bytes32 behaviorSig,bytes32 promptHash,uint8 tier,uint8 actionKind,uint256 issuedAt,uint256 expiresAt)"
     );
 
     enum DisputeWindowKind {
@@ -51,6 +68,14 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         HostileTransfer
     }
 
+    /// @notice Which entrypoint a signed binding authorizes. Signed, so an enroll signature cannot re-attest.
+    enum BindingAction {
+        Enroll,
+        Reattest
+    }
+
+    /// @notice Phase 2 signed binding. Every field is static, so `abi.encode(BINDING_TYPEHASH, message)` equals
+    ///         the EIP-712 `encodeData` of the 13 members in declaration order (enums encode as `uint8`).
     struct AgentBindingMessage {
         uint256 agentId;
         uint256 version;
@@ -58,6 +83,11 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         address vault;
         address escrow;
         address agentWallet;
+        bytes32 weightHash;
+        bytes32 behaviorSig;
+        bytes32 promptHash;
+        IVault.Tier tier;
+        BindingAction actionKind;
         uint256 issuedAt;
         uint256 expiresAt;
     }
@@ -84,11 +114,20 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         uint256 lastAttestedAt;
     }
 
+    /// @notice Attested identity snapshot frozen per versioned `botId` at enroll / re-attest time.
+    struct BotAttestation {
+        address owner;
+        address agentWallet;
+    }
+
+    /// @notice Most recent pending-dispute window for an agent (all versions share it).
     struct PendingDisputeWindow {
         bool opened;
         DisputeWindowKind kind;
-        uint256 openedAt;
         address openedBy;
+        bytes32 botId;
+        uint256 openedAt;
+        uint256 closesAt;
     }
 
     IERC8004IdentityRegistry public immutable identityRegistry;
@@ -112,8 +151,18 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
     mapping(bytes32 botId => bool) public isSuperseded;
     mapping(bytes32 botId => bytes32 nextBotId) public supersededBy;
 
-    /// @notice Single shared pending-dispute slot per (botId, epochIndex). Append-only; no override or delete.
-    mapping(bytes32 botId => mapping(uint256 epochIndex => PendingDisputeWindow)) public pendingDisputeWindows;
+    /// @notice Attested `(owner, agentWallet)` per versioned botId. Never overwritten by later re-attestation.
+    mapping(bytes32 botId => BotAttestation) public botIdAttestation;
+
+    /// @notice Earliest wall-clock time the next pending-dispute window may open for `agentId` (any version).
+    ///         Set to `block.timestamp + epochLengthSeconds` on open. Monotonic; governance cannot lower it.
+    mapping(uint256 agentId => uint256 timestamp) public nextAllowedDisputeAt;
+
+    /// @notice Latest pending-dispute window per agentId. No override or delete.
+    mapping(uint256 agentId => PendingDisputeWindow) public latestDisputeWindow;
+
+    /// @notice Number of pending-dispute windows ever opened per agentId.
+    mapping(uint256 agentId => uint256 count) public disputeWindowCount;
 
     /// @notice Replay guard for signed EIP-712 AgentBVBinding messages.
     mapping(bytes32 digest => bool) public usedBindingDigests;
@@ -148,17 +197,24 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         uint256 indexed epochIndex,
         DisputeWindowKind kind,
         address openedBy,
-        uint256 openedAt
+        uint256 openedAt,
+        uint256 closesAt
     );
 
     event EpochLengthUpdated(uint256 oldLengthSeconds, uint256 newLengthSeconds);
     event MaxSelfEnrollTierUpdated(IVault.Tier oldTier, IVault.Tier newTier);
+    event VaultOwnershipTransferStarted(address indexed vault, address indexed newOwner);
+    event VaultOwnershipAccepted(address indexed vault, address indexed newOwner);
 
     error WrongChain(uint256 actual, uint256 expected);
     error ZeroAddress();
     error NotContract(address target);
     error RetiredEscrow(address escrowAddress);
     error UnpinnedVault(address vaultAddress);
+    error SupersededVault(address vaultAddress);
+    error DuplicateAddress(address addr);
+    error RenounceOwnershipDisabled();
+    error WrongBindingAction(BindingAction expected, BindingAction actual);
     error UnpinnedEscrow(address escrowAddress);
     error InvalidVersion(uint256 version);
     error BotIdMismatch(bytes32 expected, bytes32 actual);
@@ -179,7 +235,7 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
     error VaultOperatorMismatch(bytes32 botId, address vaultOperator, address expectedAgentWallet);
     error EpochLengthOutOfRange(uint256 epochLengthSeconds);
     error UnknownBotId(bytes32 botId);
-    error PendingDisputeCapReached(bytes32 botId, uint256 epochIndex, DisputeWindowKind existingKind);
+    error PendingDisputeCapReached(uint256 agentId, uint256 nextAllowedAt, DisputeWindowKind existingKind);
 
     modifier onlyPinnedChain() {
         if (block.chainid != PINNED_CHAIN_ID) revert WrongChain(block.chainid, PINNED_CHAIN_ID);
@@ -202,6 +258,9 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         if (escrow_ == RETIRED_ESCROW_V1 || escrow_ == RETIRED_ESCROW_ESCM1) {
             revert RetiredEscrow(escrow_);
         }
+        if (vault_ == SUPERSEDED_VAULT) revert SupersededVault(vault_);
+        if (identityRegistry_ == vault_ || identityRegistry_ == escrow_) revert DuplicateAddress(identityRegistry_);
+        if (vault_ == escrow_) revert DuplicateAddress(vault_);
         if (identityRegistry_.code.length == 0) revert NotContract(identityRegistry_);
         if (vault_.code.length == 0) revert NotContract(vault_);
         if (escrow_.code.length == 0) revert NotContract(escrow_);
@@ -214,7 +273,11 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
 
         bindingDomainSeparator = keccak256(
             abi.encode(
-                EIP712_DOMAIN_TYPEHASH, BINDING_DOMAIN_NAME_HASH, BINDING_DOMAIN_VERSION_HASH, PINNED_CHAIN_ID, escrow_
+                EIP712_DOMAIN_TYPEHASH,
+                BINDING_DOMAIN_NAME_HASH,
+                BINDING_DOMAIN_VERSION_HASH,
+                PINNED_CHAIN_ID,
+                address(this)
             )
         );
     }
@@ -242,23 +305,13 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         return timestamp / epochLengthSeconds;
     }
 
-    /// @notice EIP-712 digest for an `AgentBVBinding` struct (matches Phase 1 domain + typehash).
+    /// @notice EIP-712 digest for a Phase 2 `AgentBVAdapterBinding` (adapter domain, all BotSpec fields signed).
+    /// @dev `abi.encode(BINDING_TYPEHASH, message)` encodes the 13 static members in order, which keeps the
+    ///      unoptimized `forge coverage` build clear of stack-too-deep.
     function hashBindingMessage(
         AgentBindingMessage calldata message
     ) public view returns (bytes32) {
-        bytes32 structHash = keccak256(
-            abi.encode(
-                BINDING_TYPEHASH,
-                message.agentId,
-                message.version,
-                message.botId,
-                message.vault,
-                message.escrow,
-                message.agentWallet,
-                message.issuedAt,
-                message.expiresAt
-            )
-        );
+        bytes32 structHash = keccak256(abi.encode(BINDING_TYPEHASH, message));
         return keccak256(abi.encodePacked("\x19\x01", bindingDomainSeparator, structHash));
     }
 
@@ -275,19 +328,19 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         return _enroll(agentId, liveOwner, liveAgentWallet, BotSpec(weightHash, behaviorSig, promptHash, tier));
     }
 
-    /// @notice Open third-party enrollment authorized by an EIP-712 `AgentBVBinding` signature from `liveAgentWallet`.
+    /// @notice Open third-party enrollment authorized by a Phase 2 EIP-712 binding signed by `liveAgentWallet`.
+    /// @dev The enrolled `BotSpec` is taken only from the signed message, so a relayer cannot swap fingerprints.
     function enrollWithBinding(
         AgentBindingMessage calldata message,
-        bytes calldata signature,
-        bytes32 weightHash,
-        bytes32 behaviorSig,
-        bytes32 promptHash,
-        IVault.Tier tier
+        bytes calldata signature
     ) external nonReentrant onlyPinnedChain returns (bytes32 botId) {
+        if (message.actionKind != BindingAction.Enroll) {
+            revert WrongBindingAction(BindingAction.Enroll, message.actionKind);
+        }
         if (message.version != 1) revert InvalidVersion(message.version);
         (address liveOwner, address liveAgentWallet) = _readLiveIdentity(message.agentId);
         _verifyAndConsumeBinding(message, signature, liveAgentWallet);
-        return _enroll(message.agentId, liveOwner, liveAgentWallet, BotSpec(weightHash, behaviorSig, promptHash, tier));
+        return _enroll(message.agentId, liveOwner, liveAgentWallet, _specOf(message));
     }
 
     /// @notice Mandatory re-attestation after an ERC-8004 NFT transfer or agentWallet change (direct caller).
@@ -306,64 +359,64 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
             _reattestOnTransfer(agentId, liveOwner, liveAgentWallet, BotSpec(weightHash, behaviorSig, promptHash, tier));
     }
 
-    /// @notice Mandatory re-attestation after an ERC-8004 NFT transfer using an EIP-712 `AgentBVBinding` signature.
+    /// @notice Mandatory re-attestation after an ERC-8004 NFT transfer using a Phase 2 EIP-712 binding signature.
     function reattestOnTransferWithBinding(
         AgentBindingMessage calldata message,
-        bytes calldata signature,
-        bytes32 weightHash,
-        bytes32 behaviorSig,
-        bytes32 promptHash,
-        IVault.Tier tier
+        bytes calldata signature
     ) external nonReentrant onlyPinnedChain returns (bytes32 newBotId) {
+        if (message.actionKind != BindingAction.Reattest) {
+            revert WrongBindingAction(BindingAction.Reattest, message.actionKind);
+        }
         EnrollmentRecord storage rec = enrollments[message.agentId];
         if (rec.activeVersion == 0) revert NotEnrolled(message.agentId);
         if (message.version != rec.activeVersion + 1) revert InvalidVersion(message.version);
         (address liveOwner, address liveAgentWallet) = _readLiveIdentity(message.agentId);
         _verifyAndConsumeBinding(message, signature, liveAgentWallet);
-        return _reattestOnTransfer(
-            message.agentId, liveOwner, liveAgentWallet, BotSpec(weightHash, behaviorSig, promptHash, tier)
-        );
+        return _reattestOnTransfer(message.agentId, liveOwner, liveAgentWallet, _specOf(message));
     }
 
-    /// @notice Open the single pending-dispute window for `botId` in the current epoch.
-    /// @dev Recovery and hostile transfer share one pending dispute cap per bot per epoch,
-    ///      with no arbitrator discretion on a second window.
+    /// @notice Open the single pending-dispute window for the agent behind `botId`.
+    /// @dev One window per `agentId` across all versions. The next window opens no earlier than
+    ///      `nextAllowedDisputeAt[agentId]`, fixed at open time as `block.timestamp + epochLengthSeconds`.
+    ///      Recovery and hostile transfer share the cap, with no arbitrator discretion on a second window.
     function openPendingDisputeWindow(
         bytes32 botId,
         DisputeWindowKind kind
     ) external nonReentrant onlyPinnedChain returns (uint256 epochIndex) {
         if (!botIdRegistered[botId]) revert UnknownBotId(botId);
         uint256 agentId = botIdToAgentId[botId];
-        EnrollmentRecord storage rec = enrollments[agentId];
-        if (rec.burned) revert AgentIsBurned(agentId);
+        if (enrollments[agentId].burned) revert AgentIsBurned(agentId);
 
-        _authorizeDisputeOpener(agentId, botId, kind, rec);
+        _authorizeDisputeOpener(agentId, botId, kind);
 
-        epochIndex = computeEpochIndex(block.timestamp);
-        PendingDisputeWindow storage slot = pendingDisputeWindows[botId][epochIndex];
-        if (slot.opened) {
-            revert PendingDisputeCapReached(botId, epochIndex, slot.kind);
+        uint256 nextAllowed = nextAllowedDisputeAt[agentId];
+        if (block.timestamp < nextAllowed) {
+            revert PendingDisputeCapReached(agentId, nextAllowed, latestDisputeWindow[agentId].kind);
         }
 
-        slot.opened = true;
-        slot.kind = kind;
-        slot.openedAt = block.timestamp;
-        slot.openedBy = msg.sender;
+        uint256 closesAt = block.timestamp + epochLengthSeconds;
+        nextAllowedDisputeAt[agentId] = closesAt;
+        latestDisputeWindow[agentId] = PendingDisputeWindow({
+            opened: true, kind: kind, openedBy: msg.sender, botId: botId, openedAt: block.timestamp, closesAt: closesAt
+        });
+        disputeWindowCount[agentId] += 1;
 
-        emit PendingDisputeWindowOpened(botId, agentId, epochIndex, kind, msg.sender, block.timestamp);
+        epochIndex = computeEpochIndex(block.timestamp);
+        emit PendingDisputeWindowOpened(botId, agentId, epochIndex, kind, msg.sender, block.timestamp, closesAt);
     }
 
-    /// @notice Read whether a pending-dispute window can be opened for `botId` at `timestamp`.
+    /// @notice Read whether a pending-dispute window can be opened for the agent behind `botId` at `timestamp`.
     function canOpenPendingDisputeWindow(
         bytes32 botId,
         uint256 timestamp
-    ) external view returns (bool allowed, uint256 epochIndex, bool hasExisting, DisputeWindowKind existingKind) {
-        epochIndex = computeEpochIndex(timestamp);
-        PendingDisputeWindow storage slot = pendingDisputeWindows[botId][epochIndex];
-        if (slot.opened) {
-            return (false, epochIndex, true, slot.kind);
-        }
-        return (true, epochIndex, false, DisputeWindowKind.Recovery);
+    ) external view returns (bool allowed, uint256 nextAllowedAt, bool hasExisting, DisputeWindowKind existingKind) {
+        if (!botIdRegistered[botId]) return (false, 0, false, DisputeWindowKind.Recovery);
+        uint256 agentId = botIdToAgentId[botId];
+        PendingDisputeWindow storage last = latestDisputeWindow[agentId];
+        nextAllowedAt = nextAllowedDisputeAt[agentId];
+        hasExisting = last.opened && timestamp < nextAllowedAt;
+        existingKind = last.kind;
+        allowed = !enrollments[agentId].burned && timestamp >= nextAllowedAt;
     }
 
     /// @notice True when an enrolled agent's live ERC-8004 owner or agentWallet diverged from its attested snapshot.
@@ -429,10 +482,33 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         emit AgentBurned(agentId, botId, block.timestamp);
     }
 
+    /// @notice Governance-only: accept a pending `Vault` Ownable2Step handoff to this adapter.
+    /// @dev Call after `Vault.transferOwnership(address(adapter))` by the current Vault owner.
+    function acceptVaultOwnership() external nonReentrant onlyOwner onlyPinnedChain {
+        IVaultOwnable2Step(address(vault)).acceptOwnership();
+        emit VaultOwnershipAccepted(address(vault), address(this));
+    }
+
+    /// @notice Governance-only escape hatch: start a `Vault` Ownable2Step handoff away from this adapter.
+    /// @dev `newOwner` must call `Vault.acceptOwnership()` to complete it.
+    function transferVaultOwnership(
+        address newOwner
+    ) external nonReentrant onlyOwner onlyPinnedChain {
+        if (newOwner == address(0)) revert ZeroAddress();
+        IVaultOwnable2Step(address(vault)).transferOwnership(newOwner);
+        emit VaultOwnershipTransferStarted(address(vault), newOwner);
+    }
+
+    /// @notice Renouncing adapter ownership is disabled; governance must hand off via Ownable2Step.
+    function renounceOwnership() public pure override {
+        revert RenounceOwnershipDisabled();
+    }
+
     /// @notice Governance-only update of `epochLengthSeconds`, strictly bounded within [24h, 30d].
+    /// @dev Applies to windows opened after this call. Open windows keep their `nextAllowedDisputeAt`.
     function setEpochLengthSeconds(
         uint256 newLengthSeconds
-    ) external onlyOwner {
+    ) external onlyOwner onlyPinnedChain {
         if (newLengthSeconds < MIN_EPOCH_LENGTH_SECONDS || newLengthSeconds > MAX_EPOCH_LENGTH_SECONDS) {
             revert EpochLengthOutOfRange(newLengthSeconds);
         }
@@ -444,7 +520,7 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
     /// @notice Governance-only update of `maxSelfEnrollTier`, bounded within [Chat, Financial].
     function setMaxSelfEnrollTier(
         IVault.Tier newMaxTier
-    ) external onlyOwner {
+    ) external onlyOwner onlyPinnedChain {
         if (newMaxTier == IVault.Tier.None || newMaxTier == IVault.Tier.Critical) {
             revert InvalidMaxSelfEnrollTier(newMaxTier);
         }
@@ -484,6 +560,7 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         botIdToAgentId[botId] = agentId;
         botIdToVersion[botId] = 1;
         botIdRegistered[botId] = true;
+        botIdAttestation[botId] = BotAttestation(liveOwner, liveAgentWallet);
 
         emit Enrolled(agentId, 1, botId, liveOwner, liveAgentWallet, spec.tier, syncedToVault);
     }
@@ -537,6 +614,7 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         botIdToAgentId[newBotId] = agentId;
         botIdToVersion[newBotId] = oldVersion + 1;
         botIdRegistered[newBotId] = true;
+        botIdAttestation[newBotId] = BotAttestation(liveOwner, liveAgentWallet);
 
         bool syncedToVault = _syncVaultRegistration(newBotId, spec, liveAgentWallet);
         emit ReattestedOnTransfer(
@@ -570,6 +648,12 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
             return true;
         }
         return false;
+    }
+
+    function _specOf(
+        AgentBindingMessage calldata message
+    ) internal pure returns (BotSpec memory) {
+        return BotSpec(message.weightHash, message.behaviorSig, message.promptHash, message.tier);
     }
 
     function _verifyAndConsumeBinding(
@@ -610,19 +694,20 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
     function _authorizeDisputeOpener(
         uint256 agentId,
         bytes32 botId,
-        DisputeWindowKind kind,
-        EnrollmentRecord storage rec
+        DisputeWindowKind kind
     ) internal view {
         (bool ok, address liveOwner, address liveAgentWallet) = _tryReadLiveIdentity(agentId);
         bool isLive =
             ok && (msg.sender == liveOwner || (liveAgentWallet != address(0) && msg.sender == liveAgentWallet));
-        bool isAttested = (msg.sender == rec.attestedOwner || msg.sender == rec.attestedAgentWallet);
+        // Per-botId snapshot: a later re-attestation to a new version never displaces the earlier attested party.
+        BotAttestation storage snap = botIdAttestation[botId];
+        bool isAttested = (msg.sender == snap.owner || msg.sender == snap.agentWallet);
 
         if (kind == DisputeWindowKind.Recovery) {
             if (!isLive) revert UnauthorizedDisputeOpener(msg.sender, botId);
             return;
         }
-        // HostileTransfer: allow either the displaced attested owner/wallet or live owner/wallet.
+        // HostileTransfer: allow either this botId's attested owner/wallet or the live owner/wallet.
         if (!isLive && !isAttested) {
             revert UnauthorizedDisputeOpener(msg.sender, botId);
         }
