@@ -123,18 +123,33 @@ function listen(handler) {
 }
 
 describe("guard-escrow-addresses", () => {
-  it("accepts the configured book and a bundle with three retired occurrences", () => {
+  it("accepts the configured book and a bundle whose retired count matches allowlisted sources", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
     const cli = runNode("scripts/guard-escrow-addresses.mjs", [])
     expect(cli.status).toBe(0)
     expect(cli.stdout).toContain(LIVE_ESCROW)
     expect(cli.stdout).toContain("SUPERSEDED.botAttestationEscrow is " + RETIRED_ESCROW)
-    expect(() => assertBundle(writeBundle(3), 3)).not.toThrow()
+    expect(cli.stdout).toContain("phase1-binding.base-sepolia.json")
+    expect(cli.stdout).toContain("PINNED_RETIRED_ESCROWS")
+    expect(expected).toBeGreaterThanOrEqual(5)
+    expect(() => assertBundle(writeBundle(expected), expected)).not.toThrow()
   })
 
-  it("fails when the bundle has four retired occurrences instead of three", () => {
-    const directory = writeBundle(4)
-    expect(() => assertBundle(directory, 3)).toThrow(GuardError)
-    expect(() => assertBundle(directory, 3)).toThrow(/4 time\(s\).*3 time\(s\)/)
+  it("fails when the bundle has one more retired occurrence than the allowlisted sources", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = writeBundle(expected + 1)
+    expect(() => assertBundle(directory, expected)).toThrow(GuardError)
+    expect(() => assertBundle(directory, expected)).toThrow(/time\(s\).*time\(s\)/)
+  })
+
+  it("fails when the bundle lists an unknown extra escrow in retiredEscrows", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = writeBundle(expected)
+    const file = join(directory, "assets", "app.js")
+    const unknown = "0x0000000000000000000000000000000000000001"
+    writeFileSync(file, `${readFileSync(file, "utf8")}\nretiredEscrows:["${unknown}"]\n`)
+    expect(() => assertBundle(directory, expected)).toThrow(GuardError)
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
   })
 
   it("fails when the configured escrow is not the live address", () => {
@@ -240,6 +255,8 @@ describe("guard-claim-secret", () => {
 describe("verify-served-bundle", () => {
   const hash = "app-abc123"
 
+  const expectedRetired = allowlistedRetiredCount(RETIRED_ESCROW)
+
   function fixture({ servedHtml, javascript, extra, builtStamp, builtHtml }) {
     const directory = tempDir()
     const built = builtHtml ?? `<script src="/assets/${hash}.js"></script><link href="/assets/${hash}.css">${builtStamp ? stampTag(builtStamp) : ""}`
@@ -247,7 +264,7 @@ describe("verify-served-bundle", () => {
     const served = servedHtml ?? built
     const files = new Map([
       ["/", { body: served, type: "text/html; charset=utf-8" }],
-      [`/assets/${hash}.js`, { body: javascript ?? bundleSource(3), type: "application/javascript; charset=utf-8" }],
+      [`/assets/${hash}.js`, { body: javascript ?? bundleSource(expectedRetired), type: "application/javascript; charset=utf-8" }],
       [`/assets/${hash}.css`, { body: "body{}", type: "text/css; charset=utf-8" }],
     ])
     if (extra) {
@@ -295,11 +312,11 @@ describe("verify-served-bundle", () => {
     return result
   }
 
-  it("passes when index.html matches the built hashes and the bundle count is 3", async () => {
+  it("passes when index.html matches the built hashes and the bundle count matches the allowlisted sources", async () => {
     const result = await verify(fixture({}))
     expect(result.status).toBe(0)
     expect(result.stdout).toContain(`/assets/${hash}.js`)
-    expect(result.stdout).toContain("retired escrow count 3")
+    expect(result.stdout).toContain(`retired escrow count ${expectedRetired}`)
   })
 
   it("passes when the served build commit stamp equals the built one and EXPECT_COMMIT", async () => {
@@ -392,15 +409,15 @@ describe("verify-served-bundle", () => {
     expect(result.stderr).toContain("does not reference the built asset hashes")
   })
 
-  it("fails when index.html adds a fourth retired address", async () => {
+  it("fails when index.html adds one more retired address than the allowlisted sources", async () => {
     const result = await verify(
       fixture({
         servedHtml: `<script src="/assets/${hash}.js"></script><link href="/assets/${hash}.css">${RETIRED_ESCROW}`,
       }),
     )
     expect(result.status).not.toBe(0)
-    expect(result.stderr).toContain("4 time(s)")
-    expect(result.stderr).toContain("3 time(s)")
+    expect(result.stderr).toContain(`${expectedRetired + 1} time(s)`)
+    expect(result.stderr).toContain(`${expectedRetired} time(s)`)
   })
 
   it("fails when index.html contains x-claim-secret", async () => {
@@ -433,7 +450,7 @@ describe("verify-served-bundle", () => {
       ["/", { body: built, type: "text/html; charset=utf-8" }],
       [
         `/assets/${indexName}.js`,
-        { body: `${bundleSource(3)}\nimport("./${chunkName}.js")\n`, type: "application/javascript" },
+        { body: `${bundleSource(expectedRetired)}\nimport("./${chunkName}.js")\n`, type: "application/javascript" },
       ],
       [
         `/assets/${chunkName}.js`,
@@ -479,9 +496,9 @@ describe("verify-served-bundle", () => {
   })
 
   it("passes when a JavaScript chunk has a UTF-8 BOM before real source", async () => {
-    const result = await verify(fixture({ javascript: `\uFEFF${bundleSource(3)}` }))
+    const result = await verify(fixture({ javascript: `\uFEFF${bundleSource(expectedRetired)}` }))
     expect(result.status).toBe(0)
-    expect(result.stdout).toContain("retired escrow count 3")
+    expect(result.stdout).toContain(`retired escrow count ${expectedRetired}`)
   })
 
   it("prints one error line and exits 1 when the host is unreachable or DNS fails", async () => {

@@ -6,9 +6,8 @@ import { pathToFileURL } from "node:url"
 // Cutover: this pin, the wallet book, the relayer book, and the superseded entries
 // for both retired escrows change together at the redeploy.
 export const LIVE_ESCROW = "0x3d660502D75f1e97b08c110255921b437A3C4C42"
-export const RETIRED_ESCROW = "0x141214F04b0E1d949B6e6bf32D019Ad7Ab5B284c"
-export const RETIRED_ESCROW_ESC_M1 = "0x1069aA6597f08F1E8B8ad39AA40EDE1D0c77298d"
-export const RETIRED_ESCROWS = [RETIRED_ESCROW, RETIRED_ESCROW_ESC_M1]
+// Retired addresses are loaded below from config/phase1-binding.base-sepolia.json
+// after fail() is defined, so this file does not keep a second copy of that list.
 export const PHRASES = [
   "Submitting the refund request",
   "Submit the refund request through the refund service, or send it from your wallet.",
@@ -24,6 +23,45 @@ export class GuardError extends Error {
 function fail(message) {
   throw new GuardError(message)
 }
+
+const PHASE1_BINDING_URL = new URL("../../../config/phase1-binding.base-sepolia.json", import.meta.url)
+
+function loadPhase1Binding() {
+  const book = JSON.parse(readFileSync(PHASE1_BINDING_URL, "utf8"))
+  if (book.chainId !== 84532) fail("Phase 1 binding is Base Sepolia (84532) only.")
+  if (book.testOnly !== true || book.mainnet !== false || book.phase !== 1) {
+    fail("Phase 1 binding config must stay test-only Base Sepolia, phase 1, no mainnet.")
+  }
+  if (typeof book.liveEscrow !== "string" || book.liveEscrow.toLowerCase() !== LIVE_ESCROW.toLowerCase()) {
+    fail(`phase1-binding liveEscrow must be the live escrow ${LIVE_ESCROW}.`)
+  }
+  const verifying = book.eip712?.verifyingContract
+  if (typeof verifying === "string" && verifying.toLowerCase() !== LIVE_ESCROW.toLowerCase()) {
+    fail(`phase1-binding eip712.verifyingContract must be the live escrow ${LIVE_ESCROW}.`)
+  }
+  const retired = book.retiredEscrows
+  if (!Array.isArray(retired) || retired.length !== 2) {
+    fail("phase1-binding retiredEscrows must list exactly the two retired escrows.")
+  }
+  const seen = new Set()
+  for (const address of retired) {
+    if (typeof address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(address)) {
+      fail("phase1-binding retiredEscrows entries must be 20-byte hex addresses.")
+    }
+    const lower = address.toLowerCase()
+    if (lower === LIVE_ESCROW.toLowerCase()) {
+      fail("phase1-binding retiredEscrows must not include the live escrow.")
+    }
+    if (seen.has(lower)) fail("phase1-binding retiredEscrows must not contain duplicates.")
+    seen.add(lower)
+  }
+  return book
+}
+
+const PHASE1_BINDING = loadPhase1Binding()
+export const RETIRED_ESCROWS = PHASE1_BINDING.retiredEscrows
+export const RETIRED_ESCROW = RETIRED_ESCROWS[0]
+export const RETIRED_ESCROW_ESC_M1 = RETIRED_ESCROWS[1]
 
 function countAddress(text, address) {
   const matches = text.match(new RegExp(address.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"))
@@ -94,8 +132,52 @@ function jsonOccurrences(address = RETIRED_ESCROW) {
   return { count, paths: hits.map((hit) => `${hit.path} (${hit.count})`) }
 }
 
+function phase1BindingOccurrences(address) {
+  const hits = []
+  walkJson(PHASE1_BINDING, "$", hits, address)
+  let count = 0
+  for (const hit of hits) {
+    const allowed = hit.path === "$.retiredEscrows" || hit.path.startsWith("$.retiredEscrows[")
+    if (!allowed) {
+      fail(
+        `retired escrow ${address} appears at ${hit.path} in phase1-binding. Allowed path is retiredEscrows.`,
+      )
+    }
+    count += hit.count
+  }
+  if (count < 1) fail(`phase1-binding retiredEscrows does not contain ${address}.`)
+  return { count, paths: hits.map((hit) => `${hit.path} (${hit.count})`) }
+}
+
+function constantsRetiredOccurrences(address) {
+  const retiredLower = address.toLowerCase()
+  const text = readFileSync(new URL("../src/binding/constants.ts", import.meta.url), "utf8")
+  const block = text.match(/const PINNED_RETIRED_ESCROWS = \[[\s\S]*?\] as const/)
+  if (!block || block.index === undefined) fail("src/binding/constants.ts has no PINNED_RETIRED_ESCROWS list.")
+  const start = block.index
+  const end = start + block[0].length
+  let from = 0
+  let inside = 0
+  while (from < text.length) {
+    const index = text.toLowerCase().indexOf(retiredLower, from)
+    if (index < 0) break
+    if (index < start || index >= end) {
+      fail(`src/binding/constants.ts contains retired escrow ${address} outside PINNED_RETIRED_ESCROWS.`)
+    }
+    inside += 1
+    from = index + retiredLower.length
+  }
+  if (inside < 1) fail(`PINNED_RETIRED_ESCROWS does not contain the retired escrow literal ${address}.`)
+  return inside
+}
+
 export function allowlistedRetiredCount(address = RETIRED_ESCROW) {
-  return bookOccurrences(address) + jsonOccurrences(address).count
+  return (
+    bookOccurrences(address) +
+    jsonOccurrences(address).count +
+    phase1BindingOccurrences(address).count +
+    constantsRetiredOccurrences(address)
+  )
 }
 
 export function assertConfiguredEscrow(addresses, fallbackPin, superseded) {
@@ -141,6 +223,18 @@ export function assertBundle(target, expectedRetired, extraRetired = undefined) 
   if (!text.toLowerCase().includes(LIVE_ESCROW.toLowerCase())) {
     fail(`${target} does not contain the live escrow ${LIVE_ESCROW}.`)
   }
+  const allowedRetired = new Set(RETIRED_ESCROWS.map((address) => address.toLowerCase()))
+  for (const match of text.matchAll(/retiredEscrows\s*:\s*\[([\s\S]*?)\]/g)) {
+    const found = match[1].match(/0x[0-9a-fA-F]{40}/g) || []
+    for (const address of found) {
+      if (address.toLowerCase() === LIVE_ESCROW.toLowerCase()) {
+        fail(`${target} lists the live escrow ${LIVE_ESCROW} inside retiredEscrows.`)
+      }
+      if (!allowedRetired.has(address.toLowerCase())) {
+        fail(`${target} retiredEscrows contains unknown escrow ${address}.`)
+      }
+    }
+  }
   for (const phrase of PHRASES) {
     if (!text.includes(phrase)) fail(`${target} does not contain ${JSON.stringify(phrase)}.`)
   }
@@ -172,11 +266,18 @@ function runCli(addresses, fallbackPin, superseded) {
     for (const address of RETIRED_ESCROWS) {
       const bookCount = bookOccurrences(address)
       const json = jsonOccurrences(address)
-      const total = bookCount + json.count
-      if (total < 2) fail(`expected retired escrow ${address} in SUPERSEDED and in the retired book entry.`)
+      const phase1 = phase1BindingOccurrences(address)
+      const constantsCount = constantsRetiredOccurrences(address)
+      const total = bookCount + json.count + phase1.count + constantsCount
+      if (bookCount < 1 || json.count < 1) {
+        fail(`expected retired escrow ${address} in SUPERSEDED and in the retired book entry.`)
+      }
+      if (phase1.count < 1 || constantsCount < 1) {
+        fail(`expected retired escrow ${address} in phase1-binding retiredEscrows and PINNED_RETIRED_ESCROWS.`)
+      }
       expected[address] = total
       console.log(
-        `Allowlisted sources for ${address}: src/book.ts SUPERSEDED (${bookCount}); ${json.paths.join(", ")}.`,
+        `Allowlisted sources for ${address}: src/book.ts SUPERSEDED (${bookCount}); ${json.paths.join(", ")}; config/phase1-binding.base-sepolia.json ${phase1.paths.join(", ")}; src/binding/constants.ts PINNED_RETIRED_ESCROWS (${constantsCount}).`,
       )
     }
     console.log(
