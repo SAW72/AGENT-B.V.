@@ -812,6 +812,42 @@ describe("guard-escrow-addresses", () => {
     expect(() => assertBundle(directory, expected)).toThrow(/assignment or method call/)
   })
 
+  it("fails when a retiredEscrows array sits after a slash-quoted regex (D1)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nvar rq=/"/;var k1={retiredEscrows:["${unknown}"]};var e1="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a single-quoted retiredEscrows array sits after a slash-quoted regex (D1b)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nvar rq2=/'/;var k1b={retiredEscrows:['${unknown}']};var e1b='';\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("fails when a retiredEscrows identifier sits after a slash-quoted regex (D2)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nvar zz=["${unknown}"];var rq=/"/;var k2={retiredEscrows:zz};var e2="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/not a literal array/)
+  })
+
+  it("fails when retiredEscrows.push of a template identifier sits after a slash-quoted regex (D3)", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nvar zz2=\`${unknown}\`;var rq=/"/;EM.retiredEscrows.push(zz2);var e3="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/assignment or method call/)
+  })
+
   it("fails when retiredEscrows is assigned inside a template interpolation", () => {
     const expected = allowlistedRetiredCount(RETIRED_ESCROW)
     const directory = mutateBundle(
