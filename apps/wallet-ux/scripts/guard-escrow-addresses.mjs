@@ -644,7 +644,7 @@ function isStringOpener(text, index) {
   return true
 }
 
-function buildCodeMask(text, mask = null, from = 0, to = null) {
+function buildCodeMask(text, mask = null, from = 0, to = null, opens = null) {
   if (!mask) {
     mask = new Uint8Array(text.length)
     mask.fill(1)
@@ -672,6 +672,7 @@ function buildCodeMask(text, mask = null, from = 0, to = null) {
     }
     if ((text[i] === "'" || text[i] === '"' || text[i] === "`") && isStringOpener(text, i)) {
       const start = i
+      if (opens) opens.push(start)
       const closed = Math.min(skipString(text, i), end)
       mask.fill(0, start, closed)
       if (text[start] === "`") {
@@ -686,7 +687,7 @@ function buildCodeMask(text, mask = null, from = 0, to = null) {
             const bodyEnd = findInterpolationEnd(text, bodyStart)
             if (bodyEnd < 0 || bodyEnd > closed) break
             mask.fill(1, bodyStart, bodyEnd)
-            buildCodeMask(text, mask, bodyStart, bodyEnd)
+            buildCodeMask(text, mask, bodyStart, bodyEnd, opens)
             j = bodyEnd + 1
             continue
           }
@@ -699,6 +700,203 @@ function buildCodeMask(text, mask = null, from = 0, to = null) {
     i += 1
   }
   return mask
+}
+
+const IDENT_CHAR = /[A-Za-z0-9_$]/
+const REGEX_KEYWORDS = /^(?:return|case|throw|new|void|typeof|delete|in|of|else|await|yield|do|instanceof)$/
+const QUOTE_OK_KEYWORDS = /^(?:return|case|throw|new|void|typeof|delete|in|of|else|await|yield|do|instanceof|export|import|from)$/
+const AFTER_TOKEN_OK = /^(?:in|instanceof|of)$/
+
+function prevSignificant(text, index) {
+  let j = index - 1
+  let newline = false
+  while (j >= 0 && /\s/.test(text[j])) {
+    if (text[j] === "\n" || text[j] === "\r") newline = true
+    j -= 1
+  }
+  return { j, newline }
+}
+
+function wordEndingAt(text, j) {
+  let s = j
+  while (s >= 0 && IDENT_CHAR.test(text[s])) s -= 1
+  return { word: text.slice(s + 1, j + 1), before: s }
+}
+
+function slashReadings(text, index) {
+  const { j } = prevSignificant(text, index)
+  if (j < 0) return { regex: true, division: false }
+  const c = text[j]
+  if (c === ")" || c === "}") return { regex: true, division: true }
+  if (c === "]" || c === "'" || c === '"' || c === "`" || c === ".") return { regex: false, division: true }
+  if (IDENT_CHAR.test(c)) {
+    const { word, before } = wordEndingAt(text, j)
+    if (/^[0-9]/.test(word)) return { regex: false, division: true }
+    if (REGEX_KEYWORDS.test(word)) {
+      if (before >= 0 && text[before] === ".") return { regex: true, division: true }
+      return { regex: true, division: false }
+    }
+    return { regex: false, division: true }
+  }
+  if (c === "+" || c === "-") {
+    if (text[j - 1] === c) return { regex: true, division: true }
+    return { regex: true, division: false }
+  }
+  if (c === "/") return { regex: true, division: true }
+  if ("=([,?:;{!~&|^%<>*".includes(c)) return { regex: true, division: false }
+  return { regex: true, division: true }
+}
+
+function regexEnd(text, index) {
+  let i = index + 1
+  let inClass = false
+  while (i < text.length) {
+    const ch = text[i]
+    if (ch === "\n" || ch === "\r") return -1
+    if (ch === "\\") { i += 2; continue }
+    if (ch === "[" && !inClass) inClass = true
+    else if (ch === "]" && inClass) inClass = false
+    else if (ch === "/" && !inClass) {
+      i += 1
+      while (i < text.length && /[a-zA-Z]/.test(text[i])) i += 1
+      return i
+    }
+    i += 1
+  }
+  return -1
+}
+
+function plainStringEnd(text, index) {
+  const q = text[index]
+  let i = index + 1
+  while (i < text.length) {
+    const ch = text[i]
+    if (ch === "\\") { i += 2; continue }
+    if (ch === "\n" || ch === "\r") return -1
+    if (ch === q) return i + 1
+    i += 1
+  }
+  return -1
+}
+
+function validAfterToken(text, end) {
+  let k = end
+  while (k < text.length && (text[k] === " " || text[k] === "\t")) k += 1
+  if (k >= text.length) return true
+  const c = text[k]
+  if (c === "\n" || c === "\r") return true
+  if (c === "'" || c === '"' || c === "`") return false
+  if (IDENT_CHAR.test(c)) {
+    let e = k
+    while (e < text.length && IDENT_CHAR.test(text[e])) e += 1
+    return AFTER_TOKEN_OK.test(text.slice(k, e))
+  }
+  return true
+}
+
+function quoteOpenValid(text, index) {
+  if (text[index] === "`") return true
+  const { j, newline } = prevSignificant(text, index)
+  if (j < 0 || newline) return true
+  const c = text[j]
+  if (c === ")" || c === "]") return false
+  if (IDENT_CHAR.test(c)) {
+    const { word } = wordEndingAt(text, j)
+    return QUOTE_OK_KEYWORDS.test(word)
+  }
+  return true
+}
+
+// Fail-closed reading of every ambiguous slash. A worklist explores each
+// lexing: a slash after ) or } (or ++, --, a property named like a
+// keyword, or a comment close) is read both as a regex and as division,
+// and every later slash in each reading is read both ways again. The
+// worklist is deduplicated by cursor position, because once two readings
+// stand at the same code position they lex the rest of the file the same
+// way, so the cost is bounded by the file length, not 2^n. Readings that
+// are not valid JavaScript are dropped: a regex or quoted string with no
+// close on its line, a quote right after an identifier, ) or ], and a
+// regex or string followed on the same line by an identifier, number or
+// quote. A quote right after a division slash opens a real string here
+// (isStringOpener is not used). The returned mask is 1 at every position
+// that is code in at least one valid reading. If the work cap is hit the
+// caller fails closed.
+function buildReachableCodeMask(text, cap) {
+  const n = text.length
+  const visited = new Uint8Array(n)
+  const interp = new Uint8Array(n)
+  const stringOpens = []
+  const stack = [0]
+  let work = 0
+  let forks = 0
+  while (stack.length) {
+    let p = stack.pop()
+    while (p < n && !visited[p]) {
+      visited[p] = 1
+      work += 1
+      if (work > cap) return { capped: true, work, forks }
+      const ch = text[p]
+      if (ch === "/") {
+        if (text[p + 1] === "/") {
+          let e = p + 2
+          while (e < n && text[e] !== "\n") e += 1
+          work += e - p
+          p = e
+          continue
+        }
+        if (text[p + 1] === "*") {
+          const e = text.indexOf("*/", p + 2)
+          if (e < 0) break
+          work += e - p
+          p = e + 2
+          continue
+        }
+        const r = slashReadings(text, p)
+        if (r.regex) {
+          const e = regexEnd(text, p)
+          if (e >= 0) work += e - p
+          if (e >= 0 && validAfterToken(text, e)) {
+            if (r.division) { stack.push(e); forks += 1 } else { p = e; continue }
+          }
+        }
+        if (r.division) { p += 1; continue }
+        break
+      }
+      if (ch === "'" || ch === '"' || ch === "`") {
+        if (!quoteOpenValid(text, p)) break
+        let e
+        if (ch === "`") {
+          e = skipString(text, p)
+          if (text[e - 1] !== "`" || e - 1 === p) break
+          let k = p + 1
+          while (k < e - 1) {
+            if (text[k] === "\\") { k += 2; continue }
+            if (text[k] === "$" && text[k + 1] === "{") {
+              const bs = k + 2
+              const be = findInterpolationEnd(text, bs)
+              if (be < 0 || be > e) break
+              interp.fill(1, bs, be)
+              buildCodeMask(text, interp, bs, be)
+              k = be + 1
+              continue
+            }
+            k += 1
+          }
+        } else {
+          e = plainStringEnd(text, p)
+          if (e < 0) break
+        }
+        work += e - p
+        if (!validAfterToken(text, e)) break
+        stringOpens.push(p)
+        p = e
+        continue
+      }
+      p += 1
+    }
+  }
+  for (let i = 0; i < n; i += 1) if (interp[i]) visited[i] = 1
+  return { capped: false, mask: visited, stringOpens, work, forks }
 }
 
 export function countUnmaskedInterpolations(text) {
@@ -808,17 +1006,21 @@ function scanJsonLikeStrings(text, target, allowedRetired) {
       continue
     }
     if ((text[i] === "'" || text[i] === '"' || text[i] === "`") && isStringOpener(text, i)) {
-      const end = skipString(text, i)
-      const inner = text.slice(i + 1, end > i + 1 ? end - 1 : end)
-      const unescaped = decodeJsEscapes(inner.replace(/\\(['"\`\\])/g, "$1"))
-      if (new RegExp(`(['"\`])${RETIRED_ESCROWS_IDENT}\\1\\s*:`).test(unescaped)) {
-        scanRetiredEscrowsKeys(unescaped, `${target} escaped retiredEscrows`, allowedRetired)
-      }
-      i = end
+      i = checkJsonLikeStringAt(text, i, target, allowedRetired)
       continue
     }
     i += 1
   }
+}
+
+function checkJsonLikeStringAt(text, i, target, allowedRetired) {
+  const end = skipString(text, i)
+  const inner = text.slice(i + 1, end > i + 1 ? end - 1 : end)
+  const unescaped = decodeJsEscapes(inner.replace(/\\(['"\`\\])/g, "$1"))
+  if (new RegExp(`(['"\`])${RETIRED_ESCROWS_IDENT}\\1\\s*:`).test(unescaped)) {
+    scanRetiredEscrowsKeys(unescaped, `${target} escaped retiredEscrows`, allowedRetired)
+  }
+  return end
 }
 
 function* eachCodeArrayOpen(text, from = 0, to = null) {
@@ -885,13 +1087,37 @@ function collectUntreatedCodeSlashes(text, codeMask) {
   return slashes
 }
 
-function buildAltCodeMask(text, slash, defaultMask) {
+function buildAltCodeMask(text, slash, defaultMask, opens = null) {
   const mask = new Uint8Array(defaultMask)
   const end = skipRegex(text, slash)
   mask.fill(0, slash, end)
   mask.fill(1, end)
-  buildCodeMask(text, mask, end)
+  buildCodeMask(text, mask, end, null, opens)
   return mask
+}
+
+const REACH_WORK_CAP_PER_CHAR = 32
+
+function orMaskInto(target, source) {
+  for (let i = 0; i < target.length; i += 1) if (source[i]) target[i] = 1
+}
+
+function assertBackstopArray(text, open, target, allowedRetired) {
+  const body = extractBalancedArray(text, open)
+  if (!body) return
+  const found = extractAddresses(body)
+  const liveLower = normalizeAddress(LIVE_ESCROW)
+  const hasRetiredOrLive = found.some(
+    (address) => allowedRetired.has(normalizeAddress(address)) || normalizeAddress(address) === liveLower,
+  )
+  if (!hasRetiredOrLive) return
+  assertStrictQuotedAddressArray(body, `${target} retired-address array`, allowedRetired)
+  assertNoArrayTailExpression(text, open + body.length, `${target} retired-address array`)
+  const prefix = text.slice(Math.max(0, open - 180), open)
+  const pinned = nearestMinifiedHexPin(prefix)
+  if (pinned && normalizeAddress(pinned) !== normalizeAddress(LIVE_ESCROW)) {
+    fail(`${target} minified PINNED_ESCROW is ${pinned}, not the live escrow ${LIVE_ESCROW}.`)
+  }
 }
 
 function assertRetiredEscrowsOnMask(text, target, allowedRetired, codeMask) {
@@ -906,16 +1132,29 @@ function assertBundleRetiredShapes(text, target, allowedRetired) {
 
   const codeMask = buildCodeMask(text)
   assertRetiredEscrowsOnMask(text, target, allowedRetired, codeMask)
-  // Per-slash alt mask: force skipRegex at each untreated non-comment /
-  // that is in code under the default walk, then continue the walk from
-  // that end. Refuse if an alt mask exposes an unknown-escrow, mutate,
-  // or not-a-literal-array problem. shouldTreatAsRegex is unchanged
-  // (no next-token list extension, no punctuation walk past identifiers).
-  // The retired-count check stays on the default mask.
+  // anyCode is 1 wherever some reading of the ambiguous slashes leaves code:
+  // the default mask, the per-slash alt masks (each untreated in-code slash
+  // forced to a regex, then the default walk resumed), and the reachable
+  // mask from buildReachableCodeMask (every ambiguous slash read both ways,
+  // chained, treated slashes included). The retiredEscrows scanners, the
+  // array backstop and the JSON-like string scan all run on anyCode, so a
+  // problem exposed by any one reading refuses. shouldTreatAsRegex is
+  // unchanged. The retired-count check stays on the whole text.
+  const anyCode = new Uint8Array(codeMask)
+  const altStringOpens = []
   for (const slash of collectUntreatedCodeSlashes(text, codeMask)) {
-    assertRetiredEscrowsOnMask(text, target, allowedRetired, buildAltCodeMask(text, slash, codeMask))
+    orMaskInto(anyCode, buildAltCodeMask(text, slash, codeMask, altStringOpens))
   }
+  const reach = buildReachableCodeMask(text, REACH_WORK_CAP_PER_CHAR * Math.max(1, text.length))
+  if (reach.capped) {
+    fail(`${target} has too many ambiguous slashes to check every reading; refusing.`)
+  }
+  orMaskInto(anyCode, reach.mask)
+  assertRetiredEscrowsOnMask(text, target, allowedRetired, anyCode)
   scanJsonLikeStrings(text, target, allowedRetired)
+  for (const open of new Set([...altStringOpens, ...reach.stringOpens])) {
+    checkJsonLikeStringAt(text, open, target, allowedRetired)
+  }
 
   for (const match of text.matchAll(/PINNED_RETIRED_ESCROWS\s*=\s*\[/g)) {
     const open = match.index + match[0].length - 1
@@ -950,23 +1189,16 @@ function assertBundleRetiredShapes(text, target, allowedRetired) {
 
 
   // Backstop: every balanced array in code (including after a computed member
-  // or spread) that contains a retired or live address.
-  const liveLower = normalizeAddress(LIVE_ESCROW)
+  // or spread) that contains a retired or live address, on the default walk
+  // and on every other reading in anyCode.
+  const defaultOpens = new Set()
   for (const open of eachCodeArrayOpen(text)) {
-    const body = extractBalancedArray(text, open)
-    if (!body) continue
-    const found = extractAddresses(body)
-    const hasRetiredOrLive = found.some(
-      (address) => allowedRetired.has(normalizeAddress(address)) || normalizeAddress(address) === liveLower,
-    )
-    if (!hasRetiredOrLive) continue
-    assertStrictQuotedAddressArray(body, `${target} retired-address array`, allowedRetired)
-    assertNoArrayTailExpression(text, open + body.length, `${target} retired-address array`)
-    const prefix = text.slice(Math.max(0, open - 180), open)
-    const pinned = nearestMinifiedHexPin(prefix)
-    if (pinned && normalizeAddress(pinned) !== normalizeAddress(LIVE_ESCROW)) {
-      fail(`${target} minified PINNED_ESCROW is ${pinned}, not the live escrow ${LIVE_ESCROW}.`)
-    }
+    defaultOpens.add(open)
+    assertBackstopArray(text, open, target, allowedRetired)
+  }
+  for (let open = 0; open < text.length; open += 1) {
+    if (text[open] !== "[" || !anyCode[open] || defaultOpens.has(open)) continue
+    assertBackstopArray(text, open, target, allowedRetired)
   }
 
   for (const match of text.matchAll(/PINNED_ESCROW\s*=\s*(['"`])(0[xX][0-9a-fA-F]{40})(?![0-9a-fA-F])\1/g)) {
