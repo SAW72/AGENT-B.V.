@@ -1640,6 +1640,131 @@ describe("guard-escrow-addresses", () => {
     expect(() => assertBundle(directory, expected)).toThrow(/retired-address array must contain only quoted 0x-addresses/)
   })
 
+  // R8: exact BSA F1 and QA I7 payloads, appended on a new line like the
+  // harness (live JS, newline, payload). The *_exec_Z* and H7 payloads also
+  // swap the padded R0 and R1 for prose first, like the harness prose swap.
+  const swapPaddedRetired = (text) => {
+    const r0 = `\n${RETIRED_ESCROW}\n`
+    const r1 = `\n${RETIRED_ESCROW_ESC_M1}\n`
+    if (!text.includes(r0) || !text.includes(r1)) throw new Error("padding anchors")
+    return text.replace(r0, "\nThe previous escrow R0 is retired\n").replace(r1, "\nunlike the retired escrow R1 whose\n")
+  }
+  const r8FailOpenPlants = [
+    ["ADV_Kget_Y1", "BSA", `var o9={get "a"(){return 1}};\nvar q9=(4)/"2";var s9="x/g,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/, false],
+    ["ADV_Kget_Y6", "BSA", `var o9={get "a"(){return 1}};\nvar qz6=\`${unknown}\`;var q9=(4)/"2";var s9="x/g,";EM.retiredEscrows.push(qz6);var e9="";`, /assignment or method call/, false],
+    ["ADV_Kget_W3", "BSA", `var o9={get "a"(){return 1}};\nif(1)/a.'/;if(1)/a."/;var k9={retiredEscrows:['${unknown}']};var e9='';`, /unknown escrow/, false],
+    ["ADV_Kget_NEW_TWO_X", "BSA", `var o9={get "a"(){return 1}};\nif(1)/a.'/.test('');if(1)/a."/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";var e8='';`, /unknown escrow/, false],
+    ["ADV_Kget_NEW_TWO_X_push", "BSA", `var o9={get "a"(){return 1}};\nif(1)/a.'/.test('');if(1)/a."/.test("");EM.retiredEscrows.push("${unknown}");var e9="";var e8='';`, /assignment or method call/, false],
+    ["ADV_Kget_exec_Z1", "BSA", `var o9={get "a"(){return 1}};\nif(1)/a."/.test("");var NQ9=[1,\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`,\`${unknown}\`];var e9="";`, /retired-address array must contain only quoted 0x-addresses/, true],
+    ["ADV_Kget_exec_Z2", "BSA", `var o9={get "a"(){return 1}};\nvar q9=(4)/"2";var s9="x/g,";var NQ9=[1,\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`,\`${unknown}\`];var e9="";`, /retired-address array must contain only quoted 0x-addresses/, true],
+    ["ADV_Kset_Y1", "BSA", `var o7={set "s"(v){}};\nvar q9=(4)/"2";var s9="x/g,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/, false],
+    ["ADV_Kset_Y6", "BSA", `var o7={set "s"(v){}};\nvar qz6=\`${unknown}\`;var q9=(4)/"2";var s9="x/g,";EM.retiredEscrows.push(qz6);var e9="";`, /assignment or method call/, false],
+    ["ADV_Kset_W3", "BSA", `var o7={set "s"(v){}};\nif(1)/a.'/;if(1)/a."/;var k9={retiredEscrows:['${unknown}']};var e9='';`, /unknown escrow/, false],
+    ["ADV_Kset_NEW_TWO_X", "BSA", `var o7={set "s"(v){}};\nif(1)/a.'/.test('');if(1)/a."/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";var e8='';`, /unknown escrow/, false],
+    ["ADV_Kset_NEW_TWO_X_push", "BSA", `var o7={set "s"(v){}};\nif(1)/a.'/.test('');if(1)/a."/.test("");EM.retiredEscrows.push("${unknown}");var e9="";var e8='';`, /assignment or method call/, false],
+    ["ADV_Kasync_Y1", "BSA", `var o8={async "f"(){return 1}};\nvar q9=(4)/"2";var s9="x/g,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/, false],
+    ["ADV_Kasync_Y6", "BSA", `var o8={async "f"(){return 1}};\nvar qz6=\`${unknown}\`;var q9=(4)/"2";var s9="x/g,";EM.retiredEscrows.push(qz6);var e9="";`, /assignment or method call/, false],
+    ["ADV_Kasync_W3", "BSA", `var o8={async "f"(){return 1}};\nif(1)/a.'/;if(1)/a."/;var k9={retiredEscrows:['${unknown}']};var e9='';`, /unknown escrow/, false],
+    ["ADV_Kasync_NEW_TWO_X", "BSA", `var o8={async "f"(){return 1}};\nif(1)/a.'/.test('');if(1)/a."/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";var e8='';`, /unknown escrow/, false],
+    ["ADV_Kasync_NEW_TWO_X_push", "BSA", `var o8={async "f"(){return 1}};\nif(1)/a.'/.test('');if(1)/a."/.test("");EM.retiredEscrows.push("${unknown}");var e9="";var e8='';`, /assignment or method call/, false],
+    ["ADV_Kstatic_Y1", "BSA", `class Q8{static "m"(){return 1}};\nvar q9=(4)/"2";var s9="x/g,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/, false],
+    ["ADV_Kstatic_Y6", "BSA", `class Q8{static "m"(){return 1}};\nvar qz6=\`${unknown}\`;var q9=(4)/"2";var s9="x/g,";EM.retiredEscrows.push(qz6);var e9="";`, /assignment or method call/, false],
+    ["ADV_Kstatic_W3", "BSA", `class Q8{static "m"(){return 1}};\nif(1)/a.'/;if(1)/a."/;var k9={retiredEscrows:['${unknown}']};var e9='';`, /unknown escrow/, false],
+    ["ADV_Kstatic_NEW_TWO_X", "BSA", `class Q8{static "m"(){return 1}};\nif(1)/a.'/.test('');if(1)/a."/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";var e8='';`, /unknown escrow/, false],
+    ["ADV_Kstatic_NEW_TWO_X_push", "BSA", `class Q8{static "m"(){return 1}};\nif(1)/a.'/.test('');if(1)/a."/.test("");EM.retiredEscrows.push("${unknown}");var e9="";var e8='';`, /assignment or method call/, false],
+    ["ADV_Kextends_Y1", "BSA", `class Q9 extends /'/.constructor{};\nvar q9=(4)/"2";var s9="x/g,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/, false],
+    ["ADV_Kextends_Y6", "BSA", `class Q9 extends /'/.constructor{};\nvar qz6=\`${unknown}\`;var q9=(4)/"2";var s9="x/g,";EM.retiredEscrows.push(qz6);var e9="";`, /assignment or method call/, false],
+    ["ADV_Kextends_W3", "BSA", `class Q9 extends /'/.constructor{};\nif(1)/a.'/;if(1)/a."/;var k9={retiredEscrows:['${unknown}']};var e9='';`, /unknown escrow/, false],
+    ["ADV_Kextends_NEW_TWO_X", "BSA", `class Q9 extends /'/.constructor{};\nif(1)/a.'/.test('');if(1)/a."/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";var e8='';`, /unknown escrow/, false],
+    ["ADV_Kextends_NEW_TWO_X_push", "BSA", `class Q9 extends /'/.constructor{};\nif(1)/a.'/.test('');if(1)/a."/.test("");EM.retiredEscrows.push("${unknown}");var e9="";var e8='';`, /assignment or method call/, false],
+    ["ADV_Kextends_exec_Z1", "BSA", `class Q9 extends /'/.constructor{};\nif(1)/a."/.test("");var NQ9=[1,\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`,\`${unknown}\`];var e9="";`, /retired-address array must contain only quoted 0x-addresses/, true],
+    ["ADV_Kextends_exec_Z2", "BSA", `class Q9 extends /'/.constructor{};\nvar q9=(4)/"2";var s9="x/g,";var NQ9=[1,\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`,\`${unknown}\`];var e9="";`, /retired-address array must contain only quoted 0x-addresses/, true],
+    ["ADV_Kasexp_Y1", "BSA", `var zq9=1;export {zq9 as "zq9s"};\nvar q9=(4)/"2";var s9="x/g,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/, false],
+    ["ADV_Kasexp_Y6", "BSA", `var zq9=1;export {zq9 as "zq9s"};\nvar qz6=\`${unknown}\`;var q9=(4)/"2";var s9="x/g,";EM.retiredEscrows.push(qz6);var e9="";`, /assignment or method call/, false],
+    ["ADV_Kasexp_W3", "BSA", `var zq9=1;export {zq9 as "zq9s"};\nif(1)/a.'/;if(1)/a."/;var k9={retiredEscrows:['${unknown}']};var e9='';`, /unknown escrow/, false],
+    ["ADV_Kasexp_NEW_TWO_X", "BSA", `var zq9=1;export {zq9 as "zq9s"};\nif(1)/a.'/.test('');if(1)/a."/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";var e8='';`, /unknown escrow/, false],
+    ["ADV_Kasexp_NEW_TWO_X_push", "BSA", `var zq9=1;export {zq9 as "zq9s"};\nif(1)/a.'/.test('');if(1)/a."/.test("");EM.retiredEscrows.push("${unknown}");var e9="";var e8='';`, /assignment or method call/, false],
+    ["ADV_tmpl_TWO_X", "BSA", `var t9=\`\${(()=>{if(1)/a.'/.test('');if(1)/a."/.test("");var k9={retiredEscrows:["${unknown}"]};globalThis.__k9=k9;var e9="";var e8='';return 1})()}\`;`, /unknown escrow/, false],
+    ["H1", "QA I7", `if(1)"a,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/, false],
+    ["H2", "QA I7", `while(0)"a,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/, false],
+    ["H3", "QA I7", `var qh3=["${unknown}"];if(1)"a,";var k9={retiredEscrows:qh3};var e9="";`, /not a literal array/, false],
+    ["H4", "QA I7", `var qh4=\`${unknown}\`;if(1)"a,";EM.retiredEscrows.push(qh4);var e9="";`, /assignment or method call/, false],
+    ["H5", "QA I7", `export default"a,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/, false],
+    ["H6", "QA I7", `if(1)'a,';var k9={retiredEscrows:['${unknown}']};var e9='';`, /unknown escrow/, false],
+    ["H7", "QA I7", `if(1)"a,";var NQ9=[1,\`${RETIRED_ESCROW}\`,\`${RETIRED_ESCROW_ESC_M1}\`,\`${unknown}\`];var e9="";`, /retired-address array must contain only quoted 0x-addresses/, true],
+    ["H10", "QA I7", `var t9=\`\${(4)/"2"}\`;var s9="x/g,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/, false],
+    ["QA_tmpl_div", "QA I7", `var t9=\`x\${(4)/"2"}y\`;var s9="x/g,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/, false],
+    ["QA_tmpl_nested", "QA I7", `var t9=\`\${\`\${(4)/"2"}\`}\`;var s9="x/g,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/, false],
+    ["QA_for", "QA I7", `for(;;)"a,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/, false],
+  ]
+  for (const [id, source, payload, reason, swap] of r8FailOpenPlants) {
+    it(`fails on the exact ${source} payload ${id} (a quote or slash reading the walker used to drop)`, () => {
+      const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+      const directory = mutateBundle(expected, (text) => `${swap ? swapPaddedRetired(text) : text}\n${payload}\n`)
+      expect(() => assertBundle(directory, expected)).toThrow(reason)
+    })
+  }
+
+  const r8RefusedControls = [
+    ["H8", `if(1)"a,";if(1)/a."/.test("");var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/],
+    ["H11", `{}"a,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/],
+    ["H12", `do"a,";while(0);var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/],
+    ["QA_else", `if(0);else"a,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/],
+    ["QA_void", `void"a,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/],
+    ["QA_typeof", `typeof"a,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/],
+    ["QA_throw", `throw"a,";var k9={retiredEscrows:["${unknown}"]};var e9="";`, /unknown escrow/],
+  ]
+  for (const [id, payload, reason] of r8RefusedControls) {
+    it(`still fails on the exact QA I7 payload ${id} (control)`, () => {
+      const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+      const directory = mutateBundle(expected, (text) => `${text}\n${payload}\n`)
+      expect(() => assertBundle(directory, expected)).toThrow(reason)
+    })
+  }
+
+  const r8ValidQuotedNames = [
+    ["ADV_Kget", `var o9={get "a"(){return 1}};`],
+    ["ADV_Kset", `var o7={set "s"(v){}};`],
+    ["ADV_Kasync", `var o8={async "f"(){return 1}};`],
+    ["ADV_Kstatic", `class Q8{static "m"(){return 1}};`],
+    ["ADV_Kextends", `class Q9 extends /'/.constructor{};`],
+    ["ADV_Kasexp", `var zq9=1;export {zq9 as "zq9s"};`],
+  ]
+  for (const [id, payload] of r8ValidQuotedNames) {
+    it(`accepts the exact BSA payload ${id} (valid JavaScript, no unknown escrow)`, () => {
+      const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+      const directory = mutateBundle(expected, (text) => `${text}\n${payload}\n`)
+      expect(() => assertBundle(directory, expected)).not.toThrow()
+    })
+  }
+
+  it("fails when every reading is dropped and the default walk hides a retiredEscrows array behind an unclosed string", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `${text}\nvar q8="a\nvar k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
+  it("accepts a bundle with an HTML page ahead of it, as verify-served-bundle concatenates them", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `<!doctype html>\n<html><head><script type="module" src="/app/assets/a.js"></script></head></html>\n${text}\n`,
+    )
+    expect(() => assertBundle(directory, expected)).not.toThrow()
+  })
+
+  it("fails on Y1 in a bundle with an HTML page ahead of it", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(
+      expected,
+      (text) => `<!doctype html>\n<html><head><script type="module" src="/app/assets/a.js"></script></head></html>\n${text}\nvar q9=(4)/"2";var s9="x/g,";var k9={retiredEscrows:["${unknown}"]};var e9="";\n`,
+    )
+    expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
+  })
+
   it("fails when retiredEscrows is assigned inside a template interpolation", () => {
     const expected = allowlistedRetiredCount(RETIRED_ESCROW)
     const directory = mutateBundle(

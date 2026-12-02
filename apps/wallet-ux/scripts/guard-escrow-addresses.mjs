@@ -703,9 +703,16 @@ function buildCodeMask(text, mask = null, from = 0, to = null, opens = null) {
 }
 
 const IDENT_CHAR = /[A-Za-z0-9_$]/
-const REGEX_KEYWORDS = /^(?:return|case|throw|new|void|typeof|delete|in|of|else|await|yield|do|instanceof)$/
-const QUOTE_OK_KEYWORDS = /^(?:return|case|throw|new|void|typeof|delete|in|of|else|await|yield|do|instanceof|export|import|from)$/
-const AFTER_TOKEN_OK = /^(?:in|instanceof|of)$/
+// Reserved words after which a slash starts a regex (unless read as a
+// property after a dot). Division never follows these.
+const REGEX_KEYWORDS = /^(?:return|case|throw|new|void|typeof|delete|in|else|do|instanceof|extends|default|break|continue|debugger)$/
+// Contextual words that are a keyword in one place and a plain identifier
+// in another (await and yield outside async or generator code, of as a
+// variable name), so a slash after them is read both ways.
+const EITHER_KEYWORDS = /^(?:of|await|yield)$/
+// Words that may follow a string, template or regex on the same line:
+// operators, and import attributes after a module specifier.
+const AFTER_TOKEN_OK = /^(?:in|instanceof|of|with|assert)$/
 
 function prevSignificant(text, index) {
   let j = index - 1
@@ -724,7 +731,7 @@ function wordEndingAt(text, j) {
 }
 
 function slashReadings(text, index) {
-  const { j } = prevSignificant(text, index)
+  const { j, newline } = prevSignificant(text, index)
   if (j < 0) return { regex: true, division: false }
   const c = text[j]
   if (c === ")" || c === "}") return { regex: true, division: true }
@@ -732,10 +739,14 @@ function slashReadings(text, index) {
   if (IDENT_CHAR.test(c)) {
     const { word, before } = wordEndingAt(text, j)
     if (/^[0-9]/.test(word)) return { regex: false, division: true }
+    if (EITHER_KEYWORDS.test(word)) return { regex: true, division: true }
     if (REGEX_KEYWORDS.test(word)) {
       if (before >= 0 && text[before] === ".") return { regex: true, division: true }
       return { regex: true, division: false }
     }
+    // A slash on a new line after a word can start a regex after automatic
+    // semicolon insertion (a break or continue label), so read it both ways.
+    if (newline) return { regex: true, division: true }
     return { regex: false, division: true }
   }
   if (c === "+" || c === "-") {
@@ -771,7 +782,10 @@ function plainStringEnd(text, index) {
   let i = index + 1
   while (i < text.length) {
     const ch = text[i]
-    if (ch === "\\") { i += 2; continue }
+    if (ch === "\\") {
+      i += text[i + 1] === "\r" && text[i + 2] === "\n" ? 3 : 2
+      continue
+    }
     if (ch === "\n" || ch === "\r") return -1
     if (ch === q) return i + 1
     i += 1
@@ -785,7 +799,8 @@ function validAfterToken(text, end) {
   if (k >= text.length) return true
   const c = text[k]
   if (c === "\n" || c === "\r") return true
-  if (c === "'" || c === '"' || c === "`") return false
+  // A template right after a token is a tagged template, which parses.
+  if (c === "'" || c === '"') return false
   if (IDENT_CHAR.test(c)) {
     let e = k
     while (e < text.length && IDENT_CHAR.test(text[e])) e += 1
@@ -794,47 +809,100 @@ function validAfterToken(text, end) {
   return true
 }
 
-function quoteOpenValid(text, index) {
-  if (text[index] === "`") return true
-  const { j, newline } = prevSignificant(text, index)
-  if (j < 0 || newline) return true
-  const c = text[j]
-  if (c === ")" || c === "]") return false
-  if (IDENT_CHAR.test(c)) {
-    const { word } = wordEndingAt(text, j)
-    return QUOTE_OK_KEYWORDS.test(word)
+// Scans template text from index (just after a backtick or after the }
+// that closes an interpolation). Returns the index after the closing
+// backtick, the start of the next ${ body, or EOF.
+function templateTextEnd(text, index) {
+  let i = index
+  while (i < text.length) {
+    const ch = text[i]
+    if (ch === "\\") { i += 2; continue }
+    if (ch === "`") return { kind: "close", at: i + 1 }
+    if (ch === "$" && text[i + 1] === "{") return { kind: "interp", at: i + 2 }
+    i += 1
   }
-  return true
+  return { kind: "eof", at: text.length }
 }
 
 // Fail-closed reading of every ambiguous slash. A worklist explores each
 // lexing: a slash after ) or } (or ++, --, a property named like a
-// keyword, or a comment close) is read both as a regex and as division,
-// and every later slash in each reading is read both ways again. The
-// worklist is deduplicated by cursor position, because once two readings
-// stand at the same code position they lex the rest of the file the same
-// way, so the cost is bounded by the file length, not 2^n. Readings that
-// are not valid JavaScript are dropped: a regex or quoted string with no
-// close on its line, a quote right after an identifier, ) or ], and a
-// regex or string followed on the same line by an identifier, number or
-// quote. A quote right after a division slash opens a real string here
-// (isStringOpener is not used). The returned mask is 1 at every position
-// that is code in at least one valid reading. If the work cap is hit the
-// caller fails closed.
+// keyword, of, await, yield, or a comment close) is read both as a regex
+// and as division, and every later slash in each reading is read both
+// ways again. A quote in code always opens a string in every reading (in
+// JavaScript only a slash is ambiguous), so a quote after ), ], get, set,
+// async, static, as or any other word is never a reason to stop.
+// Template ${} bodies are walked by the same worklist, nested templates
+// included, with the brace depth of each open body carried in the state.
+// The worklist is deduplicated by state (position plus open template
+// bodies), so the cost is bounded by the file length, not 2^n.
+// A reading is dropped only when it cannot be JavaScript: a regex or
+// quoted string with no close on its line, a regex, string or template
+// followed on the same line by an identifier (other than in, instanceof,
+// of, with, assert) or a quote, an unclosed block comment, template or
+// ${} body. These are the only drops, so a reading that is valid
+// JavaScript is never dropped. If every reading is dropped before any
+// reaches the end of the file, the walker fails closed: the returned mask
+// is 1 from the first drop to the end, so every check reads all of that
+// text as code. The returned mask is 1 at every position that is code in
+// at least one reading. If the work cap is hit the caller fails closed.
 function buildReachableCodeMask(text, cap) {
   const n = text.length
   const visited = new Uint8Array(n)
-  const interp = new Uint8Array(n)
+  const mask = new Uint8Array(n)
+  const seenNested = new Set()
   const stringOpens = []
-  const stack = [0]
+  const top = { depths: [], key: "" }
+  const stack = [{ p: 0, ctx: top }]
   let work = 0
   let forks = 0
-  while (stack.length) {
-    let p = stack.pop()
-    while (p < n && !visited[p]) {
-      visited[p] = 1
+  let drops = 0
+  let reachedEnd = false
+  let exposedFrom = -1
+  let firstDrop = -1
+  let lastDrop = -1
+  let restarts = 0
+  const dropReasons = {}
+  const drop = (at, reason) => {
+    drops += 1
+    if (firstDrop < 0 || at < firstDrop) firstDrop = at
+    if (at > lastDrop) lastDrop = at
+    dropReasons[reason] = (dropReasons[reason] || 0) + 1
+  }
+  const withDepths = (depths) => ({ depths, key: depths.join(",") })
+  for (;;) {
+    if (stack.length === 0) {
+      // Every reading so far was dropped or merged into a dropped one, and
+      // none lexed through the end of the file. Fail closed: every byte
+      // from the first drop to the end is code for every check. Then start
+      // a fresh reading at the next line (a page whose HTML or CSS is
+      // concatenated ahead of its JavaScript, as verify-served-bundle
+      // does) so string opens past the drop are still collected.
+      if (reachedEnd || lastDrop < 0) break
+      if (exposedFrom < 0) exposedFrom = firstDrop
+      const nl = text.indexOf("\n", lastDrop)
+      if (nl < 0 || nl + 1 >= n) break
+      restarts += 1
+      lastDrop = nl + 1
+      stack.push({ p: nl + 1, ctx: top })
+    }
+    let { p, ctx } = stack.pop()
+    for (;;) {
+      if (p >= n) {
+        if (ctx.depths.length === 0) reachedEnd = true
+        else drop(p, "unclosed ${} body")
+        break
+      }
+      if (ctx.depths.length === 0) {
+        if (visited[p]) break
+        visited[p] = 1
+      } else {
+        const key = `${p}|${ctx.key}`
+        if (seenNested.has(key)) break
+        seenNested.add(key)
+      }
+      mask[p] = 1
       work += 1
-      if (work > cap) return { capped: true, work, forks }
+      if (work > cap) return { capped: true, work, forks, drops, restarts, reachedEnd, exposedFrom, dropReasons }
       const ch = text[p]
       if (ch === "/") {
         if (text[p + 1] === "/") {
@@ -846,57 +914,72 @@ function buildReachableCodeMask(text, cap) {
         }
         if (text[p + 1] === "*") {
           const e = text.indexOf("*/", p + 2)
-          if (e < 0) break
+          if (e < 0) { drop(p, "unclosed block comment"); break }
           work += e - p
           p = e + 2
           continue
         }
         const r = slashReadings(text, p)
+        let regexAt = -1
         if (r.regex) {
           const e = regexEnd(text, p)
           if (e >= 0) work += e - p
-          if (e >= 0 && validAfterToken(text, e)) {
-            if (r.division) { stack.push(e); forks += 1 } else { p = e; continue }
-          }
+          if (e >= 0 && validAfterToken(text, e)) regexAt = e
         }
+        if (regexAt >= 0 && r.division) {
+          stack.push({ p: regexAt, ctx })
+          forks += 1
+          p += 1
+          continue
+        }
+        if (regexAt >= 0) { p = regexAt; continue }
         if (r.division) { p += 1; continue }
+        drop(p, "regex with no valid close")
         break
       }
-      if (ch === "'" || ch === '"' || ch === "`") {
-        if (!quoteOpenValid(text, p)) break
-        let e
-        if (ch === "`") {
-          e = skipString(text, p)
-          if (text[e - 1] !== "`" || e - 1 === p) break
-          let k = p + 1
-          while (k < e - 1) {
-            if (text[k] === "\\") { k += 2; continue }
-            if (text[k] === "$" && text[k + 1] === "{") {
-              const bs = k + 2
-              const be = findInterpolationEnd(text, bs)
-              if (be < 0 || be > e) break
-              interp.fill(1, bs, be)
-              buildCodeMask(text, interp, bs, be)
-              k = be + 1
-              continue
-            }
-            k += 1
-          }
-        } else {
-          e = plainStringEnd(text, p)
-          if (e < 0) break
-        }
+      let template = null
+      if (ch === "'" || ch === '"') {
+        const e = plainStringEnd(text, p)
+        if (e < 0) { drop(p, "unclosed string"); break }
         work += e - p
-        if (!validAfterToken(text, e)) break
+        if (!validAfterToken(text, e)) { drop(p, "string followed by a word or quote"); break }
         stringOpens.push(p)
         p = e
+        continue
+      }
+      if (ch === "`") {
+        stringOpens.push(p)
+        template = templateTextEnd(text, p + 1)
+      } else if (ctx.depths.length && (ch === "{" || ch === "}")) {
+        const d = ctx.depths
+        const last = d[d.length - 1]
+        if (ch === "{") {
+          ctx = withDepths([...d.slice(0, -1), last + 1])
+        } else if (last > 0) {
+          ctx = withDepths([...d.slice(0, -1), last - 1])
+        } else {
+          ctx = withDepths(d.slice(0, -1))
+          template = templateTextEnd(text, p + 1)
+        }
+      }
+      if (template) {
+        work += template.at - p
+        if (template.kind === "eof") { drop(p, "unclosed template"); break }
+        if (template.kind === "interp") {
+          ctx = withDepths([...ctx.depths, 0])
+          p = template.at
+          continue
+        }
+        if (!validAfterToken(text, template.at)) { drop(p, "template followed by a word or quote"); break }
+        p = template.at
         continue
       }
       p += 1
     }
   }
-  for (let i = 0; i < n; i += 1) if (interp[i]) visited[i] = 1
-  return { capped: false, mask: visited, stringOpens, work, forks }
+  if (!reachedEnd && exposedFrom < 0) exposedFrom = firstDrop < 0 ? 0 : firstDrop
+  if (exposedFrom >= 0) mask.fill(1, exposedFrom)
+  return { capped: false, mask, stringOpens, work, forks, drops, restarts, reachedEnd, exposedFrom, dropReasons }
 }
 
 export function countUnmaskedInterpolations(text) {
