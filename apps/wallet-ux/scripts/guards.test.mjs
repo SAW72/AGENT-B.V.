@@ -1,5 +1,5 @@
 import { createServer } from "node:http"
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { spawn, spawnSync } from "node:child_process"
@@ -14,6 +14,8 @@ import {
   phase1BindingOccurrences,
   GuardError,
   allowlistedRetiredCount,
+  collectAddressTokens,
+  normalizeAddress,
   IDENTITY_REGISTRY,
   LIVE_ESCROW,
   PHRASES,
@@ -1810,6 +1812,128 @@ describe("guard-escrow-addresses", () => {
     expect(counts.total).toBe(2)
     expect(counts.unmasked).toBe(2)
   })
+
+  // R9: address inventory. These payloads name retiredEscrows only by building
+  // the property, so the key scan does not see it. The address token is the gate.
+  const r9Payloads = [
+    ["cat1", 'var kzz={["retired"+"Escrows"]:["0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e"]};'],
+    ["cat2", 'var kzz={["retiredEscrow"+"s"]:["0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e"]};'],
+    ["v_concat_sq", "var kzz={['retired'+'Escrows']:['0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e']};"],
+    ["v_paren", 'var kzz={[("retired")+("Escrows")]:["0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e"]};'],
+    ["v_tmpl_concat", 'var kzz={[`retired`+"Escrows"]:["0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e"]};'],
+    ["v_join", 'var kzz={[["retired","Escrows"].join("")]:["0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e"]};'],
+    ["v_var", 'var kk="retired"+"Escrows";var kzz={[kk]:["0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e"]};'],
+    ["v_member", 'var kzz={};kzz["retired"+"Escrows"]=["0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e"];'],
+    ["v_member_lit", 'var kzz={};kzz["retiredEscrows"]=["0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e"];'],
+  ]
+  for (const [id, payload] of r9Payloads) {
+    it(`fails closed on address inventory for computed-key payload ${id}`, () => {
+      const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+      const directory = mutateBundle(expected, (text) => `${text}\n${payload}\n`)
+      const cli = runNode("scripts/guard-escrow-addresses.mjs", [directory])
+      expect(cli.status, id).toBe(1)
+      expect(cli.stderr, id).toMatch(
+        new RegExp(`address inventory rejected ${unknown} at byte offset \\d+`),
+      )
+    })
+  }
+
+  it("does not inventory a 41+ hex run that merely contains the unknown address", () => {
+    const body = unknown.slice(2)
+    const prefixed = `0x${body}a`
+    const embedded = `0xf${body}`
+    expect(prefixed.slice(2)).toHaveLength(41)
+    expect(embedded.slice(2).length).toBeGreaterThan(40)
+    expect(collectAddressTokens(prefixed)).toEqual([])
+    expect(collectAddressTokens(embedded)).toEqual([])
+    expect(collectAddressTokens(`zz${unknown}`)).toEqual([])
+    const withToken = `${prefixed}\n${unknown}`
+    expect(collectAddressTokens(withToken).map((hit) => hit.token)).toEqual([unknown])
+
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const clean = mutateBundle(expected, (text) => `${text}\n${prefixed}\n${embedded}\n`)
+    expect(() => assertBundle(clean, expected)).not.toThrow()
+    const flagged = mutateBundle(expected, (text) => `${text}\n${prefixed}\n${unknown}\n`)
+    const cli = runNode("scripts/guard-escrow-addresses.mjs", [flagged])
+    expect(cli.status).toBe(1)
+    expect(cli.stderr).toMatch(new RegExp(`address inventory rejected ${unknown} at byte offset \\d+`))
+  })
+
+  it("fails closed on the unknown address in lowercase and in checksum case", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const lower = unknown.toLowerCase()
+    for (const token of [lower, unknown]) {
+      const directory = mutateBundle(expected, (text) => `${text}\n${token}\n`)
+      const cli = runNode("scripts/guard-escrow-addresses.mjs", [directory])
+      expect(cli.status, token).toBe(1)
+      expect(cli.stderr, token).toMatch(
+        new RegExp(`address inventory rejected ${token} at byte offset \\d+`),
+      )
+    }
+  })
+
+  it("fails closed on a 0X prefix and on unicode or hex escapes of an unknown address", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const prefixed = `0X${unknown.slice(2)}`
+    const unicode = `var bare="\\u0030\\u0078${unknown.slice(2)}";`
+    const hexEsc = `var bare="\\x30\\x78${unknown.slice(2)}";`
+    const ox = runNode(
+      "scripts/guard-escrow-addresses.mjs",
+      [mutateBundle(expected, (text) => `${text}\nvar bare=${JSON.stringify(prefixed)};\n`)],
+    )
+    expect(ox.status).toBe(1)
+    expect(ox.stderr).toMatch(new RegExp(`address inventory rejected ${prefixed} at byte offset \\d+`))
+    for (const payload of [unicode, hexEsc]) {
+      const cli = runNode(
+        "scripts/guard-escrow-addresses.mjs",
+        [mutateBundle(expected, (text) => `${text}\n${payload}\n`)],
+      )
+      expect(cli.status, payload).toBe(1)
+      expect(cli.stderr, payload).toMatch(
+        new RegExp(`address inventory rejected ${unknown} at byte offset \\d+`),
+      )
+    }
+  })
+
+  it("does not inventory the HTML prefix verify-served-bundle writes ahead of the JavaScript", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const stamp = "ec054d3d68ca63d5bc16d58bfc795eccbe39bc25"
+    const longHash = "0x" + "cd".repeat(32)
+    const html = `<!doctype html><meta name="agent-bv-build-commit" content="${stamp}"><p>${longHash}</p>\n`
+    const directory = mutateBundle(expected, (text) => `${html}${text}`)
+    expect(() => assertBundle(directory, expected)).not.toThrow()
+    expect(collectAddressTokens(`é${unknown}`)[0].offset).toBe(Buffer.byteLength("é"))
+  })
+
+  it("pins the live escrow, Identity Registry, and retired allowlist in the address inventory", () => {
+    const inventory = JSON.parse(
+      readFileSync(new URL("../config/bundle-address-inventory.json", import.meta.url), "utf8"),
+    )
+    expect(inventory.comment).toBe(
+      "Adding any address to the bundle requires a reviewed edit to this pinned set.",
+    )
+    expect(inventory.addresses).toHaveLength(33)
+    for (const address of [LIVE_ESCROW, IDENTITY_REGISTRY, RETIRED_ESCROW, RETIRED_ESCROW_ESC_M1]) {
+      expect(inventory.addresses).toContain(address.toLowerCase())
+    }
+  })
+
+  const cleanDistJs = "dist/app/assets/index-Nv8xe7bk.js"
+  it.skipIf(!existsSync(cleanDistJs))(
+    "accepts the clean ec054d3 dist under the pinned address inventory",
+    () => {
+      const text = readFileSync(cleanDistJs, "utf8")
+      const distinct = [...new Set(collectAddressTokens(text).map((hit) => normalizeAddress(hit.token)))].sort()
+      const inventory = JSON.parse(
+        readFileSync(new URL("../config/bundle-address-inventory.json", import.meta.url), "utf8"),
+      )
+      expect(distinct).toEqual([...inventory.addresses].sort())
+      const cli = runNode("scripts/guard-escrow-addresses.mjs", ["dist"])
+      expect(cli.status).toBe(0)
+      expect(cli.stdout).toContain("retired escrow count 5 matches the allowlisted sources")
+    },
+    20000,
+  )
 })
 
 describe("guard-claim-secret", () => {

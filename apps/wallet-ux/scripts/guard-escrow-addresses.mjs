@@ -1306,6 +1306,144 @@ function assertBundleRetiredShapes(text, target, allowedRetired) {
   }
 }
 
+// Adding any address to the bundle requires a reviewed edit to this pinned set.
+// Seeded from the ec054d3 bundle dist/app/assets/index-Nv8xe7bk.js. A token is
+// 0x or 0X plus exactly 40 hex digits. The character before the 0 is absent or
+// outside [0-9A-Za-z_$], and the character after the 40 hex digits is absent
+// or outside [0-9A-Za-z_$] (that class includes hex, so a 41+ hex run, such as
+// a 32-byte hash or bytecode, is not a token and is not sliced into one).
+// The same boundary is applied to the file after decoding \uXXXX, \u{hex}, and
+// \xXX, with \\ kept as one backslash so an escaped backslash does not start
+// an escape. That covers an address whose prefix or digits are written with
+// those escapes, in either 0x or 0X. The scan reads the whole file, including
+// the HTML document verify-served-bundle writes ahead of the JavaScript: a
+// 40-hex build stamp has no 0x prefix, so that prefix is not an address token.
+// An address assembled at runtime from pieces is not a static token.
+const ADDRESS_INVENTORY_URL = new URL("../config/bundle-address-inventory.json", import.meta.url)
+const ADDRESS_TOKEN_BODY = /0[xX][0-9a-fA-F]{40}/g
+
+function boundaryToken(text, start, token) {
+  const end = start + token.length
+  if (start > 0 && IDENT_CHAR.test(text[start - 1])) return false
+  if (end < text.length && IDENT_CHAR.test(text[end])) return false
+  return true
+}
+
+function appendCodePoint(parts, map, cp, sourceIndex) {
+  if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return false
+  if (cp >= 0xd800 && cp <= 0xdfff) return false
+  const chars = String.fromCodePoint(cp)
+  parts.push(chars)
+  for (let k = 0; k < chars.length; k += 1) map.push(sourceIndex)
+  return true
+}
+
+function decodeEscapesWithMap(text) {
+  const parts = []
+  const map = []
+  let i = 0
+  while (i < text.length) {
+    if (text[i] === "\\" && i + 1 < text.length) {
+      const next = text[i + 1]
+      if (next === "\\") {
+        parts.push("\\")
+        map.push(i)
+        i += 2
+        continue
+      }
+      if (next === "u" && text[i + 2] === "{") {
+        const close = text.indexOf("}", i + 3)
+        const hex = close > i + 3 ? text.slice(i + 3, close) : ""
+        if (/^[0-9a-fA-F]{1,6}$/.test(hex) && appendCodePoint(parts, map, Number.parseInt(hex, 16), i)) {
+          i = close + 1
+          continue
+        }
+      }
+      if (next === "u" && i + 5 < text.length && /^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) {
+        if (appendCodePoint(parts, map, Number.parseInt(text.slice(i + 2, i + 6), 16), i)) {
+          i += 6
+          continue
+        }
+      }
+      if (next === "x" && i + 3 < text.length && /^[0-9a-fA-F]{2}$/.test(text.slice(i + 2, i + 4))) {
+        if (appendCodePoint(parts, map, Number.parseInt(text.slice(i + 2, i + 4), 16), i)) {
+          i += 4
+          continue
+        }
+      }
+    }
+    parts.push(text[i])
+    map.push(i)
+    i += 1
+  }
+  return { decoded: parts.join(""), map }
+}
+
+export function collectAddressTokens(text) {
+  const bySource = new Map()
+  const tokenBody = () => new RegExp(ADDRESS_TOKEN_BODY.source, "g")
+  for (const match of text.matchAll(tokenBody())) {
+    if (!boundaryToken(text, match.index, match[0])) continue
+    bySource.set(match.index, match[0])
+  }
+  const { decoded, map } = decodeEscapesWithMap(text)
+  for (const match of decoded.matchAll(tokenBody())) {
+    if (!boundaryToken(decoded, match.index, match[0])) continue
+    const source = map[match.index]
+    if (source === undefined || bySource.has(source)) continue
+    bySource.set(source, match[0])
+  }
+  const hits = []
+  let byte = 0
+  let cursor = 0
+  for (const [source, token] of [...bySource.entries()].sort((a, b) => a[0] - b[0])) {
+    byte += Buffer.byteLength(text.slice(cursor, source))
+    cursor = source
+    hits.push({ token, offset: byte })
+  }
+  return hits
+}
+
+export function loadAddressInventory(url = ADDRESS_INVENTORY_URL) {
+  let parsed
+  try {
+    parsed = JSON.parse(readFileSync(url, "utf8"))
+  } catch (error) {
+    fail(`address inventory could not be read or parsed: ${error.message}`)
+  }
+  const list = parsed && parsed.addresses
+  if (!Array.isArray(list)) fail("address inventory must list the pinned addresses.")
+  const set = new Set()
+  for (const address of list) {
+    if (typeof address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(address)) {
+      fail("address inventory entries must be 20-byte hex addresses.")
+    }
+    const lower = normalizeAddress(address)
+    if (set.has(lower)) fail(`address inventory lists ${lower} more than once.`)
+    set.add(lower)
+  }
+  for (const required of [LIVE_ESCROW, IDENTITY_REGISTRY, RETIRED_ESCROW, RETIRED_ESCROW_ESC_M1]) {
+    if (!set.has(normalizeAddress(required))) fail(`address inventory must pin ${required}.`)
+  }
+  return set
+}
+
+let cachedAddressInventory = null
+
+function pinnedAddresses() {
+  if (!cachedAddressInventory) cachedAddressInventory = loadAddressInventory()
+  return cachedAddressInventory
+}
+
+function assertAddressInventory(text, target) {
+  const allowed = pinnedAddresses()
+  for (const hit of collectAddressTokens(text)) {
+    if (!allowed.has(normalizeAddress(hit.token))) {
+      fail(`${target} address inventory rejected ${hit.token} at byte offset ${hit.offset}.`)
+    }
+  }
+}
+
 export function assertBundle(target, expectedRetired, extraRetired = undefined) {
   const chunks = javascriptFrom(target)
   if (chunks.length === 0) fail(`${target} has no JavaScript bundle.`)
@@ -1335,6 +1473,7 @@ export function assertBundle(target, expectedRetired, extraRetired = undefined) 
       }
     }
   }
+  assertAddressInventory(text, target)
   console.log(
     `${target}: live escrow present, both claim-relayer phrases present, retired escrow count ${found} matches the allowlisted sources.`,
   )
