@@ -12,6 +12,6 @@
   },
   "dependencies": {
     "@noble/curves": "^1.9.1",
-    "viem": "^2.56.9"
+    "viem": "^2.58.10"
   }
 }
