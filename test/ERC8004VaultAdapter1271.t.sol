@@ -73,6 +73,47 @@ contract MockERC1271Wallet is IERC1271 {
     }
 }
 
+/// @notice Test wallet that returns a fixed-size `isValidSignature` payload.
+///         `magic` writes the left-aligned ERC-1271 magic as the first word; otherwise the first word is `0xff`.
+///         `returnSize` may be shorter than 32 or about a megabyte. The tail is zeros.
+contract ScriptedReturnWallet {
+    uint256 private immutable _returnSize;
+    bool private immutable _magic;
+
+    constructor(
+        uint256 returnSize,
+        bool magic
+    ) {
+        _returnSize = returnSize;
+        _magic = magic;
+    }
+
+    function isValidSignature(
+        bytes32,
+        bytes calldata
+    ) external view returns (bytes4) {
+        uint256 returnSize = _returnSize;
+        bool magic = _magic;
+        assembly ("memory-safe") {
+            switch magic
+            case 0 { mstore(0x00, 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff) }
+            default { mstore(0x00, 0x1626ba7e00000000000000000000000000000000000000000000000000000000) }
+            return(0x00, returnSize)
+        }
+    }
+}
+
+/// @notice Applies a gas stipend to `enrollWithBinding` so a returndata bomb cannot hide an out-of-gas.
+contract EnrollBindingGasForwarder {
+    function enroll(
+        ERC8004VaultAdapter adapter,
+        ERC8004VaultAdapter.AgentBindingMessage calldata message,
+        bytes calldata signature
+    ) external returns (bytes32 botId) {
+        return adapter.enrollWithBinding(message, signature);
+    }
+}
+
 contract ERC8004VaultAdapter1271Test is Test {
     address internal constant LIVE_ERC8004_ADDR = 0x8004A818BFB912233c491871b3d84c89A494BD9e;
     address internal constant LIVE_ESCROW_ADDR = 0x3d660502D75f1e97b08c110255921b437A3C4C42;
@@ -358,6 +399,81 @@ contract ERC8004VaultAdapter1271Test is Test {
         assertEq(botId, adapter.deriveVersionedBotId(42, 1));
         assertTrue(adapter.isActiveVerifiedBot(botId));
         assertEq(walletA.code.length, 0);
+    }
+
+    /// @dev Unbounded copy of a 960 KB ERC-1271 return was 4,421,244 gas. The bounded check must stay well under that.
+    uint256 internal constant UNBOUNDED_960K_RETURNDATA_GAS = 4_421_244;
+
+    function _scriptedEnroll(
+        address wallet
+    ) internal view returns (ERC8004VaultAdapter.AgentBindingMessage memory) {
+        return _binding(42, 1, wallet, W1, B1, P1, IVault.Tier.Chat, ERC8004VaultAdapter.BindingAction.Enroll);
+    }
+
+    /// @dev Valid magic followed by ~1 MiB. Enrollment succeeds inside a gas cap that the unbounded copy would exceed.
+    function test_returndataBombMagicEnrollsUnderGasCap() public {
+        ScriptedReturnWallet wallet = new ScriptedReturnWallet(1024 * 1024, true);
+        registry.mint(42, ownerA, address(wallet));
+        ERC8004VaultAdapter.AgentBindingMessage memory message = _scriptedEnroll(address(wallet));
+        EnrollBindingGasForwarder forwarder = new EnrollBindingGasForwarder();
+
+        uint256 gasBefore = gasleft();
+        bytes32 botId = forwarder.enroll{ gas: 3_500_000 }(adapter, message, hex"01");
+        uint256 gasUsed = gasBefore - gasleft();
+
+        assertEq(botId, adapter.deriveVersionedBotId(42, 1));
+        assertTrue(adapter.isActiveVerifiedBot(botId));
+        assertTrue(adapter.usedBindingDigests(adapter.hashBindingMessage(message)));
+        // ~2.64M measured. A 1 MiB unbounded copy exceeds the 4,421,244 gas of a 960 KB copy.
+        assertLt(gasUsed, 3_200_000);
+        assertLt(gasUsed, UNBOUNDED_960K_RETURNDATA_GAS);
+    }
+
+    /// @dev ~960 KB of non-magic returndata. A 2M gas cap must revert `InvalidContractSignature`, not out-of-gas.
+    function test_returndataBombJunkRevertsInvalidContractSignatureUnderGasCap() public {
+        ScriptedReturnWallet wallet = new ScriptedReturnWallet(960 * 1024, false);
+        registry.mint(42, ownerA, address(wallet));
+        ERC8004VaultAdapter.AgentBindingMessage memory message = _scriptedEnroll(address(wallet));
+        EnrollBindingGasForwarder forwarder = new EnrollBindingGasForwarder();
+
+        uint256 gasBefore = gasleft();
+        vm.expectRevert(abi.encodeWithSelector(ERC8004VaultAdapter.InvalidContractSignature.selector, address(wallet)));
+        forwarder.enroll{ gas: 2_000_000 }(adapter, message, hex"01");
+        uint256 gasUsed = gasBefore - gasleft();
+
+        assertFalse(adapter.usedBindingDigests(adapter.hashBindingMessage(message)));
+        // ~1.97M measured under the 2M stipend, versus 4,421,244 for the unbounded 960 KB copy.
+        assertLt(gasUsed, UNBOUNDED_960K_RETURNDATA_GAS / 2);
+    }
+
+    function test_emptyReturnRevertsInvalidContractSignature() public {
+        ScriptedReturnWallet wallet = new ScriptedReturnWallet(0, true);
+        registry.mint(42, ownerA, address(wallet));
+        ERC8004VaultAdapter.AgentBindingMessage memory message = _scriptedEnroll(address(wallet));
+
+        vm.expectRevert(abi.encodeWithSelector(ERC8004VaultAdapter.InvalidContractSignature.selector, address(wallet)));
+        adapter.enrollWithBinding(message, hex"01");
+        assertFalse(adapter.usedBindingDigests(adapter.hashBindingMessage(message)));
+    }
+
+    function test_return31BytesRevertsInvalidContractSignature() public {
+        ScriptedReturnWallet wallet = new ScriptedReturnWallet(31, true);
+        registry.mint(42, ownerA, address(wallet));
+        ERC8004VaultAdapter.AgentBindingMessage memory message = _scriptedEnroll(address(wallet));
+
+        vm.expectRevert(abi.encodeWithSelector(ERC8004VaultAdapter.InvalidContractSignature.selector, address(wallet)));
+        adapter.enrollWithBinding(message, hex"01");
+        assertFalse(adapter.usedBindingDigests(adapter.hashBindingMessage(message)));
+    }
+
+    function test_return4BytesRevertsInvalidContractSignature() public {
+        ScriptedReturnWallet wallet = new ScriptedReturnWallet(4, true);
+        registry.mint(42, ownerA, address(wallet));
+        ERC8004VaultAdapter.AgentBindingMessage memory message = _scriptedEnroll(address(wallet));
+
+        vm.expectRevert(abi.encodeWithSelector(ERC8004VaultAdapter.InvalidContractSignature.selector, address(wallet)));
+        adapter.enrollWithBinding(message, hex"01");
+        assertFalse(adapter.usedBindingDigests(adapter.hashBindingMessage(message)));
     }
 
     /// @dev A 1271 wallet that accepts only one owner key rejects every other signature.

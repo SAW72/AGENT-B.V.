@@ -224,7 +224,8 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
     error BindingExpired(uint256 nowTs, uint256 expiresAt);
     error BindingAlreadyUsed(bytes32 digest);
     error SignerMismatch(address expected, address recovered);
-    /// @notice ERC-1271 `isValidSignature` reverted, returned no magic, or returned a value other than `0x1626ba7e`.
+    /// @notice ERC-1271 `isValidSignature` reverted, returned fewer than 32 bytes, or returned a first word other
+    /// than the left-aligned magic `0x1626ba7e`.
     error InvalidContractSignature(address agentWallet);
     error ZeroAgentWallet(uint256 agentId);
     error UnauthorizedAgentWallet(address caller, address expected);
@@ -670,16 +671,25 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
     ///      substituted onto another. The digest is single-use.
     ///
     ///      An agentWallet with no code is an EOA. `ECDSA.tryRecover` does not revert on a malformed
-    ///      signature, and a mismatch reverts `SignerMismatch(agentWallet, recovered)`. An agentWallet
-    ///      with code is a smart wallet (Safe, 4337 account, or any ERC-1271 contract). It is checked
-    ///      with the staticcall rule of OpenZeppelin `SignatureChecker.isValidERC1271SignatureNow`:
-    ///      `isValidSignature(digest, signature)` must return magic `0x1626ba7e`. `signature` is `bytes`
-    ///      of any length. A revert, a short return, or any other word becomes `InvalidContractSignature`
-    ///      and does not bubble. OpenZeppelin v5.7 of that function is `pragma ^0.8.24` and uses Cancun
-    ///      `mcopy`, which this repo cannot compile under solc 0.8.20 and shanghai, so
-    ///      {_isValidERC1271SignatureNow} performs that same staticcall. A gas-griefing
-    ///      `isValidSignature` can out-of-gas the transaction. It cannot mark the digest used, so the
-    ///      adapter is not bricked.
+    ///      signature, and a mismatch reverts `SignerMismatch(agentWallet, recovered)`. A malformed EOA
+    ///      signature recovers `address(0)`, so the revert is `SignerMismatch(agentWallet, address(0))`.
+    ///      An agentWallet with code is a smart wallet (Safe, 4337 account, or any ERC-1271 contract),
+    ///      including an EIP-7702 delegated EOA (`0xef0100` || delegate). That delegate must implement
+    ///      `isValidSignature`; otherwise use direct `enroll` / `reattestOnTransfer`. A counterfactual
+    ///      (undeployed) smart account has no code, takes the EOA branch, and fails `SignerMismatch`.
+    ///      ERC-6492 is not supported.
+    ///
+    ///      The smart-wallet check has the acceptance semantics of OpenZeppelin
+    ///      `SignatureChecker.isValidERC1271SignatureNow` with a 32-byte output buffer, not that
+    ///      library's staticcall. `isValidSignature(digest, signature)` must succeed and return at least
+    ///      32 bytes whose first word is the left-aligned magic `0x1626ba7e`. `signature` is `bytes` of
+    ///      any length. Dirty low bits are rejected. Extra returndata after the first word is accepted.
+    ///      A revert, a short return, or any other word becomes `InvalidContractSignature` and does not
+    ///      bubble. OpenZeppelin v5.7 of that function is `pragma ^0.8.24` and uses Cancun `mcopy`, which
+    ///      this repo cannot compile under solc 0.8.20 and shanghai. {_isValidERC1271SignatureNow} is a
+    ///      bounded assembly `staticcall` that copies at most 32 bytes of returndata, so a returndata
+    ///      bomb cannot force this contract to copy the wallet's full return. Failure does not mark the
+    ///      digest used, so the adapter is not bricked.
     function _verifyAndConsumeBinding(
         AgentBindingMessage calldata message,
         bytes calldata signature,
@@ -723,22 +733,31 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         usedBindingDigests[digest] = true;
     }
 
-    /// @dev OpenZeppelin `SignatureChecker.isValidERC1271SignatureNow` for solc 0.8.20: staticcall
-    ///      `IERC1271.isValidSignature` and accept only the left-aligned magic word `0x1626ba7e`.
-    ///      A reverting wallet returns false here. The caller reverts `InvalidContractSignature`.
+    /// @dev Bounded ERC-1271 check for solc 0.8.20 / shanghai (no `mcopy`). Assembly `staticcall` copies
+    ///      at most 32 bytes of returndata. Same acceptance semantics as OpenZeppelin
+    ///      `SignatureChecker.isValidERC1271SignatureNow` (success, `returndatasize >= 32`, first word
+    ///      equals the left-aligned magic `0x1626ba7e`) with a 32-byte output buffer, not that library's
+    ///      staticcall. Dirty low bits are rejected. Extra returndata after the first word is accepted.
+    ///      A revert returns false and does not bubble. The caller reverts `InvalidContractSignature`.
     function _isValidERC1271SignatureNow(
         address signer,
         bytes32 hash,
         bytes calldata signature
-    ) internal view returns (bool) {
-        (bool success, bytes memory result) =
-            signer.staticcall(abi.encodeCall(IERC1271.isValidSignature, (hash, signature)));
-        if (!success || result.length < 32) return false;
-        bytes32 returned;
+    ) internal view returns (bool result) {
+        bytes4 selector = IERC1271.isValidSignature.selector;
+        uint256 length = signature.length;
         assembly ("memory-safe") {
-            returned := mload(add(result, 0x20))
+            let ptr := mload(0x40)
+            mstore(ptr, selector)
+            mstore(add(ptr, 0x04), hash)
+            mstore(add(ptr, 0x24), 0x40)
+            mstore(add(ptr, 0x44), length)
+            calldatacopy(add(ptr, 0x64), signature.offset, length)
+            mstore(add(add(ptr, 0x64), length), 0)
+            let padded := shl(5, shr(5, add(length, 0x1F)))
+            let success := staticcall(gas(), signer, ptr, add(padded, 0x64), 0x00, 0x20)
+            result := and(success, and(gt(returndatasize(), 0x1f), eq(mload(0x00), selector)))
         }
-        return returned == bytes32(IERC1271.isValidSignature.selector);
     }
 
     function _authorizeDisputeOpener(
