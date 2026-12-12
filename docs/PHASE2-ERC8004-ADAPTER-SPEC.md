@@ -36,5 +36,23 @@ AgentBVAdapterBinding(uint256 agentId,uint256 version,bytes32 botId,address vaul
 
 - `actionKind`: `0 = Enroll` (only `enrollWithBinding`, `version == 1`), `1 = Reattest` (only `reattestOnTransferWithBinding`, `version == activeVersion + 1`). A mismatch reverts `WrongBindingAction`.
 - Every `BotSpec` field (`weightHash`, `behaviorSig`, `promptHash`, `tier`) is signed and is read only from the signed message, so a relayer cannot front-run with different fingerprints (reverts `SignerMismatch`).
-- Checks, in order: pinned chain, `vault == live Vault` (`UnpinnedVault`), escrow not retired (`RetiredEscrow`), `escrow == live Escrow` (`UnpinnedEscrow`), `version != 0`, `botId == deriveVersionedBotId(agentId, version)` (`BotIdMismatch`), `agentWallet == live getAgentWallet(agentId)` (`UnauthorizedAgentWallet`), `expiresAt > issuedAt` (`InvalidValidityWindow`), `block.timestamp < expiresAt` (`BindingExpired`), digest unused (`BindingAlreadyUsed`), signer is `agentWallet` (`SignerMismatch`).
+- Checks, in order: pinned chain, `vault == live Vault` (`UnpinnedVault`), escrow not retired (`RetiredEscrow`), `escrow == live Escrow` (`UnpinnedEscrow`), `version != 0`, `botId == deriveVersionedBotId(agentId, version)` (`BotIdMismatch`), `agentWallet == live getAgentWallet(agentId)` (`UnauthorizedAgentWallet`), `expiresAt > issuedAt` (`InvalidValidityWindow`), `block.timestamp < expiresAt` (`BindingExpired`), digest unused (`BindingAlreadyUsed`), then the signature check. The digest is marked used only after that check succeeds.
+- An `agentWallet` with no code is an EOA: `ECDSA.tryRecover`. A mismatch reverts `SignerMismatch(agentWallet, recovered)`. A malformed signature does not revert inside the ECDSA library; it reverts `SignerMismatch(agentWallet, address(0))`.
+- An `agentWallet` with code is a smart wallet: ERC-1271, described below.
 - `hashBindingMessage(message)` returns the digest; `bindingDomainSeparator()` returns the domain separator.
+
+## ERC-1271 smart-wallet signatures
+
+`enrollWithBinding` and `reattestOnTransferWithBinding` take the same `bytes signature` as before. The function ABIs are unchanged. The signature may be any length. The adapter does not assume 65 bytes.
+
+When `agentWallet` has code (Safe, a 4337 account, or any other ERC-1271 wallet), the adapter staticcalls `isValidSignature(digest, signature)` with a bounded assembly `staticcall` that copies at most 32 bytes of returndata into a 32-byte output buffer and accepts only the left-aligned magic word `0x1626ba7e`. That is the same acceptance semantics as OpenZeppelin `SignatureChecker.isValidERC1271SignatureNow` (success, at least 32 bytes returned, first word equals the magic), not that library's staticcall. The installed OpenZeppelin v5.7 source is `pragma ^0.8.24` and uses the Cancun `mcopy` opcode, which this repo cannot compile under the pinned solc `0.8.20` and `evm_version = shanghai`. A revert, a return shorter than 32 bytes, or any other first word reverts `InvalidContractSignature(agentWallet)` (`0xa20b5405`). Extra returndata after the first word is ignored. The wallet revert does not bubble. The digest is not marked used on failure, so a reverting `isValidSignature` cannot consume the binding or brick the adapter. A returndata bomb cannot force the adapter to copy more than 32 bytes.
+
+EIP-7702 delegated EOAs have code (`0xef0100` || delegate) so they take the ERC-1271 path; their delegate must implement `isValidSignature`, otherwise use direct `enroll()` / `reattestOnTransfer()`.
+
+Counterfactual (undeployed) smart accounts take the EOA branch and fail with `SignerMismatch`; ERC-6492 is not supported, deploy the wallet first or use direct `enroll()`.
+
+The EIP-712 digest already binds chainId `84532`, `verifyingContract` (this adapter), `agentWallet`, and the entrypoint purpose (`actionKind`: Enroll or Reattest). A signature that is valid for one smart wallet cannot be substituted for a different `agentWallet` or a different entrypoint. Each digest is single-use (`BindingAlreadyUsed`).
+
+A smart-wallet signer signs the digest from `hashBindingMessage` and returns `0x1626ba7e` from `isValidSignature(bytes32,bytes)`.
+
+`apps/wallet-ux` has no adapter ABI file. `scripts/sync-abis.mjs` does not copy an adapter artifact, and the escrow ABI is unchanged. If a wallet-ux adapter ABI is added later, it must include `InvalidContractSignature(address)` so the app can decode that revert.

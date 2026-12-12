@@ -5,6 +5,7 @@ pragma solidity ^0.8.20;
 
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import { IERC1271 } from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import { IDenylist } from "./Denylist.sol";
@@ -27,6 +28,7 @@ interface IVaultOwnable2Step {
 ///      2. Open third-party enrollment gated by live ERC-8004 `getAgentWallet(agentId)` and fail-closed `Denylist`.
 ///         Signed enrollment uses a Phase 2-only EIP-712 domain (`verifyingContract = address(this)`) that signs
 ///         every `BotSpec` field, so Phase 1 `AgentBVBinding` signatures are never accepted here.
+///         EOAs are checked with `ECDSA.tryRecover`. Smart wallets are checked with ERC-1271 (`0x1626ba7e`).
 ///      3. Mandatory re-attestation on ERC-8004 NFT transfer or agentWallet change (bumping `version` and superseding
 ///         the prior `botId`). Each `botId` keeps its own attested `(owner, agentWallet)` snapshot.
 ///      4. Single hard pending-dispute cap per agent (`1` per `agentId` across all versions per window; a window
@@ -222,6 +224,9 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
     error BindingExpired(uint256 nowTs, uint256 expiresAt);
     error BindingAlreadyUsed(bytes32 digest);
     error SignerMismatch(address expected, address recovered);
+    /// @notice ERC-1271 `isValidSignature` reverted, returned fewer than 32 bytes, or returned a first word other
+    /// than the left-aligned magic `0x1626ba7e`.
+    error InvalidContractSignature(address agentWallet);
     error ZeroAgentWallet(uint256 agentId);
     error UnauthorizedAgentWallet(address caller, address expected);
     error UnauthorizedDisputeOpener(address caller, bytes32 botId);
@@ -656,6 +661,35 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         return BotSpec(message.weightHash, message.behaviorSig, message.promptHash, message.tier);
     }
 
+    /// @dev Check order: pinned vault, retired escrows, pinned escrow, non-zero version, botId, live
+    ///      agentWallet, validity window, expiry, unused digest, then the signature. `usedBindingDigests`
+    ///      is written only after the signature check succeeds.
+    ///
+    ///      ERC-1271 substitution safety: the EIP-712 digest from {hashBindingMessage} already binds
+    ///      chainId (84532), verifyingContract (this adapter), agentWallet, and the entrypoint purpose
+    ///      (`BindingAction`). A signature that is valid for one smart wallet or purpose cannot be
+    ///      substituted onto another. The digest is single-use.
+    ///
+    ///      An agentWallet with no code is an EOA. `ECDSA.tryRecover` does not revert on a malformed
+    ///      signature, and a mismatch reverts `SignerMismatch(agentWallet, recovered)`. A malformed EOA
+    ///      signature recovers `address(0)`, so the revert is `SignerMismatch(agentWallet, address(0))`.
+    ///      An agentWallet with code is a smart wallet (Safe, 4337 account, or any ERC-1271 contract),
+    ///      including an EIP-7702 delegated EOA (`0xef0100` || delegate). That delegate must implement
+    ///      `isValidSignature`; otherwise use direct `enroll` / `reattestOnTransfer`. A counterfactual
+    ///      (undeployed) smart account has no code, takes the EOA branch, and fails `SignerMismatch`.
+    ///      ERC-6492 is not supported.
+    ///
+    ///      The smart-wallet check has the acceptance semantics of OpenZeppelin
+    ///      `SignatureChecker.isValidERC1271SignatureNow` with a 32-byte output buffer, not that
+    ///      library's staticcall. `isValidSignature(digest, signature)` must succeed and return at least
+    ///      32 bytes whose first word is the left-aligned magic `0x1626ba7e`. `signature` is `bytes` of
+    ///      any length. Dirty low bits are rejected. Extra returndata after the first word is accepted.
+    ///      A revert, a short return, or any other word becomes `InvalidContractSignature` and does not
+    ///      bubble. OpenZeppelin v5.7 of that function is `pragma ^0.8.24` and uses Cancun `mcopy`, which
+    ///      this repo cannot compile under solc 0.8.20 and shanghai. {_isValidERC1271SignatureNow} is a
+    ///      bounded assembly `staticcall` that copies at most 32 bytes of returndata, so a returndata
+    ///      bomb cannot force this contract to copy the wallet's full return. Failure does not mark the
+    ///      digest used, so the adapter is not bricked.
     function _verifyAndConsumeBinding(
         AgentBindingMessage calldata message,
         bytes calldata signature,
@@ -685,10 +719,45 @@ contract ERC8004VaultAdapter is Ownable2Step, ReentrancyGuard {
         bytes32 digest = hashBindingMessage(message);
         if (usedBindingDigests[digest]) revert BindingAlreadyUsed(digest);
 
-        address recovered = ECDSA.recover(digest, signature);
-        if (recovered != message.agentWallet) revert SignerMismatch(message.agentWallet, recovered);
+        if (message.agentWallet.code.length == 0) {
+            (address recovered, ECDSA.RecoverError err, bytes32 errArg) = ECDSA.tryRecover(digest, signature);
+            // `NoError` always carries a zero `errArg`. A malformed signature does not revert inside
+            // the library; it still reverts `SignerMismatch` so the EOA error ABI stays the same.
+            if (err != ECDSA.RecoverError.NoError || errArg != bytes32(0) || recovered != message.agentWallet) {
+                revert SignerMismatch(message.agentWallet, recovered);
+            }
+        } else if (!_isValidERC1271SignatureNow(message.agentWallet, digest, signature)) {
+            revert InvalidContractSignature(message.agentWallet);
+        }
 
         usedBindingDigests[digest] = true;
+    }
+
+    /// @dev Bounded ERC-1271 check for solc 0.8.20 / shanghai (no `mcopy`). Assembly `staticcall` copies
+    ///      at most 32 bytes of returndata. Same acceptance semantics as OpenZeppelin
+    ///      `SignatureChecker.isValidERC1271SignatureNow` (success, `returndatasize >= 32`, first word
+    ///      equals the left-aligned magic `0x1626ba7e`) with a 32-byte output buffer, not that library's
+    ///      staticcall. Dirty low bits are rejected. Extra returndata after the first word is accepted.
+    ///      A revert returns false and does not bubble. The caller reverts `InvalidContractSignature`.
+    function _isValidERC1271SignatureNow(
+        address signer,
+        bytes32 hash,
+        bytes calldata signature
+    ) internal view returns (bool result) {
+        bytes4 selector = IERC1271.isValidSignature.selector;
+        uint256 length = signature.length;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, selector)
+            mstore(add(ptr, 0x04), hash)
+            mstore(add(ptr, 0x24), 0x40)
+            mstore(add(ptr, 0x44), length)
+            calldatacopy(add(ptr, 0x64), signature.offset, length)
+            mstore(add(add(ptr, 0x64), length), 0)
+            let padded := shl(5, shr(5, add(length, 0x1F)))
+            let success := staticcall(gas(), signer, ptr, add(padded, 0x64), 0x00, 0x20)
+            result := and(success, and(gt(returndatasize(), 0x1f), eq(mload(0x00), selector)))
+        }
     }
 
     function _authorizeDisputeOpener(
