@@ -15,6 +15,7 @@ import {
   GuardError,
   allowlistedRetiredCount,
   collectAddressTokens,
+  loadAddressInventory,
   normalizeAddress,
   IDENTITY_REGISTRY,
   LIVE_ESCROW,
@@ -92,10 +93,18 @@ function writeBundle(retiredCount) {
   return directory
 }
 
+function nodeEnv(extra) {
+  const env = { ...process.env, ...extra }
+  // Node prints a two-line stderr warning when both are set. The served-bundle
+  // checks require exactly one "Verify failed" line.
+  if (env.NO_COLOR && env.FORCE_COLOR) delete env.NO_COLOR
+  return env
+}
+
 function runNode(script, args, env) {
   return spawnSync("node", ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", script, ...args], {
     cwd: process.cwd(),
-    env: { ...process.env, ...env },
+    env: nodeEnv(env),
     encoding: "utf8",
   })
 }
@@ -107,7 +116,7 @@ function runNodeAsync(script, args, env) {
       ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", script, ...args],
       {
         cwd: process.cwd(),
-        env: { ...process.env, ...env },
+        env: nodeEnv(env),
       },
     )
     let stdout = ""
@@ -1934,6 +1943,136 @@ describe("guard-escrow-addresses", () => {
     },
     20000,
   )
+
+  function expectGuardExit(payload, status) {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = mutateBundle(expected, (text) => `${text}\n${payload}\n`)
+    const cli = runNode("scripts/guard-escrow-addresses.mjs", [directory])
+    expect(cli.status, `${payload.slice(0, 80)} :: ${cli.stderr.slice(0, 240)}`).toBe(status)
+    return cli
+  }
+
+  const BS = "\\"
+  const hexBody = unknown.slice(2)
+  const idesc = unknown.replace("9EcAF", "9" + BS + "E" + BS + "c" + "AF").replace("bD9", "b" + BS + "D" + "9")
+  const zeroAddress = "0x" + "0".repeat(40)
+  const residualPayloads = [
+    ["a1", `var vzz="0x50079EcAF96bD9c3B9A53E11823A4E8af5E3${BS}\nA74e";`],
+    ["a2", `var vzz="0x${BS}\n${hexBody}";`],
+    ["a3", `var vzz="0x5007${BS}\r\n${hexBody.slice(4)}";`],
+    ["a4", `var vzz="0x5007${BS}\u2028${hexBody.slice(4)}";`],
+    ["a5", `var vzz="0x5007${BS}\u2029${hexBody.slice(4)}";`],
+    ["a6", `var kzz={retiredEscrows:["0x5007${BS}\n${hexBody.slice(4)}"]};`],
+    ["a7", "var vzz=`0x5007" + BS + "\n" + hexBody.slice(4) + "`;"],
+    ["b1", `var vzz="${idesc}";`],
+    ["b2", `var vzz="0${BS}X${hexBody}";`],
+    ["b3", `var kzz={retiredEscrows:["${idesc}"]};`],
+    ["b4", "var vzz=`" + idesc + "`;"],
+    ["c1", "var vzz=`" + unknown + '${""}`;'],
+    ["c2", "var vzz=`0x5007${\"\"}" + hexBody.slice(4) + "`;"],
+    ["c3", "var vzz=`" + unknown + '${/*c*/""}`;'],
+    ["c4", "var vzz=`" + unknown + "${[]}`;"],
+    ["c5", "var kzz={retiredEscrows:[`" + unknown + '${""}`]};'],
+    ["c6", "var vzz=`" + unknown + "${``}`;"],
+    ["d1", `var vzz="${BS}u{0000000030}x${hexBody}";`],
+    ["d2", `var vzz="0${BS}u{0000078}${hexBody}";`],
+    ["d3", `var kzz={retiredEscrows:["${BS}u{0000000030}x${hexBody}"]};`],
+    ["d4", "var vzz=`" + BS + "u{0000000030}x" + hexBody + "`;"],
+    ["e1", 'var vzz="0x50079EcAF96bD9c3"+"B9A53E11823A4E8af5E3A74e";'],
+    ["e8", `var kzz={["retired"+"Escrows"]:["${idesc}"]};`],
+    ["e10", `var kzz={["retired"+"Escrows"]:["${zeroAddress}"]};`],
+  ]
+  for (const [id, payload] of residualPayloads) {
+    it(`fails closed on static literal residual ${id}`, () => {
+      expectGuardExit(payload, 1)
+    })
+  }
+
+  const carrierFiles = [
+    ["f1", "app/x.json"],
+    ["f2", "index.html"],
+    ["f3", "app/extra.mjs"],
+    ["f4", "app/extra.js.map"],
+    ["f5", "app/extra.cjs"],
+    ["f6", "app/extra.JS"],
+    ["f7", "app/extra.txt"],
+    ["f8", "app/extra.webmanifest"],
+  ]
+  for (const [id, name] of carrierFiles) {
+    it(`fails closed when ${id} plants the unknown address in ${name}`, () => {
+      const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+      const directory = writeBundle(expected)
+      const file = join(directory, name)
+      mkdirSync(join(directory, "app"), { recursive: true })
+      writeFileSync(file, unknown + "\n")
+      const cli = runNode("scripts/guard-escrow-addresses.mjs", [directory])
+      expect(cli.status, id).toBe(1)
+      expect(cli.stderr, id).toMatch(/address inventory rejected/)
+    })
+  }
+
+  it("fails closed on a wasm file in the dist tree", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = writeBundle(expected)
+    mkdirSync(join(directory, "app"), { recursive: true })
+    writeFileSync(join(directory, "app", "extra.wasm"), Buffer.from([0x00, 0x61, 0x73, 0x6d]))
+    const cli = runNode("scripts/guard-escrow-addresses.mjs", [directory])
+    expect(cli.status).toBe(1)
+    expect(cli.stderr).toMatch(/extra\.wasm/)
+  })
+
+  function bookField(literal) {
+    return `BotAttestationEscrow:{address:${literal},deployTx:\`0xab\`}`
+  }
+  function fallbackField(literal) {
+    return `insuranceFund:\`0x19fc26B36Cb2031062eD90C19db64b3b09753ab8\`,botAttestationEscrow:${literal}`
+  }
+  const qaIdentity = "0x50079E" + BS + "cAF96b" + BS + "D9c3B9A53E11823A4E8af5E3A74e"
+  const pinLiterals = [
+    ["identity escapes", "`" + qaIdentity + "`"],
+    ["empty substitution", "`" + unknown + '${""}`'],
+    ["braced unicode", "`" + BS + "u{0000000030}x" + hexBody + "`"],
+    ["line continuation", "`0x5007" + BS + "\n" + hexBody.slice(4) + "`"],
+  ]
+  for (const [form, literal] of pinLiterals) {
+    it(`fails closed when the book BotAttestationEscrow address uses ${form}`, () => {
+      expectGuardExit(bookField(literal), 1)
+    })
+    it(`fails closed when the fallback escrow pin uses ${form}`, () => {
+      expectGuardExit(fallbackField(literal), 1)
+    })
+  }
+
+  it("accepts book and fallback escrow pins that cook to the live escrow", () => {
+    const literal = "`" + LIVE_ESCROW + "`"
+    expectGuardExit(`${bookField(literal)},${fallbackField(literal)}`, 0)
+  })
+
+  it("rejects an unknown address written with a braced unicode escape", () => {
+    expectGuardExit(`var vzz="${BS}u{0000000030}x${hexBody}";`, 1)
+  })
+
+  it("rejects an address inventory that drops a core pin", () => {
+    const inventory = JSON.parse(
+      readFileSync(new URL("../config/bundle-address-inventory.json", import.meta.url), "utf8"),
+    )
+    for (const drop of [LIVE_ESCROW, IDENTITY_REGISTRY, RETIRED_ESCROW, RETIRED_ESCROW_ESC_M1]) {
+      const directory = tempDir()
+      const file = join(directory, "inventory.json")
+      writeFileSync(
+        file,
+        JSON.stringify({
+          ...inventory,
+          addresses: inventory.addresses.filter((address) => address !== drop.toLowerCase()),
+        }),
+      )
+      expect(() => loadAddressInventory(file), drop).toThrow(`address inventory must pin ${drop}`)
+    }
+  })
+
+  it("does not decode a unicode escape that follows a backslash pair", () => {
+    expectGuardExit(`var vzz="${BS}${BS}u0030x${hexBody}";`, 0)
+  })
 })
 
 describe("guard-claim-secret", () => {
