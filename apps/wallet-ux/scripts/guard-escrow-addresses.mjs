@@ -1,3 +1,4 @@
+import { parse } from "@babel/parser"
 import { register } from "node:module"
 import { readdirSync, readFileSync, statSync } from "node:fs"
 import { extname, join } from "node:path"
@@ -262,17 +263,17 @@ export function assertConfiguredEscrow(addresses, fallbackPin, superseded) {
   }
 }
 
-function javascriptFrom(target) {
-  const info = statSync(target, { throwIfNoEntry: false })
+function javascriptFiles(target) {
+  const info = distStat(target)
   if (!info) fail(`bundle path ${target} does not exist.`)
-  if (info.isFile()) return [readFileSync(target, "utf8")]
-  const chunks = []
-  for (const entry of readdirSync(target, { withFileTypes: true })) {
+  if (info.isFile()) return [{ path: target, text: distRead(target).toString("utf8") }]
+  const files = []
+  for (const entry of distReadDir(target)) {
     const child = join(target, entry.name)
-    if (entry.isDirectory()) chunks.push(...javascriptFrom(child))
-    else if (entry.name.endsWith(".js")) chunks.push(readFileSync(child, "utf8"))
+    if (entry.isDirectory()) files.push(...javascriptFiles(child))
+    else if (entry.name.endsWith(".js")) files.push({ path: child, text: distRead(child).toString("utf8") })
   }
-  return chunks
+  return files
 }
 
 function skipString(text, index) {
@@ -912,8 +913,8 @@ function buildReachableCodeMask(text, cap) {
       // none lexed through the end of the file. Fail closed: every byte
       // from the first drop to the end is code for every check. Then start
       // a fresh reading at the next line (a page whose HTML or CSS is
-      // concatenated ahead of its JavaScript, as verify-served-bundle
-      // does) so string opens past the drop are still collected.
+      // concatenated ahead of its JavaScript) so string opens past the
+      // drop are still collected.
       if (reachedEnd || lastDrop < 0) break
       if (exposedFrom < 0) exposedFrom = firstDrop
       const nl = text.indexOf("\n", lastDrop)
@@ -1086,11 +1087,6 @@ function scanRetiredEscrowsKeys(source, label, allowedRetired, codeMask = null) 
   for (const match of source.matchAll(computed)) {
     requireLiteralAddressArray(source, match.index + match[0].length, `${label} computed key`, allowedRetired)
   }
-  for (const key of eachFoldedComputedKey(source)) {
-    if (key.value.toLowerCase() !== "retiredescrows") continue
-    if (foldedKeyLeftForInventory(source, key.afterColon)) continue
-    requireLiteralAddressArray(source, key.afterColon, `${label} computed key`, allowedRetired)
-  }
 }
 
 function assertNonLiteralRetiredEscrows(text, target, codeMask) {
@@ -1250,7 +1246,7 @@ function assertRetiredEscrowsOnMask(text, target, allowedRetired, codeMask) {
   assertNonLiteralRetiredEscrows(text, target, codeMask)
 }
 
-function assertBundleRetiredShapes(text, target, allowedRetired) {
+function assertBundleRetiredShapes(text, target, allowedRetired, files) {
   if (!/retiredEscrows\s*:\s*\[/.test(text)) {
     fail(`${target} has no plain retiredEscrows:[ array.`)
   }
@@ -1346,6 +1342,8 @@ function assertBundleRetiredShapes(text, target, allowedRetired) {
       fail(`${target} JSON.parse string names retiredEscrows but has no array.`)
     }
   }
+
+  for (const file of files) noteFoldedRetiredKeys(file.text, target, allowedRetired)
 }
 
 // Adding any address to the bundle requires a reviewed edit to this pinned set.
@@ -1354,13 +1352,13 @@ function assertBundleRetiredShapes(text, target, allowedRetired) {
 // outside [0-9A-Za-z_$], and the character after the 40 hex digits is absent
 // or outside [0-9A-Za-z_$], except that "${" is a boundary so a template
 // substitution does not glue onto the hex. A 41+ hex run is not a token.
-// The same boundary is applied to the raw file and to the cooked value of
-// every string literal and template quasi (line continuations removed,
-// identity escapes, hex escapes, unicode escapes with any run of leading
-// zeros, and literal "a"+"b" chains folded). The scan reads every file in
-// the dist tree. Runtime-assembled addresses (join, slice, fromCharCode,
-// BigInt, JSON.parse of escaped text, numeric separators) are not static
-// tokens.
+// The same boundary is applied to the raw file and to values from a
+// @babel/parser AST: every string literal, every template quasi, every
+// constant-folded template and constant "+" chain (parentheses, numbers,
+// nested templates, and arrays of constants with Array toString semantics).
+// The scan reads every file in the dist tree. Runtime-assembled addresses
+// (join, slice, fromCharCode, BigInt, JSON.parse of escaped text, numeric
+// separators) are not static tokens.
 const ADDRESS_INVENTORY_URL = new URL("../config/bundle-address-inventory.json", import.meta.url)
 const ADDRESS_TOKEN_BODY = /0[xX][0-9a-fA-F]{40}/g
 const IMAGE_FONT_EXT = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".ttf", ".otf", ".woff", ".woff2"])
@@ -1377,241 +1375,414 @@ function boundaryToken(text, start, token) {
   return true
 }
 
-function cookEscape(text, i) {
-  if (i + 1 >= text.length) return { error: "unterminated escape" }
-  const next = text[i + 1]
-  if (next === "\r") return { chars: "", next: text[i + 2] === "\n" ? i + 3 : i + 2 }
-  if (next === "\n" || next === "\u2028" || next === "\u2029") return { chars: "", next: i + 2 }
-  if (next === "\\") {
-    return { chars: "\\", next: i + 2 }
-  }
-  if (next === "x" && i + 3 < text.length && /^[0-9a-fA-F]{2}$/.test(text.slice(i + 2, i + 4))) {
-    return { chars: String.fromCharCode(Number.parseInt(text.slice(i + 2, i + 4), 16)), next: i + 4 }
-  }
-  if (next === "u" && text[i + 2] === "{") {
-    const close = text.indexOf("}", i + 3)
-    const hex = close > i + 3 ? text.slice(i + 3, close) : ""
-    if (close < 0 || !/^[0-9a-fA-F]+$/.test(hex)) return { error: "unterminated unicode escape" }
-    const stripped = hex.replace(/^0+/, "") || "0"
-    if (stripped.length > 6) return { error: "unicode escape out of range" }
-    const cp = Number.parseInt(stripped, 16)
-    if (cp > 0x10ffff) return { error: "unicode escape out of range" }
-    return { chars: String.fromCodePoint(cp), next: close + 1 }
-  }
-  if (next === "u" && i + 5 < text.length && /^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) {
-    return { chars: String.fromCharCode(Number.parseInt(text.slice(i + 2, i + 6), 16)), next: i + 6 }
-  }
-  if (next >= "0" && next <= "9") {
-    if (next === "8" || next === "9") return { chars: next, next: i + 2 }
-    let k = i + 1
-    let val = 0
-    let count = 0
-    const maxDigits = next <= "3" ? 3 : 2
-    while (count < maxDigits && k < text.length && text[k] >= "0" && text[k] <= "7") {
-      val = (val * 8) + (text.charCodeAt(k) - 48)
-      k += 1
-      count += 1
-    }
-    return { chars: String.fromCharCode(val & 0xff), next: k }
-  }
-  if (next === "'" || next === '"' || next === "`" || next === "b" || next === "f" || next === "n" || next === "r" || next === "t" || next === "v") {
-    const singles = { b: "\b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v", "'": "'", '"': '"', "`": "`" }
-    return { chars: singles[next], next: i + 2 }
-  }
-  // A backslash that was not taken as a pair is copied, and the next
-  // character is scanned again. That keeps "\\uXXXX" from decoding when
-  // the pair branch above is the one that should have consumed both.
-  if (next === "\\") return { chars: "\\", next: i + 1 }
-  return { chars: next, next: i + 2 }
+const AST_SKIP = new Set([
+  "loc",
+  "range",
+  "start",
+  "end",
+  "extra",
+  "leadingComments",
+  "trailingComments",
+  "innerComments",
+  "errors",
+])
+
+const LIVE_VAULT = "0x1463D664fA467FBCDA4B05443434494f05e565bc"
+
+function asFoldedString(folded) {
+  if (!folded) return null
+  if (folded.type === "string") return folded.value
+  if (folded.type === "number") return String(folded.value)
+  return null
 }
 
-function regexAtSlash(text, index) {
-  if (text[index] !== "/" || text[index + 1] === "/" || text[index + 1] === "*") return false
-  if (shouldTreatAsRegex(text, index)) return true
-  const readings = slashReadings(text, index)
-  return readings.regex && !readings.division
-}
-
-function cookLiteral(text, i, quote) {
-  const parts = []
-  let j = i + 1
-  while (j < text.length) {
-    const ch = text[j]
-    if (ch === "\\") {
-      const esc = cookEscape(text, j)
-      if (esc.error) return esc
-      parts.push(esc.chars)
-      j = esc.next
-      continue
-    }
-    if (quote === "`" && ch === "$" && text[j + 1] === "{") {
-      return { kind: "quasi", value: parts.join(""), interpAt: j + 2, end: j }
-    }
-    if (ch === quote) return { kind: "close", value: parts.join(""), end: j + 1 }
-    if (quote !== "`" && (ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029")) {
-      return { error: "unterminated string literal" }
-    }
-    parts.push(ch)
-    j += 1
-  }
-  return { error: quote === "`" ? "unterminated template literal" : "unterminated string literal" }
-}
-
-function isConstantEmptySubstitution(body) {
-  let i = 0
-  let out = ""
-  while (i < body.length) {
-    const ch = body[i]
-    if (/\s/.test(ch)) {
-      i += 1
-      continue
-    }
-    if (ch === "/" && body[i + 1] === "/") {
-      while (i < body.length && body[i] !== "\n") i += 1
-      continue
-    }
-    if (ch === "/" && body[i + 1] === "*") {
-      const end = body.indexOf("*/", i + 2)
-      if (end < 0) return false
-      i = end + 2
-      continue
-    }
-    out += ch
-    i += 1
-  }
-  return out === '""' || out === "''" || out === "``" || out === "[]"
-}
-
-function walkCode(text, from, to, out) {
-  let i = from
-  while (i < to) {
-    const ch = text[i]
-    if (ch === "/" && text[i + 1] === "/") {
-      i += 2
-      while (i < to && text[i] !== "\n") i += 1
-      continue
-    }
-    if (ch === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2)
-      if (end < 0 || end >= to) {
-        i = to
-        continue
+function foldConstant(node) {
+  if (!node || typeof node !== "object") return null
+  switch (node.type) {
+    case "ParenthesizedExpression":
+      return foldConstant(node.expression)
+    case "StringLiteral":
+    case "DirectiveLiteral":
+      return { type: "string", value: node.value }
+    case "NumericLiteral":
+      return { type: "number", value: node.value }
+    case "NullLiteral":
+      return { type: "string", value: "null" }
+    case "TemplateLiteral": {
+      let out = ""
+      for (let i = 0; i < node.quasis.length; i += 1) {
+        const cooked = node.quasis[i].value.cooked
+        if (typeof cooked !== "string") return null
+        out += cooked
+        if (!node.quasis[i].tail) {
+          const expr = foldConstant(node.expressions[i])
+          const text = asFoldedString(expr)
+          if (text == null) return null
+          out += text
+        }
       }
-      i = end + 2
-      continue
+      return { type: "string", value: out }
     }
-    if (ch === "/" && regexAtSlash(text, i)) {
-      const end = skipRegex(text, i)
-      i = end > to ? to : end
-      continue
+    case "ArrayExpression": {
+      const parts = []
+      for (const el of node.elements) {
+        if (!el) {
+          parts.push("")
+          continue
+        }
+        if (el.type === "SpreadElement") return null
+        if (el.type === "NullLiteral") {
+          parts.push("")
+          continue
+        }
+        const text = asFoldedString(foldConstant(el))
+        if (text == null) return null
+        parts.push(text)
+      }
+      return { type: "string", value: parts.join(",") }
     }
-    if ((ch === "'" || ch === '"') && isStringOpener(text, i)) {
-      const lit = cookLiteral(text, i, ch)
-      if (lit.error || lit.kind !== "close") return lit.error ? lit : { error: "unterminated string literal" }
-      if (out) out.push({ value: lit.value, index: i })
-      const chained = absorbConcat(text, { value: lit.value, end: lit.end, index: i, constant: true }, to, out)
-      if (chained.error) return chained
-      if (chained.end <= i) return { error: "unterminated string literal" }
-      i = chained.end
-      continue
+    case "BinaryExpression": {
+      if (node.operator !== "+") return null
+      const left = foldConstant(node.left)
+      const right = foldConstant(node.right)
+      if (!left || !right) return null
+      if (left.type === "number" && right.type === "number") {
+        return { type: "number", value: left.value + right.value }
+      }
+      const ltext = asFoldedString(left)
+      const rtext = asFoldedString(right)
+      if (ltext == null || rtext == null) return null
+      return { type: "string", value: ltext + rtext }
     }
-    if (ch === "`") {
-      const lit = parseTemplate(text, i, out)
-      if (lit.error) return lit
-      const chained = absorbConcat(text, lit, to, out)
-      if (chained.error) return chained
-      if (chained.end <= i) return { error: "unterminated template literal" }
-      i = chained.end
-      continue
-    }
-    i += 1
+    default:
+      return null
   }
-  return { end: to }
 }
 
-function parseTemplate(text, i, out) {
-  let j = i + 1
+function parseWithExports(text, sourceType) {
+  let prefix = ""
+  let source = text
+  const seen = new Set()
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    try {
+      const ast = parse(source, {
+        sourceType,
+        errorRecovery: false,
+        ranges: true,
+        tokens: false,
+      })
+      return { ast, prefixLen: prefix.length }
+    } catch (error) {
+      const match = sourceType === "module" ? /^Export '([^']+)' is not defined/.exec(error.message) : null
+      if (!match || seen.has(match[1])) return { error }
+      seen.add(match[1])
+      prefix += `var ${match[1]};\n`
+      source = prefix + text
+    }
+  }
+  return { error: new Error("unresolved export") }
+}
+
+function parseChunk(source) {
+  const asModule = parseWithExports(source, "module")
+  if (asModule.ast) return asModule
+  const asScript = parseWithExports(source, "script")
+  if (asScript.ast) return asScript
+  return { error: asScript.error || asModule.error }
+}
+
+function parseLinewise(text, fileLabel) {
   const parts = []
-  let constant = true
-  while (j < text.length) {
-    const quasi = cookQuasi(text, j)
-    if (quasi.error) return quasi
-    parts.push(quasi.value)
-    if (quasi.kind === "close") {
-      const value = parts.join("")
-      if (out && (constant || value)) out.push({ value, index: i })
-      return { value, end: quasi.end, index: i, constant }
-    }
-    const bodyEnd = findInterpolationEnd(text, quasi.interpAt)
-    if (bodyEnd < 0) return { error: "unterminated template substitution" }
-    if (isConstantEmptySubstitution(text.slice(quasi.interpAt, bodyEnd))) {
-      j = bodyEnd + 1
+  let offset = 0
+  const lines = text.split("\n")
+  for (const line of lines) {
+    const lineOffset = offset
+    offset += line.length + 1
+    if (!line.trim()) continue
+    const direct = parseChunk(line)
+    if (direct.ast) {
+      parts.push({ ast: direct.ast, base: lineOffset - direct.prefixLen })
       continue
     }
-    constant = false
-    const segment = parts.join("")
-    if (out && segment) out.push({ value: segment, index: i })
-    parts.length = 0
-    const inner = walkCode(text, quasi.interpAt, bodyEnd, out)
-    if (inner.error) return inner
-    j = bodyEnd + 1
-  }
-  return { error: "unterminated template literal" }
-}
-
-function cookQuasi(text, j) {
-  const parts = []
-  let i = j
-  while (i < text.length) {
-    const ch = text[i]
-    if (ch === "\\") {
-      const esc = cookEscape(text, i)
-      if (esc.error) return esc
-      parts.push(esc.chars)
-      i = esc.next
+    const wrapped = parseChunk(`({${line}})`)
+    if (wrapped.ast) {
+      parts.push({ ast: wrapped.ast, base: lineOffset - 2 - wrapped.prefixLen })
       continue
     }
-    if (ch === "$" && text[i + 1] === "{") return { kind: "quasi", value: parts.join(""), interpAt: i + 2, end: i }
-    if (ch === "`") return { kind: "close", value: parts.join(""), end: i + 1 }
-    parts.push(ch)
-    i += 1
+    if (/^\s*</.test(line)) continue
+    if (!/['"`]/.test(line)) continue
+    const detail = direct.error && direct.error.message ? direct.error.message.split("\n")[0] : "invalid JavaScript"
+    fail(`${fileLabel} failed to parse: ${detail}`)
   }
-  return { error: "unterminated template literal" }
+  return parts
 }
 
-function absorbConcat(text, first, limit, out) {
-  if (!first.constant) return { end: first.end }
-  let joined = first.value
-  let cursor = first.end
-  let extended = false
-  while (cursor < limit) {
-    const plus = skipWsAndComments(text, cursor)
-    if (plus >= limit || text[plus] !== "+") break
-    const nextAt = skipWsAndComments(text, plus + 1)
-    if (nextAt >= limit) break
-    const ch = text[nextAt]
-    if (ch !== "'" && ch !== '"' && ch !== "`") break
-    const lit = ch === "`" ? parseTemplate(text, nextAt, out) : cookLiteral(text, nextAt, ch)
-    if (lit.error) return lit
-    if (ch !== "`" && lit.kind !== "close") return { error: "unterminated string literal" }
-    const constant = ch === "`" ? lit.constant : true
-    const value = lit.value
-    const end = lit.end
-    if (!constant) return { end }
-    if (ch !== "`" && out) out.push({ value, index: nextAt })
-    joined += value
-    cursor = end
-    extended = true
-  }
-  if (extended && out) out.push({ value: joined, index: first.index })
-  return { end: cursor }
+function parseSourceStrict(text, fileLabel) {
+  const whole = parseChunk(text)
+  if (whole.ast) return [{ ast: whole.ast, base: -whole.prefixLen }]
+  return parseLinewise(text, fileLabel)
 }
 
-function collectCookedLiterals(text, fileLabel) {
+let parsedCacheText = null
+let parsedCacheParts = null
+
+function loadParsed(text, fileLabel, fatal) {
+  if (parsedCacheText === text && parsedCacheParts) return parsedCacheParts
+  try {
+    const parts = parseSourceStrict(text, fileLabel)
+    parsedCacheText = text
+    parsedCacheParts = parts
+    return parts
+  } catch (error) {
+    parsedCacheText = null
+    parsedCacheParts = null
+    if (fatal) throw error
+    return null
+  }
+}
+
+function walkAst(ast, visit) {
+  const stack = [{ node: ast, up: null }]
+  while (stack.length) {
+    const frame = stack.pop()
+    const node = frame.node
+    if (!node || typeof node !== "object") continue
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i -= 1) stack.push({ node: node[i], up: frame.up })
+      continue
+    }
+    if (typeof node.type !== "string") continue
+    visit(node, frame.up)
+    for (const key of Object.keys(node)) {
+      if (AST_SKIP.has(key)) continue
+      const child = node[key]
+      if (child && typeof child === "object") stack.push({ node: child, up: frame })
+    }
+  }
+}
+
+function filePos(part, node) {
+  if (!node || typeof node.start !== "number") return -1
+  return part.base + node.start
+}
+
+// A string statement at the start of a parsed line is a directive. Babel keeps
+// the directive text uncooked, so identity escapes would hide an address.
+function cookDirective(node) {
+  const raw = node.extra && typeof node.extra.raw === "string" ? node.extra.raw : null
+  if (!raw) return node.value
+  try {
+    // A leading string is itself a directive, so wrap it before reading the cooked value.
+    const ast = parse(`(${raw})`, { sourceType: "script", errorRecovery: false, ranges: true, tokens: false })
+    let expr = ast.program.body[0] && ast.program.body[0].expression
+    if (expr && expr.type === "ParenthesizedExpression") expr = expr.expression
+    if (expr && expr.type === "StringLiteral" && typeof expr.value === "string") return expr.value
+  } catch {
+    // Keep the directive text when the raw spelling is not a string literal.
+  }
+  return node.value
+}
+
+function cookedFromAst(text, fileLabel) {
+  const parts = loadParsed(text, fileLabel, true)
   const out = []
-  const walked = walkCode(text, 0, text.length, out)
-  if (walked.error) fail(`${fileLabel} has an ${walked.error}.`)
+  for (const part of parts) {
+    walkAst(part.ast, (node) => {
+      const index = filePos(part, node)
+      if (index < 0) return
+      if (node.type === "StringLiteral" || node.type === "DirectiveLiteral") {
+        const value = node.type === "DirectiveLiteral" ? cookDirective(node) : node.value
+        if (typeof value === "string") out.push({ value, index })
+        return
+      }
+      if (node.type === "TemplateLiteral") {
+        for (const quasi of node.quasis) {
+          const cooked = quasi.value && quasi.value.cooked
+          const at = filePos(part, quasi)
+          if (typeof cooked === "string" && cooked && at >= 0) out.push({ value: cooked, index: at })
+        }
+        const folded = foldConstant(node)
+        if (folded && folded.type === "string" && folded.value) out.push({ value: folded.value, index })
+        return
+      }
+      if (node.type === "BinaryExpression" && node.operator === "+") {
+        const folded = foldConstant(node)
+        const value = asFoldedString(folded)
+        if (value) out.push({ value, index })
+      }
+    })
+  }
   return out
+}
+
+function propertyName(prop) {
+  if (!prop) return null
+  const kind = prop.type
+  if (
+    kind !== "ObjectProperty" &&
+    kind !== "ObjectMethod" &&
+    kind !== "ClassProperty" &&
+    kind !== "ClassMethod" &&
+    kind !== "PropertyDefinition" &&
+    kind !== "ClassPrivateProperty"
+  ) {
+    return null
+  }
+  if (prop.computed) {
+    const folded = foldConstant(prop.key)
+    return folded && folded.type === "string" ? folded.value : null
+  }
+  if (prop.key && prop.key.type === "Identifier") return prop.key.name
+  if (prop.key && prop.key.type === "StringLiteral") return prop.key.value
+  return null
+}
+
+function ancestorNames(up) {
+  const names = []
+  for (let frame = up; frame; frame = frame.up) {
+    const name = propertyName(frame.node)
+    if (name) names.push(name)
+  }
+  return names
+}
+
+function memberName(member) {
+  if (!member || member.type !== "MemberExpression") return null
+  if (!member.computed) {
+    if (member.property && member.property.type === "Identifier") return member.property.name
+    return null
+  }
+  const folded = foldConstant(member.property)
+  return folded && folded.type === "string" ? folded.value : null
+}
+
+function isRetiredName(name) {
+  return typeof name === "string" && name.toLowerCase() === "retiredescrows"
+}
+
+function noteFoldedRetiredKeys(text, target, allowedRetired) {
+  const parts = loadParsed(text, target, false)
+  if (!parts) return
+  for (const part of parts) {
+    walkAst(part.ast, (node) => {
+      if (
+        (node.type === "ObjectProperty" ||
+          node.type === "ObjectMethod" ||
+          node.type === "ClassProperty" ||
+          node.type === "PropertyDefinition") &&
+        isRetiredName(propertyName(node))
+      ) {
+        const at = node.type === "ObjectProperty" || node.type === "ClassProperty" || node.type === "PropertyDefinition"
+          ? filePos(part, node.value || node)
+          : filePos(part, node)
+        if (at >= 0 && !foldedKeyLeftForInventory(text, at)) {
+          requireLiteralAddressArray(text, at, `${target} retiredEscrows computed key`, allowedRetired)
+        }
+      }
+      if (node.type === "AssignmentExpression" && isRetiredName(memberName(node.left))) {
+        const at = filePos(part, node.right)
+        if (at >= 0 && foldedKeyLeftForInventory(text, at)) return
+        fail(
+          `${target} mutates retiredEscrows by assignment or method call; only a literal retiredEscrows:[ array or a property read is allowed.`,
+        )
+      }
+      if (
+        node.type === "CallExpression" &&
+        node.callee &&
+        node.callee.type === "MemberExpression" &&
+        node.callee.object &&
+        isRetiredName(memberName(node.callee.object))
+      ) {
+        fail(
+          `${target} mutates retiredEscrows by assignment or method call; only a literal retiredEscrows:[ array or a property read is allowed.`,
+        )
+      }
+    })
+  }
+}
+
+function assertPinnedFold(valueNode, target, label, expected, noun) {
+  const folded = foldConstant(valueNode)
+  if (!folded || folded.type !== "string") {
+    fail(`${target} ${label} is not a constant, not the ${noun} ${expected}.`)
+  }
+  if (folded.value.toLowerCase() !== expected.toLowerCase()) {
+    fail(`${target} ${label} is ${folded.value}, not the ${noun} ${expected}.`)
+  }
+}
+
+function assertEntryAddress(objectNode, target, label, expected, noun) {
+  let addressProp = null
+  for (const prop of objectNode.properties) {
+    if (propertyName(prop) === "address" && prop.type === "ObjectProperty") {
+      addressProp = prop
+      break
+    }
+  }
+  if (!addressProp) fail(`${target} ${label} is missing, not the ${noun} ${expected}.`)
+  assertPinnedFold(addressProp.value, target, label, expected, noun)
+}
+
+function assertBookAndFallbackEscrowPins(files, target) {
+  for (const file of files) {
+    const parts = loadParsed(file.text, file.path, false)
+    if (!parts) continue
+    for (const part of parts) {
+      walkAst(part.ast, (node, up) => {
+        if (node.type !== "ObjectProperty" || !node.value) return
+        const name = propertyName(node)
+        if (!name) return
+        const ancestors = ancestorNames(up)
+        if (name === "BotAttestationEscrow" && node.value.type === "ObjectExpression") {
+          if (ancestors.includes("retired")) return
+          assertEntryAddress(node.value, target, "book BotAttestationEscrow address", LIVE_ESCROW, "live escrow")
+        }
+        if (name === "Vault" && node.value.type === "ObjectExpression") {
+          if (ancestors.includes("superseded") || ancestors.includes("retired")) return
+          assertEntryAddress(node.value, target, "book Vault address", LIVE_VAULT, "live vault")
+        }
+        if (name === "botAttestationEscrow") {
+          const parent = up && up.node
+          if (!parent || parent.type !== "ObjectExpression") return
+          let fund = null
+          for (const prop of parent.properties) {
+            if (propertyName(prop) === "insuranceFund" && prop.type === "ObjectProperty") {
+              fund = prop
+              break
+            }
+          }
+          if (!fund) return
+          const fundFold = foldConstant(fund.value)
+          if (!fundFold || fundFold.type !== "string") return
+          assertPinnedFold(node.value, target, "fallback escrow pin", LIVE_ESCROW, "live escrow")
+        }
+      })
+    }
+  }
+}
+
+function distStat(target) {
+  try {
+    return statSync(target, { throwIfNoEntry: false })
+  } catch (error) {
+    fail(`${target} cannot be scanned: ${error.code || error.message}`)
+  }
+}
+
+function distReadDir(target) {
+  try {
+    return readdirSync(target, { withFileTypes: true })
+  } catch (error) {
+    fail(`${target} cannot be scanned: ${error.code || error.message}`)
+  }
+}
+
+function distRead(target) {
+  try {
+    return readFileSync(target)
+  } catch (error) {
+    fail(`${target} cannot be scanned: ${error.code || error.message}`)
+  }
 }
 
 function harvestAddressTokens(text, pairs, seen, sourceFor) {
@@ -1630,7 +1801,7 @@ export function collectAddressTokens(text, fileLabel = "bundle") {
   const pairs = []
   const seen = new Set()
   harvestAddressTokens(text, pairs, seen, (index) => index)
-  for (const lit of collectCookedLiterals(text, fileLabel)) {
+  for (const lit of cookedFromAst(text, fileLabel)) {
     harvestAddressTokens(lit.value, pairs, seen, (index) => lit.index + index)
   }
   pairs.sort((a, b) => a[0] - b[0])
@@ -1654,63 +1825,6 @@ function rejectAddressTokens(hits, label, allowed) {
       fail(`${label} address inventory rejected ${hit.token} at byte offset ${hit.offset}.`)
     }
   }
-}
-
-function tryFoldComputedKey(text, open) {
-  let i = skipWsAndComments(text, open + 1)
-  let joined = ""
-  let saw = false
-  while (i < text.length) {
-    const ch = text[i]
-    if (ch !== "'" && ch !== '"' && ch !== "`") return null
-    const lit = ch === "`" ? parseTemplate(text, i, null) : cookLiteral(text, i, ch)
-    if (!lit || lit.error) return null
-    if (ch === "`" ? !lit.constant : lit.kind !== "close") return null
-    joined += lit.value
-    saw = true
-    i = skipWsAndComments(text, lit.end)
-    if (text[i] === "+") {
-      i = skipWsAndComments(text, i + 1)
-      continue
-    }
-    if (text[i] === "]") {
-      i = skipWsAndComments(text, i + 1)
-      if (!saw || text[i] !== ":") return null
-      return { value: joined, afterColon: i + 1, open }
-    }
-    return null
-  }
-  return null
-}
-
-function eachFoldedComputedKey(text) {
-  const found = []
-  let i = 0
-  while (i < text.length) {
-    if (text[i] === "/" && text[i + 1] === "/") {
-      while (i < text.length && text[i] !== "\n") i += 1
-      continue
-    }
-    if (text[i] === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2)
-      i = end < 0 ? text.length : end + 2
-      continue
-    }
-    if (text[i] === "/" && shouldTreatAsRegex(text, i)) {
-      i = skipRegex(text, i)
-      continue
-    }
-    if (text[i] === "'" || text[i] === '"' || text[i] === "`") {
-      i = skipString(text, i)
-      continue
-    }
-    if (text[i] === "[") {
-      const folded = tryFoldComputedKey(text, i)
-      if (folded) found.push(folded)
-    }
-    i += 1
-  }
-  return found
 }
 
 function foldedKeyLeftForInventory(text, afterColon) {
@@ -1751,95 +1865,6 @@ function strictQuotedAddresses(body) {
   return found
 }
 
-function readConstantLiteralAt(text, index) {
-  const i = skipWsAndComments(text, index)
-  const ch = text[i]
-  if (ch !== "'" && ch !== '"' && ch !== "`") return { error: "not a string literal" }
-  if (ch === "`") {
-    const lit = parseTemplate(text, i, null)
-    if (lit.error) return lit
-    if (!lit.constant) return { error: "not a constant template" }
-    return { value: lit.value }
-  }
-  const lit = cookLiteral(text, i, ch)
-  if (lit.error) return lit
-  if (lit.kind !== "close") return { error: "unterminated string literal" }
-  return { value: lit.value }
-}
-
-function previousKeyIs(text, keyIndex, name) {
-  let j = keyIndex - 1
-  while (j >= 0 && /\s/.test(text[j])) j -= 1
-  if (text[j] !== ",") return false
-  j -= 1
-  while (j >= 0 && /\s/.test(text[j])) j -= 1
-  const quote = text[j]
-  if (quote !== "'" && quote !== '"' && quote !== "`") return false
-  j -= 1
-  while (j >= 0) {
-    if (text[j] === "\\") {
-      j -= 2
-      continue
-    }
-    if (text[j] === quote) {
-      j -= 1
-      break
-    }
-    j -= 1
-  }
-  while (j >= 0 && /\s/.test(text[j])) j -= 1
-  if (text[j] !== ":") return false
-  const end = j
-  j -= 1
-  while (j >= 0 && /\s/.test(text[j])) j -= 1
-  const start = j - name.length + 1
-  if (start < 0 || text.slice(start, j + 1) !== name) return false
-  if (start > 0 && IDENT_CHAR.test(text[start - 1])) return false
-  return end > start
-}
-
-function assertBookAndFallbackEscrowPins(text, target) {
-  const book = "BotAttestationEscrow"
-  let from = 0
-  while (from < text.length) {
-    const at = text.indexOf(book, from)
-    if (at < 0) break
-    from = at + book.length
-    if (at > 0 && IDENT_CHAR.test(text[at - 1])) continue
-    let j = skipWsAndComments(text, at + book.length)
-    if (text[j] !== ":") continue
-    j = skipWsAndComments(text, j + 1)
-    if (text[j] !== "{") continue
-    j = skipWsAndComments(text, j + 1)
-    if (!text.startsWith("address", j) || IDENT_CHAR.test(text[j + 7] || "")) continue
-    j = skipWsAndComments(text, j + "address".length)
-    if (text[j] !== ":") continue
-    const before = text.slice(Math.max(0, at - 40), at)
-    if (/retired\s*:\s*\{\s*$/.test(before)) continue
-    const lit = readConstantLiteralAt(text, j + 1)
-    if (lit.error || lit.value.toLowerCase() !== LIVE_ESCROW.toLowerCase()) {
-      fail(`${target} book BotAttestationEscrow address is ${lit.value || lit.error}, not the live escrow ${LIVE_ESCROW}.`)
-    }
-  }
-  const pin = "botAttestationEscrow"
-  from = 0
-  while (from < text.length) {
-    const at = text.indexOf(pin, from)
-    if (at < 0) break
-    from = at + pin.length
-    if (at > 0 && IDENT_CHAR.test(text[at - 1])) continue
-    if (IDENT_CHAR.test(text[at + pin.length] || "")) continue
-    let j = skipWsAndComments(text, at + pin.length)
-    if (text[j] !== ":") continue
-    if (!previousKeyIs(text, at, "insuranceFund")) continue
-    const lit = readConstantLiteralAt(text, j + 1)
-    if (lit.error || typeof lit.value !== "string") continue
-    if (lit.value.toLowerCase() !== LIVE_ESCROW.toLowerCase()) {
-      fail(`${target} fallback escrow pin is ${lit.value}, not the live escrow ${LIVE_ESCROW}.`)
-    }
-  }
-}
-
 function collectJsonStrings(node, into) {
   if (typeof node === "string") into.push(node)
   else if (Array.isArray(node)) for (const item of node) collectJsonStrings(item, into)
@@ -1849,7 +1874,7 @@ function collectJsonStrings(node, into) {
 function assertScannableDistFile(file, allowed) {
   const ext = extname(file).toLowerCase()
   if (ext === ".wasm") fail(`${file} cannot be scanned (wasm binary).`)
-  const buf = readFileSync(file)
+  const buf = distRead(file)
   if (IMAGE_FONT_EXT.has(ext)) {
     rejectAddressTokens(collectRawAddressTokens(buf.toString("latin1")), file, allowed)
     return
@@ -1898,19 +1923,19 @@ function collectRawAddressTokens(text) {
 }
 
 function assertDistTreeInventory(target, allowed) {
-  const info = statSync(target, { throwIfNoEntry: false })
+  const info = distStat(target)
   if (!info) return
   if (info.isFile()) {
     assertScannableDistFile(target, allowed)
     return
   }
   if (!info.isDirectory()) fail(`${target} cannot be scanned.`)
-  for (const entry of readdirSync(target, { withFileTypes: true })) {
+  for (const entry of distReadDir(target)) {
     const child = join(target, entry.name)
     if (entry.isDirectory()) assertDistTreeInventory(child, allowed)
     else if (entry.isFile()) assertScannableDistFile(child, allowed)
     else {
-      const st = statSync(child, { throwIfNoEntry: false })
+      const st = distStat(child)
       if (!st) continue
       if (st.isDirectory()) assertDistTreeInventory(child, allowed)
       else if (st.isFile()) assertScannableDistFile(child, allowed)
@@ -1950,26 +1975,24 @@ function pinnedAddresses() {
   return cachedAddressInventory
 }
 
-function assertAddressInventory(text, target) {
+function assertAddressInventory(files) {
   const allowed = pinnedAddresses()
-  for (const hit of collectAddressTokens(text)) {
-    if (!allowed.has(normalizeAddress(hit.token))) {
-      fail(`${target} address inventory rejected ${hit.token} at byte offset ${hit.offset}.`)
-    }
+  for (const file of files) {
+    rejectAddressTokens(collectAddressTokens(file.text, file.path), file.path, allowed)
   }
 }
 
 export function assertBundle(target, expectedRetired, extraRetired = undefined) {
-  const chunks = javascriptFrom(target)
-  if (chunks.length === 0) fail(`${target} has no JavaScript bundle.`)
-  const text = chunks.join("\n")
+  const files = javascriptFiles(target)
+  if (files.length === 0) fail(`${target} has no JavaScript bundle.`)
+  const text = files.map((file) => file.text).join("\n")
   if (!text.toLowerCase().includes(LIVE_ESCROW.toLowerCase())) {
     fail(`${target} does not contain the live escrow ${LIVE_ESCROW}.`)
   }
   const allowedRetired = new Set(RETIRED_ESCROWS.map((address) => normalizeAddress(address)))
-  assertBookAndFallbackEscrowPins(text, target)
+  assertBookAndFallbackEscrowPins(files, target)
   assertBundleLivePins(text, target)
-  assertBundleRetiredShapes(text, target, allowedRetired)
+  assertBundleRetiredShapes(text, target, allowedRetired, files)
   for (const phrase of PHRASES) {
     if (!text.includes(phrase)) fail(`${target} does not contain ${JSON.stringify(phrase)}.`)
   }
@@ -1989,7 +2012,7 @@ export function assertBundle(target, expectedRetired, extraRetired = undefined) 
       }
     }
   }
-  assertAddressInventory(text, target)
+  assertAddressInventory(files)
   assertDistTreeInventory(target, pinnedAddresses())
   console.log(
     `${target}: live escrow present, both claim-relayer phrases present, retired escrow count ${found} matches the allowlisted sources.`,

@@ -1,5 +1,5 @@
 import { createServer } from "node:http"
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { spawn, spawnSync } from "node:child_process"
@@ -1758,7 +1758,7 @@ describe("guard-escrow-addresses", () => {
     expect(() => assertBundle(directory, expected)).toThrow(/unknown escrow/)
   })
 
-  it("accepts a bundle with an HTML page ahead of it, as verify-served-bundle concatenates them", () => {
+  it("accepts a bundle with an HTML page ahead of the JavaScript", () => {
     const expected = allowlistedRetiredCount(RETIRED_ESCROW)
     const directory = mutateBundle(
       expected,
@@ -1904,7 +1904,7 @@ describe("guard-escrow-addresses", () => {
     }
   })
 
-  it("does not inventory the HTML prefix verify-served-bundle writes ahead of the JavaScript", () => {
+  it("does not inventory a long hex hash in an HTML prefix ahead of the JavaScript", () => {
     const expected = allowlistedRetiredCount(RETIRED_ESCROW)
     const stamp = "ec054d3d68ca63d5bc16d58bfc795eccbe39bc25"
     const longHash = "0x" + "cd".repeat(32)
@@ -1984,7 +1984,11 @@ describe("guard-escrow-addresses", () => {
   ]
   for (const [id, payload] of residualPayloads) {
     it(`fails closed on static literal residual ${id}`, () => {
-      expectGuardExit(payload, 1)
+      const cli = expectGuardExit(payload, 1)
+      if (id === "c3") {
+        expect(cli.stderr).toMatch(new RegExp(`address inventory rejected ${unknown}`))
+        expect(cli.stderr).not.toMatch(/unterminated template/)
+      }
     })
   }
 
@@ -2072,6 +2076,152 @@ describe("guard-escrow-addresses", () => {
 
   it("does not decode a unicode escape that follows a backslash pair", () => {
     expectGuardExit(`var vzz="${BS}${BS}u0030x${hexBody}";`, 0)
+  })
+
+  const inventoryReason = new RegExp(`address inventory rejected ${unknown}`)
+  const r11Payloads = [
+    ["t1", "if(1)\"(\";var vzz=\"0x50079\\E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\";"],
+    ["t3", "do\"(\";while(0);var vzz=\"0x50079\\E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\";"],
+    ["t5", "var azz9=1,czz9=azz9/\"(\";var vzz=\"0x50079\\E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\";"],
+    ["t10", "var azz9=[1][0]\n\"(\";var vzz=\"0x50079\\E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\";"],
+    ["c9", "var vzz=`0x5007${\"\"+\"\"}9EcAF96bD9c3B9A53E11823A4E8af5E3A74e`;"],
+    ["c10", "var vzz=`0x50079EcAF96b${\"D9c3B9A53E11823A4E8af5E3A74e\"}`;"],
+    ["c11", "var vzz=`0x5007${\"9EcAF\"}96bD9c3B9A53E11823A4E8af5E3A74e`;"],
+    ["c12", "var vzz=`0x5007${9}EcAF96bD9c3B9A53E11823A4E8af5E3A74e`;"],
+    ["c13", "var vzz=`0x5007${[\"\"]}9EcAF96bD9c3B9A53E11823A4E8af5E3A74e`;"],
+    ["c15", "var vzz=`0x5007${``+``}9EcAF96bD9c3B9A53E11823A4E8af5E3A74e`;"],
+    ["c18", "var vzz=`0x5007${`${\"\"}`}9EcAF96bD9c3B9A53E11823A4E8af5E3A74e`;"],
+    ["e13", "var vzz=\"0x5007\"+(\"9EcAF96bD9c3B9A53E11823A4E8af5E3A74e\");"],
+    ["e14", "var vzz=(\"0x5007\")+\"9EcAF96bD9c3B9A53E11823A4E8af5E3A74e\";"],
+    ["e15", "var vzz=\"0x5007\"+9+\"EcAF96bD9c3B9A53E11823A4E8af5E3A74e\";"],
+    ["N_close_brace_E2", "if(1){}\"0x50079E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\";"],
+    ["X_after_call", "function g9(){return 1} g9()\n\"0x50079E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\";"],
+    ["X_after_index", "var q9=[1];q9[0]\n\"0x50079E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\";"],
+    ["X_regex_div_slash", "var a9=8;globalThis.__a9=a9/\"0x50079E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\";"],
+    ["L_div", "var a9=8,b9=2;globalThis.__a9=String(a9/b9/\"0x50079E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\");"],
+    ["N_export_default_E2", "export default \"0x50079E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\";"],
+    ["N_export_as_E2", "var zq9=1;export {zq9 as \"0x50079E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\"};"],
+    ["L_tmpl_subst", "globalThis.__a9=`0x5007${\"9EcAF96bD9c3B9A53E11823A4E8af5E3A74e\"}`;"],
+    ["L_concat_paren", "globalThis.__a9=\"0x5007\"+(\"9EcAF96bD9c3B9A53E11823A4E8af5E3A74e\");"],
+    ["N_concat_paren", "globalThis.__a9=\"0x5007\"+(\"9EcAF96bD9c3B9A53E11823A4E8af5E3A74e\");"],
+  ]
+  for (const [id, payload] of r11Payloads) {
+    it(`fails closed on ${id} with the address inventory reason`, () => {
+      const cli = expectGuardExit(payload, 1)
+      expect(cli.stderr).toMatch(inventoryReason)
+    })
+  }
+
+  it("fails closed on f11 when an export alias hides the escaped address in an mjs chunk", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = writeBundle(expected)
+    const payload = "export{bzz9 as\"(\"};var vzz=\"0x50079\\E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\";"
+    writeFileSync(join(directory, "assets", "chunk-zz9.mjs"), `${payload}\n`)
+    const cli = runNode("scripts/guard-escrow-addresses.mjs", [directory])
+    expect(cli.status).toBe(1)
+    expect(cli.stderr).toMatch(/chunk-zz9\.mjs/)
+    expect(cli.stderr).toMatch(inventoryReason)
+  })
+
+  it("fails closed on N_octal_mod because script parse cooks the legacy octal escape into the inventory address", () => {
+    const cli = expectGuardExit("globalThis.__a9=\"0\\17050079EcAF96bD9c3B9A53E11823A4E8af5E3A74e\";", 1)
+    expect(cli.stderr).toMatch(inventoryReason)
+    expect(cli.stderr).not.toMatch(/failed to parse/)
+  })
+
+  it("fails closed on e21 when a parenthesized computed key folds to retiredEscrows", () => {
+    const cli = expectGuardExit(
+      "var kzz={[(\"retiredEscrows\")]:[\"0x0000000000000000000000000000000000000000\"]};",
+      1,
+    )
+    expect(cli.stderr).toMatch(/retiredEscrows/)
+    expect(cli.stderr).toMatch(/unknown escrow/)
+  })
+
+  it("fails closed on e25 when a concatenated member assignment targets retiredEscrows", () => {
+    const cli = expectGuardExit(
+      "var kzz={};kzz[\"retired\"+\"Escrows\"]=[\"0x0000000000000000000000000000000000000000\"];",
+      1,
+    )
+    expect(cli.stderr).toMatch(/mutates retiredEscrows by assignment or method call/)
+  })
+
+  const liveVault = "0x1463D664fA467FBCDA4B05443434494f05e565bc"
+  const pinPlants = [
+    [
+      "book A",
+      "var bookA={BotAttestationEscrow:{q9:1/\"a,\",address:\"0x50079E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\"}};",
+      /book BotAttestationEscrow address is 0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e/,
+    ],
+    [
+      "book B",
+      "var bookB={BotAttestationEscrow:{q9:0,address:`0x${\"5\"}0079EcAF96bD9c3B9A53E11823A4E8af5E3A74e`}};",
+      /book BotAttestationEscrow address is 0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e/,
+    ],
+    [
+      "Vault A",
+      "var vaultA={Vault:{q9:1/\"a,\",address:\"0x50079E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\"}};",
+      /book Vault address is 0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e/,
+    ],
+    [
+      "Vault B",
+      "var vaultB={Vault:{q9:0,address:`0x${\"5\"}0079EcAF96bD9c3B9A53E11823A4E8af5E3A74e`}};",
+      /book Vault address is 0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e/,
+    ],
+    [
+      "fallback A",
+      "var fbA={q9:1/\"a,\",insuranceFund:`0x19fc26B36Cb2031062eD90C19db64b3b09753ab8`,botAttestationEscrow:\"0x50079E\\cAF96b\\D9c3B9A53E11823A4E8af5E3A74e\"};",
+      /fallback escrow pin is 0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e/,
+    ],
+    [
+      "fallback B",
+      "var fbB={insuranceFund:`0x19fc26B36Cb2031062eD90C19db64b3b09753ab8`,botAttestationEscrow:`0x${\"5\"}0079EcAF96bD9c3B9A53E11823A4E8af5E3A74e`};",
+      /fallback escrow pin is 0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e/,
+    ],
+  ]
+  for (const [id, payload, reason] of pinPlants) {
+    it(`fails closed on pin plant ${id}`, () => {
+      const cli = expectGuardExit(payload, 1)
+      expect(cli.stderr).toMatch(reason)
+    })
+  }
+
+  it("fails the book pin when BotAttestationEscrow is a different inventory address", () => {
+    const cli = expectGuardExit(
+      `var bookPin={BotAttestationEscrow:{address:\`${liveVault}\`}};`,
+      1,
+    )
+    expect(cli.stderr).toMatch(
+      new RegExp(`book BotAttestationEscrow address is ${liveVault}, not the live escrow`),
+    )
+  })
+
+  it("accepts a comment inside a template substitution next to a known address", () => {
+    expectGuardExit("var ok=`" + LIVE_ESCROW + '${/*c*/""}`;', 0)
+  })
+
+  it("accepts a literal U+2028 inside a string", () => {
+    expectGuardExit('var ok="line\u2028' + LIVE_ESCROW + '";', 0)
+  })
+
+  it("fails closed when a dist symlink loops, naming the path without a stack trace", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = writeBundle(expected)
+    symlinkSync("loop", join(directory, "loop"))
+    const cli = runNode("scripts/guard-escrow-addresses.mjs", [directory])
+    expect(cli.status).toBe(1)
+    expect(cli.stderr).toMatch(/loop cannot be scanned: ELOOP/)
+    expect(cli.stderr).not.toMatch(/\n\s+at /)
+  })
+
+  it("fails closed on a broken JavaScript file and names that file", () => {
+    const expected = allowlistedRetiredCount(RETIRED_ESCROW)
+    const directory = writeBundle(expected)
+    writeFileSync(join(directory, "assets", "broken.js"), "var vzz=\"unterminated\n")
+    const cli = runNode("scripts/guard-escrow-addresses.mjs", [directory])
+    expect(cli.status).toBe(1)
+    expect(cli.stderr).toMatch(/assets\/broken\.js failed to parse/)
+    expect(cli.stderr).not.toMatch(/\n\s+at /)
   })
 })
 
@@ -2321,15 +2471,31 @@ describe("verify-served-bundle", () => {
     expect(result.stderr).toContain("does not reference the built asset hashes")
   })
 
-  it("fails when index.html adds one more retired address than the allowlisted sources", async () => {
+  it("fails when the served JavaScript adds one more retired address than the allowlisted sources", async () => {
     const result = await verify(
       fixture({
-        servedHtml: `<script src="/assets/${hash}.js"></script><link href="/assets/${hash}.css">${RETIRED_ESCROW}`,
+        javascript: `${bundleSource(expectedRetired)}\n"${RETIRED_ESCROW}"\n`,
       }),
     )
     expect(result.status).not.toBe(0)
     expect(result.stderr).toContain(`${expectedRetired + 1} time(s)`)
     expect(result.stderr).toContain(`${expectedRetired} time(s)`)
+  })
+
+  it("scans the served page and the served JavaScript as separate files", async () => {
+    const unknown = "0x50079EcAF96bD9c3B9A53E11823A4E8af5E3A74e"
+    const servedHtml = `<script src="/assets/${hash}.js"></script><link href="/assets/${hash}.css">\n${RETIRED_ESCROW}\n\`unterminated`
+    const clean = await verify(fixture({ servedHtml }))
+    expect(clean.status, clean.stderr).toBe(0)
+    expect(clean.stdout).toContain(`retired escrow count ${expectedRetired}`)
+
+    const leaked = await verify(
+      fixture({
+        javascript: `${bundleSource(expectedRetired)}\nvar leaked="${unknown}";\n`,
+      }),
+    )
+    expect(leaked.status, leaked.stderr).not.toBe(0)
+    expect(leaked.stderr).toContain(`address inventory rejected ${unknown}`)
   })
 
   it("fails when index.html contains x-claim-secret", async () => {
