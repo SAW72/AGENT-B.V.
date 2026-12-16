@@ -171,7 +171,7 @@ jobs:
         env:
           TZ: America/New_York
 
-  # Public Base Sepolia fork of LiveDenylistVaultTest. continue-on-error so an RPC
+  # Public Base Sepolia fork. continue-on-error so an RPC
   # failure cannot fail the required CI checks. No keys, no broadcast.
   fork-test-base-sepolia:
     runs-on: ubuntu-latest
@@ -188,6 +188,8 @@ jobs:
         env:
           MIGRATE_ESCROWS: "0"
         run: forge test --fork-url https://sepolia.base.org --match-contract LiveDenylistVaultTest -vv
+      - name: ERC-1271 adapter fork test (public Base Sepolia, no broadcast)
+        run: forge test --fork-url https://sepolia.base.org --match-contract ERC8004VaultAdapter1271ForkTest -vv
 
   wallet-ux:
     runs-on: ubuntu-latest
