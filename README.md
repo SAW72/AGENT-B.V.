@@ -154,6 +154,6 @@ Draft legal pages, marked DRAFT and PENDING LAWYER REVIEW: [Tester Terms](apps/w
 The same steps are on the tester page: [https://agent-bv.pages.dev/testers/](https://agent-bv.pages.dev/testers/).
 
 ## Status
-Architecture complete. Core runner (stub + live Grok client), denylist, vault, liability, insurance, dispute, meta-audit, key management, Base Sepolia Foundry deploy, and the BVT staking/fee/governance stack are real code. Core, Gate B, and BotAttestationEscrow are on Base Sepolia. BVT is not deployed. Agents do not `--broadcast`. Remaining: the first live attested audit.
+Architecture complete. Core runner (stub + live Grok client), denylist, vault, liability, insurance, dispute, meta-audit, key management, Base Sepolia Foundry deploy, and the BVT staking/fee/governance stack are real code. Core, Gate B, and BotAttestationEscrow are on Base Sepolia. BVT is not deployed. Agents do not `--broadcast`. The first live attested audit ran on 2026-12-16 with the software scorer (`grok-001`, attestation-grade). The stamp was registered on the local stamp API. Hardware attestation is still a stub. Live submit stays closed. See `docs/stage1-live-audit-2026-12-16.md`.
 
 Built by Spencer (SAW72) — trades mindset, crypto-native, early on purpose.

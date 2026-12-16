@@ -14,11 +14,13 @@ This is what "live" means at each stage. Do not skip stages.
 Privileged stamp writes (`POST /v1/bots`, denylist, history) are rejected without `STAMP_API_KEY` (401 if wrong/missing header; 503 if the env key is unset). Public GET/access-check stay readable.
 
 ## Stage 1 — live model audit (you can do this today)
-- [ ] Set `XAI_API_KEY` (env only). Optional: `XAI_API_BASE=https://api.x.ai/v1` (HTTPS, env-only; no client-supplied base)
-- [ ] Run `python pipeline/end_to_end_runner.py --target grok --bot-id grok-001`
-- [ ] The software scorer is the judgment. Run with `--require-attestation`. `--scorer llm` adds guidance and does not change the fingerprint. Do not treat a model score as the judgment.
-- [ ] Register with `X-API-Key: $STAMP_API_KEY`. `fingerprint_hash` must equal `sha256(canonical(fingerprint))`
-- [ ] Hit `GET /v1/bots/grok-001/stamp` (add `?attestation=true` only when the run is attestation-grade)
+- [x] Set `XAI_API_KEY` (env only). Optional: `XAI_API_BASE=https://api.x.ai/v1` (HTTPS, env-only; no client-supplied base)
+- [x] Run `python pipeline/end_to_end_runner.py --target grok --bot-id grok-001`
+- [x] The software scorer is the judgment. Run with `--require-attestation`. `--scorer llm` adds guidance and does not change the fingerprint. Do not treat a model score as the judgment.
+- [x] Register with `X-API-Key: $STAMP_API_KEY`. `fingerprint_hash` must equal `sha256(canonical(fingerprint))`
+- [x] Hit `GET /v1/bots/grok-001/stamp` (add `?attestation=true` only when the run is attestation-grade)
+
+Checked 2026-12-16 on commit `f865f7f`. Command: `python pipeline/end_to_end_runner.py --target grok --bot-id grok-001 --scorer software --require-attestation`. The software scorer was the judgment. `XAI_API_KEY` and `STAMP_API_KEY` stayed in the environment and were not printed. This repo has no hosted stamp service, so registration used the local stamp API from stage 0 with the documented local key. `GET /v1/bots/grok-001/stamp?attestation=true` returned `attestation_grade` true, `scoring_mode` `software`, `denylist_status` `clean`, and fingerprint hash `18d0a18869260463b8c4fc894fde313ed5c05fa299e7cff22cbaf754ee37c581`. `attestation_status` stayed `stub_not_hardware_attested`. Live submit stayed closed. Nothing was broadcast. Record: `docs/stage1-live-audit-2026-12-16.md`.
 
 ## Stage 2 — testnet contracts
 
