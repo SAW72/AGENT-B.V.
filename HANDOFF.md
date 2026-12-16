@@ -13,3 +13,16 @@ Adapter-side only, on branch `grok/pq-erc1271-vault-adapter`. Base Sepolia (`845
 - EIP-7702 delegated EOAs have code (`0xef0100` || delegate) so they take the ERC-1271 path; their delegate must implement `isValidSignature`, otherwise use direct `enroll()` / `reattestOnTransfer()`.
 - Counterfactual (undeployed) smart accounts take the EOA branch and fail with `SignerMismatch`; ERC-6492 is not supported, deploy the wallet first or use direct `enroll()`.
 - Wallet UX: `apps/wallet-ux` has no ERC8004VaultAdapter ABI file. `apps/wallet-ux/scripts/sync-abis.mjs` does not copy an adapter artifact. The escrow ABI file was not touched and was not regenerated. If the app later decodes adapter errors, that ABI JSON must include `InvalidContractSignature(address)`.
+
+## Base Sepolia readiness (2026-12-16)
+
+The adapter from this branch is on main at `f865f7f` (PR #166). Offline unit tests for `ERC8004VaultAdapter`, the ERC-1271 suite, and the invariant suite passed.
+
+Read-only Base Sepolia (chain 84532). Nothing was broadcast.
+
+- Safe `0x12b3683A30De9845767c1f27a5D23591cA83dD54` has 2 owners and threshold 2. It is not yet 2-of-3.
+- Timelock `0xa1abD23Ae5A3aaAfda29345Df64F9Aa45ac6ca33` still grants `PROPOSER_ROLE`, `EXECUTOR_ROLE`, and `CANCELLER_ROLE` to that Safe. `address(0)` does not have `EXECUTOR_ROLE`.
+- Vault `0x1463D664fA467FBCDA4B05443434494f05e565bc` owner is that timelock. Escrow `0x3d660502D75f1e97b08c110255921b437A3C4C42` has code.
+- `DeployERC8004VaultAdapter` still reverts on `--broadcast`. `simulateDeploy` reverts until the Safe is 2-of-3. Spencer broadcasts after that prerequisite. This session did not.
+
+`test/ERC8004VaultAdapter1271Fork.t.sol` forks Base Sepolia, checks that gate, and enrolls an ERC-1271 wallet against the live Vault and the live escrow. The adapter is not the Vault owner, so the enrollment is not written to the live Vault. The fork test does not broadcast.
