@@ -1,5 +1,15 @@
 # HANDOFF
 
+## Status (2026-12-16)
+
+Stage 1 is complete. The first live attested Grok audit used the software scorer for bot `grok-001`. The local stamp API returned that stamp (`attestation_grade` true, `scoring_mode` software, fingerprint hash `18d0a18869260463b8c4fc894fde313ed5c05fa299e7cff22cbaf754ee37c581`). Record: `docs/stage1-live-audit-2026-12-16.md`. Merged in PR #168 (`5512c5a`).
+
+Stage 2 adapter fork-test is complete on Base Sepolia (chain 84532). PR #169 (`8ca0bff`) added `test/ERC8004VaultAdapter1271Fork.t.sol`. The fork enrolls an ERC-1271 wallet against the live Vault and the live escrow. The enrollment is not written to the live Vault, because the adapter is not the Vault owner. Nothing was broadcast.
+
+The two-of-three Safe upgrade remains a manual Spencer step before the adapter can be enrolled as a Vault owner. Safe `0x12b3683A30De9845767c1f27a5D23591cA83dD54` still has 2 owners and threshold 2. `DeployERC8004VaultAdapter` refuses `--broadcast`, and `simulateDeploy` reverts until that Safe is 2-of-3. Do not change the live Safe owners or threshold from this handoff.
+
+`LIVE_SUBMIT`, `SPENCER_RUN_AUTH`, `KILL_SWITCH`, and `POINTS_ENABLED` stay unchanged. Design drafts PR #170 and PR #171 stay unmerged.
+
 ## ERC-1271 vault adapter (2026-12-11)
 
 Adapter-side only, on branch `grok/pq-erc1271-vault-adapter`. Base Sepolia (`84532`) test-only. `contracts/Vault.sol` and `contracts/BotAttestationEscrow.sol` are unchanged.
