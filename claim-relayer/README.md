@@ -12,6 +12,10 @@ Config load still refuses a denylist, vault, or dispute panel that matches `reti
 
 The booked escrow is source `7fe4a863e9bce0b70b629dab76ddd2728c97b536`. It exposes `panelSubject`. A later redeploy changes the wallet book, this relayer book, the wallet deploy-guard pin (`apps/wallet-ux/scripts/guard-escrow-addresses.mjs`), and the superseded entries for both retired escrows together. Do not move one of those pins alone.
 
+## Network seams
+
+`networkSeam.mjs` is not imported by the live server. It keys a signature check and an idempotent submit transport by network. Base Sepolia stays on its current broadcast path. A Thyreos check refuses ECDSA lengths, refuses a checkpoint distance under 100, and fails closed when no ML-DSA backend is injected. Each network has its own kill switch. The default sender throws `submit_disabled` and does not broadcast.
+
 ## HARD STOP
 
 - **Base Sepolia only** (chain id **84532**). Ethereum mainnet (`1`), Base mainnet (`8453`), and every other chain are refused at boot and on every request. There is no mainnet send path.

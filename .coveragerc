@@ -6,6 +6,7 @@ branch = True
 source =
     api
     attestation
+    cross_chain
     agentic
     bot2bot
     comparison
