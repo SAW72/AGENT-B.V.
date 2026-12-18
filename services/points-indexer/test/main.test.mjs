@@ -833,7 +833,9 @@ describe("process entry", () => {
         address: [DEFAULT_ESCROW_ADDRESS],
       }).then(() => null, (error) => error);
       assert.equal(sample.code, -32614);
-      assert.equal(sample.status, undefined);
+      // viem 2.58 surfaces the HTTP status on this JSON-RPC 413. The pass still
+      // treats it as a range error through the code and the status.
+      assert.equal(sample.status, 413);
       assert.equal(isRangeError(sample), true);
       running = await start({
         once: true,
