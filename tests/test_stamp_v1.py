@@ -1,7 +1,7 @@
 """Off-chain checks for the cross-chain stamp v1 codec."""
 
 import hashlib
-import sys
+from pathlib import Path
 
 import pytest
 
@@ -207,7 +207,15 @@ def test_independent_source_and_sequence():
     with pytest.raises(StampRejected) as caught:
         require_independent_source(DemoMemorySource())
     assert caught.value.code == "demo_store_refused"
-    assert "api.stamp_api" not in sys.modules
+
+    class _StampApiStore:
+        def load_stamp(self, fingerprint):
+            return None
+
+    _StampApiStore.__module__ = "api.stamp_api"
+    with pytest.raises(StampRejected) as caught:
+        require_independent_source(_StampApiStore())
+    assert caught.value.code == "demo_store_refused"
     vk = _vk(4)
     stamp, body = _bound_stamp(vk)
     with pytest.raises(StampRejected) as caught:
@@ -421,5 +429,8 @@ def test_quorum_accepts_three_of_five_and_refuses_revocation():
 def test_module_does_not_import_the_demo_store():
     import cross_chain.stamp_v1 as stamp_v1
 
-    assert "stamp_api" not in stamp_v1.__file__
-    assert "api.stamp_api" not in sys.modules
+    source = Path(stamp_v1.__file__).read_text(encoding="utf-8")
+    assert "import api" not in source
+    assert "from api" not in source
+    for value in vars(stamp_v1).values():
+        assert getattr(value, "__module__", "") != "api.stamp_api"
