@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { evaluateServedStamp, isAllowUnpinnedRollback, readBuildCommitStamp } from "./build-stamp.mjs"
 
 class VerifyExit extends Error {
@@ -68,6 +68,27 @@ function stampOf(html, label) {
 
 function referencedAssets(html) {
   return [...new Set([...html.matchAll(/(?:\/app)?\/assets\/[A-Za-z0-9._-]+\.(?:js|css)/g)].map((match) => match[0]))].sort()
+}
+
+// Hashed asset names are unique. A second copy of the same basename gets a
+// numeric suffix so one chunk cannot overwrite another.
+function servedAssetName(assetPath, used) {
+  const base = basename(assetPath) || "served.js"
+  if (!used.has(base)) {
+    used.add(base)
+    return base
+  }
+  const dot = base.lastIndexOf(".")
+  const stem = dot > 0 ? base.slice(0, dot) : base
+  const ext = dot > 0 ? base.slice(dot) : ""
+  let name = base
+  let n = 2
+  while (used.has(name)) {
+    name = `${stem}-${n}${ext}`
+    n += 1
+  }
+  used.add(name)
+  return name
 }
 
 async function fetchChecked(url) {
@@ -144,10 +165,9 @@ if (pending.length === 0) {
 }
 
 const directory = mkdtempSync(join(tmpdir(), "wallet-ux-served-"))
-const bundlePath = join(directory, "served.js")
 try {
   const seen = new Set()
-  let javascript = ""
+  const parts = []
   while (pending.length > 0) {
     const assetPath = pending.pop()
     if (!assetPath || seen.has(assetPath)) continue
@@ -171,7 +191,7 @@ try {
         fail(`Verify failed: ${assetPath} body starts with '<' after leading whitespace.`)
       }
     }
-    javascript += `${text}\n`
+    parts.push({ assetPath, text })
     for (const match of text.matchAll(/(?:\/app)?\/assets\/[A-Za-z0-9._-]+\.(?:js|css)/g)) {
       if (!seen.has(match[0])) pending.push(match[0])
     }
@@ -180,15 +200,24 @@ try {
       if (!seen.has(chunkPath)) pending.push(chunkPath)
     }
   }
-  writeFileSync(bundlePath, `${html}\n${javascript}`)
+  // The page and each chunk are separate files. The guard parses every .js
+  // file as its own program and raw-scans index.html (and any .css chunk).
+  // One combined file is not a program, so the parser falls back to one line
+  // at a time and rejects a template that spans lines.
+  mkdirSync(join(directory, "assets"))
+  writeFileSync(join(directory, "index.html"), html)
+  const usedNames = new Set()
+  for (const part of parts) {
+    writeFileSync(join(directory, "assets", servedAssetName(part.assetPath, usedNames)), part.text)
+  }
 
   runGuard([
     "--experimental-strip-types",
     "--disable-warning=ExperimentalWarning",
     "scripts/guard-escrow-addresses.mjs",
-    bundlePath,
+    directory,
   ])
-  runGuard(["scripts/guard-claim-secret.mjs", bundlePath])
+  runGuard(["scripts/guard-claim-secret.mjs", directory])
 } finally {
   rmSync(directory, { recursive: true, force: true })
 }
