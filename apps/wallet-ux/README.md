@@ -4,6 +4,8 @@ Gate A status for the Agent-BV contracts on **Base Sepolia (chain id 84532)**. T
 
 This app connects an injected browser wallet, checks the wallet chain, and reads the live contracts through a Base Sepolia RPC. Claim and dispute forms build calldata, then the connected wallet can submit that calldata when it is on Base Sepolia. Ethereum mainnet (chain id 1) and Base mainnet (chain id 8453) are refused. There is no mainnet config.
 
+`src/chain/` is the adapter seam. Base Sepolia stays the default. The Thyreos adapter is off until a caller passes `allowThyreos`. Address width is fail-closed: 20 bytes for an EVM spoke, 32 bytes for Thyreos. The ML-DSA-87 signer preview is plain text and does not hold a signing key.
+
 ## Run locally
 
 ```bash
