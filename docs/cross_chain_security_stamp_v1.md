@@ -2,7 +2,7 @@
 
 Test-only. This is the canonical stamp for a Thyreos hub and external-chain spokes. The reference codec is `cross_chain/stamp_v1.py`. It does not deploy, broadcast, or read `api/stamp_api.py`.
 
-PRs #170 and #171 are drafts of an earlier pair of notes. They allow SPHINCS+-SHAKE-256f and they sign allowlist roots under `abv/stamp/v1`. This document replaces both. Do not merge those drafts.
+PRs #170 and #171 are drafts of an earlier pair of notes. They allow SPHINCS+-SHAKE-256f and they sign allowlist roots under `abv/stamp/v1`. This document replaces both. PR 171 was closed without merging. The bridge that carries this stamp is `docs/cross_chain_stamp_bridge_v1.md`.
 
 ## Hub and spokes
 
@@ -43,22 +43,26 @@ Little-endian integers. Version byte `1`.
 | scoring mode | u8 = 1 (software) |
 | attestation grade | u8 = 1 |
 | denied | u8 = 0 or 1 |
+| tier | u8 |
+| insurance | u8 |
 | issued_at | u64 |
 | expires_at | u64, strictly after issued_at |
-| sequence | u64 |
+| sequence | u64, at least 1 |
 | allowlist_epoch | u64 |
 | attestor | 32, the Thyreos address of the verifying key |
 | erc8004 flag | u8 = 0, or 1 followed by agent id u64 and a 20-byte registry that is not zero |
 
-`now` must satisfy `issued_at <= now < expires_at`. A denied flag, or a normalized denylist hit, fails closed. Fingerprints normalize as 32 raw bytes or 64 hex characters with an optional `0x` prefix. The sequence must be greater than `prior_sequence` when the independent source supplies one.
+`now` must satisfy `issued_at <= now < expires_at`. A denied flag, or a normalized denylist hit, fails closed. Fingerprints normalize as 32 raw bytes or 64 hex characters with an optional `0x` prefix. When the independent source supplies `prior_sequence`, the new sequence must equal `prior_sequence + 1`.
 
-The verifier loads the same body from a caller-supplied source with `load_stamp`. A dict, a missing source, anything marked `is_demo_memory`, and anything defined in `api.stamp_api` are refused. The in-memory demo store is not a source of truth.
+The verifier loads the same body from a caller-supplied source with `load_stamp`. A dict, a missing source, anything marked `is_demo_memory`, and anything defined in `api.stamp_api` are refused. The in-memory demo store is not a source of truth. The hub record must name a `scorer_id` that is present and is not the attested `bot_id`. The software scorer is distinct from the agent.
+
+`attestor` must equal the `l1f/addr/v1` address of the verifying key. That key must be one active seat in the 3-of-5 registry and must not appear in the revoked-key set.
 
 ## Allowlist leaf and root
 
 The leaf is the shared Merkle record. SHA-256, not SHA3, so an EVM spoke can use the SHA256 precompile and Thyreos can use the same bytes.
 
-Leaf, 91 bytes: `fingerprint_hash (32) || sha256(bot_id) (32) || expires_at u64 || sequence u64 || allowlist_epoch u64 || denied u8 || attestation_grade u8 || scoring_mode u8`.
+Leaf, 93 bytes: `fingerprint_hash (32) || sha256(bot_id) (32) || expires_at u64 || sequence u64 || allowlist_epoch u64 || denied u8 || attestation_grade u8 || scoring_mode u8 || tier u8 || insurance u8`.
 
 `hash_leaf = sha256(0x00 || leaf)`. `hash_node` sorts the two 32-byte children and computes `sha256(0x01 || lower || higher)`. An odd level duplicates the last hash. An empty leaf list is refused. The same leaf and sibling list reconstruct the root on either side.
 

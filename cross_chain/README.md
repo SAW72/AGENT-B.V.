@@ -3,7 +3,8 @@
 This folder holds the design for making Agent-BV (Agent Auditor) work independently across every blockchain.
 
 ## Files
-- `stamp_v1.py` — canonical v1 stamp codec and off-chain verifier. Spec: `docs/cross_chain_security_stamp_v1.md`. ML-DSA-87 only. Test-only.
+- `stamp_v1.py`: canonical v1 stamp codec and off-chain verifier. Spec: `docs/cross_chain_security_stamp_v1.md`. ML-DSA-87 only. Test-only.
+- `stamp_bridge.py`: hub source, spoke allowlist cache, framed or BLOCK transport, DEFER and TIP handling, and the 100-block observer checkpoint. Spec: `docs/cross_chain_stamp_bridge_v1.md`. Test-only.
 - `hub_spoke_architecture.md` — the canonical hub with decentralized validators, light-client spokes on every chain.
 - `local_cache_for_trading.md` — how high-frequency trading bots avoid round-trip latency using signed allowlists and heartbeats.
 - `bridge_design.md` — permissionless bridge for upward and downward record flow.
