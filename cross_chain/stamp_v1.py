@@ -58,6 +58,8 @@ class Stamp:
     scoring_mode: int
     attestation_grade: int
     denied: int
+    tier: int
+    insurance: int
     issued_at: int
     expires_at: int
     sequence: int
@@ -162,8 +164,14 @@ def encode_stamp_body(stamp: Stamp) -> bytes:
         raise StampRejected("bad_grade")
     if stamp.denied not in (0, 1):
         raise StampRejected("bad_denied")
+    if isinstance(stamp.tier, bool) or not isinstance(stamp.tier, int) or not 0 <= stamp.tier <= 255:
+        raise StampRejected("bad_tier")
+    if isinstance(stamp.insurance, bool) or not isinstance(stamp.insurance, int) or not 0 <= stamp.insurance <= 255:
+        raise StampRejected("bad_insurance")
     if stamp.expires_at <= stamp.issued_at:
         raise StampRejected("bad_expiry")
+    if isinstance(stamp.sequence, bool) or not isinstance(stamp.sequence, int) or stamp.sequence < 1:
+        raise StampRejected("bad_sequence")
     attestor = _exact(stamp.attestor, 32, "bad_attestor")
     if attestor == bytes(32):
         raise StampRejected("bad_attestor")
@@ -177,6 +185,8 @@ def encode_stamp_body(stamp: Stamp) -> bytes:
     out.append(stamp.scoring_mode)
     out.append(stamp.attestation_grade)
     out.append(stamp.denied)
+    out.append(stamp.tier)
+    out.append(stamp.insurance)
     out += _u64("issued_at", stamp.issued_at)
     out += _u64("expires_at", stamp.expires_at)
     out += _u64("sequence", stamp.sequence)
@@ -227,12 +237,14 @@ def decode_stamp_body(buf: bytes) -> Stamp:
         bot_id = bot_raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise StampRejected("bad_bot_id") from exc
-    if offset + 3 > len(raw):
+    if offset + 5 > len(raw):
         raise StampRejected("truncated")
     scoring_mode = raw[offset]
     grade = raw[offset + 1]
     denied = raw[offset + 2]
-    offset += 3
+    tier = raw[offset + 3]
+    insurance = raw[offset + 4]
+    offset += 5
     issued_at, offset = _read_u64(raw, offset, "issued_at")
     expires_at, offset = _read_u64(raw, offset, "expires_at")
     sequence, offset = _read_u64(raw, offset, "sequence")
@@ -261,6 +273,8 @@ def decode_stamp_body(buf: bytes) -> Stamp:
         scoring_mode,
         grade,
         denied,
+        tier,
+        insurance,
         issued_at,
         expires_at,
         sequence,
@@ -293,6 +307,8 @@ def encode_leaf(stamp: Stamp) -> bytes:
     out.append(stamp.denied)
     out.append(stamp.attestation_grade)
     out.append(stamp.scoring_mode)
+    out.append(stamp.tier)
+    out.append(stamp.insurance)
     return bytes(out)
 
 
@@ -453,6 +469,21 @@ def validate_registry(registry: QuorumRegistry) -> None:
         raise StampRejected("attestor_revoked")
 
 
+def require_quorum_attestor(verifying_key: bytes, attestor: bytes, registry: QuorumRegistry) -> None:
+    """Stamp attestor must be one active 3-of-5 seat and must not be revoked."""
+    validate_registry(registry)
+    key = _exact(verifying_key, ML_DSA_87_VK_LEN, "bad_verifying_key")
+    address = _exact(attestor, 32, "bad_attestor")
+    revoked = {bytes(item) for item in registry.revoked_keys}
+    if key in revoked:
+        raise StampRejected("attestor_revoked")
+    matched = [seat for seat in registry.seats if seat.verifying_key == key and seat.status == "active"]
+    if len(matched) != 1:
+        raise StampRejected("quorum_failed")
+    if thyreos_address(key) != address:
+        raise StampRejected("attestor_mismatch")
+
+
 def verify_stamp(
     stamp: Stamp,
     verifying_key: bytes,
@@ -462,6 +493,7 @@ def verify_stamp(
     denylist,
     now: int,
     backend,
+    registry: QuorumRegistry,
     allow_test_double: bool = False,
 ) -> None:
     assert_verify_only({"verifying_key": verifying_key, "signature": signature})
@@ -483,13 +515,17 @@ def verify_stamp(
     record = source.load_stamp(fingerprint)
     if not isinstance(record, dict) or record.get("body") != body:
         raise StampRejected("source_mismatch")
+    scorer_id = record.get("scorer_id")
+    if not isinstance(scorer_id, str) or not scorer_id or scorer_id != scorer_id.strip():
+        raise StampRejected("scorer_required")
+    if scorer_id == stamp.bot_id:
+        raise StampRejected("agent_self_attestation")
     if "prior_sequence" in record and record["prior_sequence"] is not None:
         prior = record["prior_sequence"]
-        if isinstance(prior, bool) or not isinstance(prior, int) or stamp.sequence <= prior:
+        if isinstance(prior, bool) or not isinstance(prior, int) or stamp.sequence != prior + 1:
             raise StampRejected("sequence_regressed")
     _check_signature_shape(verifying_key, signature)
-    if thyreos_address(verifying_key) != stamp.attestor:
-        raise StampRejected("attestor_mismatch")
+    require_quorum_attestor(verifying_key, stamp.attestor, registry)
     verify = _check_backend(backend, allow_test_double)
     message = signed_message(body, STAMP_DOMAIN)
     if verify(verifying_key, message, signature, STAMP_DOMAIN) is not True:
