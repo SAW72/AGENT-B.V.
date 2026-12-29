@@ -1232,3 +1232,213 @@ test("Concurrent duplicate registration race, partial routine cap (acceptPartial
   assert.equal(uncTick.body.flaggedUncertainExpiry, 1);
   assert.equal(uncTick.body.expired, 0);
 });
+
+async function registerAgent(h, session, payout) {
+  const agent = generateTestnetKeypair();
+  const ch = await h.callApp({
+    method: "POST",
+    path: "/v1/challenges",
+    session,
+    body: { purpose: "register_agent", publicKey: agent.publicKeyHex },
+  });
+  const done = await h.callApp({
+    method: "POST",
+    path: `/v1/challenges/${ch.body.challengeId}/complete`,
+    session,
+    body: {
+      proofs: [
+        { publicKey: payout.publicKeyHex, signature: bytesToHex(signMlDsa87(payout.secretKey, payout.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT)) },
+        { publicKey: agent.publicKeyHex, signature: bytesToHex(signMlDsa87(agent.secretKey, agent.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT)) },
+      ],
+    },
+  });
+  assert.equal(done.status, 200);
+  return { agent, agentId: done.body.agentId, agentAddress: agent.address };
+}
+
+async function submitAnchor(h, session, sender, reg, confirmations = 3) {
+  const tx = randomHex(32);
+  h.chain.putTx(tx, {
+    included: true,
+    sender,
+    amount: "0",
+    blockHeight: 3200010,
+    confirmations,
+    finality: "NODE-CLAIMED FINAL",
+    commitment: reg.body.commitment,
+    failed: false,
+  });
+  return h.callApp({
+    method: "POST",
+    path: `/v1/actions/${reg.body.actionId}/submission`,
+    session,
+    body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx },
+  });
+}
+
+test("operator attestation override still holds a milestone when a party is denylisted before payment", async () => {
+  const targets = ["agentId", "agentAddress", "builderId", "payoutWallet", "sender"];
+  for (const target of targets) {
+    const h = createHarness();
+    await h.openFundedSeason("500000", "500000");
+    const { builderId, payout, session } = await h.provisionAndSignIn("agent-bv");
+    const { agent, agentId } = await registerAgent(h, session, payout);
+    const projectFp = "77".repeat(32);
+    const reg = await h.callApp({
+      method: "POST",
+      path: "/v1/actions",
+      session,
+      body: {
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        actionType: "stamp",
+        sender: payout.address,
+        projectId: `proj-deny-${target}`,
+        agentId,
+        milestones: ["B3"],
+        details: {
+          botId: "deny-bot",
+          projectFingerprint: projectFp,
+          projectDescription: "Denylist milestone project",
+          revisionHash: "88".repeat(32),
+          changeDescription: null,
+          sample: false,
+          sourceChainId: 84532,
+          reusedProject: null,
+        },
+      },
+    });
+    assert.equal(reg.status, 201, target);
+    const b3Id = reg.body.rewards.find((r) => r.rule === "B3").rewardId;
+    const tx = randomHex(32);
+    h.chain.putTx(tx, {
+      included: true,
+      sender: payout.address,
+      amount: "0",
+      blockHeight: 3200010,
+      confirmations: 105,
+      finality: "NODE-CLAIMED FINAL",
+      commitment: reg.body.commitment,
+      failed: false,
+    });
+    await h.callApp({
+      method: "POST",
+      path: `/v1/actions/${reg.body.actionId}/submission`,
+      session,
+      body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx },
+    });
+    const toolActionsHash = "ab".repeat(32);
+    const evMsg = canonicalJson({
+      domain: "thyreos/rewards/agent-evidence/v1",
+      chainId: PINNED_CHAIN_ID,
+      app: "agent-bv",
+      builderId,
+      actionId: reg.body.actionId,
+      taskId: reg.body.agentTask.taskId,
+      nonce: reg.body.agentTask.nonce,
+      tx,
+      toolActionsHash,
+    });
+    const evSig = bytesToHex(signMlDsa87(agent.secretKey, agent.publicKey, evMsg, REWARDS_SIGN_CONTEXT));
+    const evRes = await h.callApp({
+      method: "POST",
+      path: `/v1/actions/${reg.body.actionId}/evidence`,
+      session,
+      body: {
+        agentEvidence: {
+          taskId: reg.body.agentTask.taskId,
+          nonce: reg.body.agentTask.nonce,
+          tx,
+          toolActionsHash,
+          proof: { publicKey: agent.publicKeyHex, signature: evSig },
+        },
+        milestoneEvidence: {
+          artifactHash: "88".repeat(32),
+          demoUrl: "https://example.com/demo",
+          changeSummary: "Built working Thyreos Agent BV project.",
+          attestationId: null,
+        },
+      },
+    });
+    assert.equal(evRes.body.rewards.find((r) => r.rule === "B3").status, "review", target);
+    h.advance(REVIEW_HOLD_MS + 1000);
+    const approved = await h.callAdmin({
+      operatorId: "reviewer-alice",
+      method: "POST",
+      path: `/v1/admin/reviews/${b3Id}`,
+      body: { decision: "approve", operatorAttestationOverride: true },
+    });
+    assert.equal(approved.status, 200, JSON.stringify(approved.body));
+    assert.equal(approved.body.status, "approved", target);
+
+    const denylistTarget = {
+      agentId,
+      agentAddress: agent.address,
+      builderId,
+      payoutWallet: payout.address,
+      sender: payout.address,
+    }[target];
+    const denied = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/attestations",
+      body: { denylistTarget, denied: true },
+    });
+    assert.equal(denied.status, 200, JSON.stringify(denied.body));
+
+    const before = h.broadcasts.length;
+    await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+    const milestoneBroadcasts = h.broadcasts.slice(before).filter((b) => b.to === payout.address && b.amount === "20000");
+    assert.equal(milestoneBroadcasts.length, 0, target);
+    const status = await h.callAdmin({ method: "GET", path: "/v1/admin/reviews" });
+    const held = (status.body.reviews || status.body.rewards || []).find((r) => r.rewardId === b3Id);
+    const fresh = await h.signInExisting(payout, "agent-bv");
+    const action = await h.callApp({ method: "GET", path: `/v1/actions/${reg.body.actionId}`, session: fresh });
+    const reward = action.body.rewards.find((r) => r.rewardId === b3Id);
+    assert.equal(reward.status, "held", `${target} ${JSON.stringify(reward)} ${JSON.stringify(held || status.body)}`);
+    assert.equal(reward.reason, "attestation_or_denylist_failed", target);
+  }
+});
+
+test("routine approved rewards are held before payment when builder, payout wallet, or sender is denylisted", async () => {
+  for (const target of ["builderId", "payoutWallet", "sender"]) {
+    const h = createHarness();
+    await h.openFundedSeason("80000", "20000");
+    const { builderId, payout, session } = await h.provisionAndSignIn("agent-bv");
+    const reg = await h.callApp({
+      method: "POST",
+      path: "/v1/actions",
+      session,
+      body: {
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        actionType: "stamp",
+        sender: payout.address,
+        projectId: `proj-routine-${target}`,
+        details: {
+          botId: "routine-bot",
+          projectFingerprint: "11".repeat(32),
+          projectDescription: "Routine denylist project",
+          revisionHash: "33".repeat(32),
+          changeDescription: null,
+          sample: false,
+          sourceChainId: 84532,
+          reusedProject: null,
+        },
+      },
+    });
+    assert.equal(reg.status, 201, JSON.stringify(reg.body));
+    const sub = await submitAnchor(h, session, payout.address, reg, 3);
+    assert.equal(sub.body.rewards[0].status, "approved", JSON.stringify(sub.body));
+    const denylistTarget = { builderId, payoutWallet: payout.address, sender: payout.address }[target];
+    await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/attestations",
+      body: { denylistTarget, denied: true },
+    });
+    await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+    assert.equal(h.broadcasts.length, 0, target);
+    const fresh = await h.signInExisting(payout, "agent-bv");
+    const action = await h.callApp({ method: "GET", path: `/v1/actions/${reg.body.actionId}`, session: fresh });
+    assert.equal(action.body.rewards[0].status, "held", `${target} ${JSON.stringify(action.body.rewards[0])}`);
+  }
+});

@@ -2072,6 +2072,37 @@ export class RewardsService {
     return distinctBuilders.size;
   }
 
+
+  _denylistHas(state, id) {
+    if (id == null || id === "") return false;
+    const raw = String(id);
+    return Boolean(state.denylist[raw] || state.denylist[raw.toLowerCase()]);
+  }
+
+  _isPartyDenylisted(state, action) {
+    const builder = state.builders[action.builderId];
+    if (builder?.excluded) return true;
+    if (
+      this._denylistHas(state, action.builderId) ||
+      this._denylistHas(state, action.sender) ||
+      this._denylistHas(state, action.payoutWallet) ||
+      this._denylistHas(state, builder?.payoutWallet)
+    ) {
+      return true;
+    }
+    if (Array.isArray(builder?.wallets)) {
+      for (const wallet of builder.wallets) {
+        if (this._denylistHas(state, wallet)) return true;
+      }
+    }
+    if (action.agentId) {
+      if (this._denylistHas(state, action.agentId)) return true;
+      const ag = state.agents[action.agentId];
+      if (ag && this._denylistHas(state, ag.agentAddress)) return true;
+    }
+    return false;
+  }
+
   _checkAttestationAndDenylist(state, action, nowMs) {
     const builder = state.builders[action.builderId];
     if (!builder || builder.excluded) return false;
@@ -2176,13 +2207,19 @@ export class RewardsService {
         for (const r of approved) {
           const action = state.actions[r.actionId];
           if (!action) continue;
+          // Denylist is rechecked immediately before every payment, including
+          // milestones approved with operatorAttestationOverride. The override
+          // skips only the trusted-attestation requirement.
+          if (this._isPartyDenylisted(state, action)) {
+            r.status = "held";
+            r.reason = "attestation_or_denylist_failed";
+            continue;
+          }
           const ruleDef = REWARD_RULES[r.rule];
           if (ruleDef.kind === "milestone") {
             const ok =
-              !state.denylist[action.builderId] &&
-              !state.denylist[action.sender] &&
-              (r.review?.operatorAttestationOverride === true ||
-                this._checkAttestationAndDenylist(state, action, nowMs));
+              r.review?.operatorAttestationOverride === true ||
+              this._checkAttestationAndDenylist(state, action, nowMs);
             if (!ok) {
               r.status = "held";
               r.reason = "attestation_or_denylist_failed";
@@ -2208,7 +2245,18 @@ export class RewardsService {
             let nextNonce = Math.max(chainNonce.next, state.signerNextNonce || 0);
             let availableHot = this._poolMetrics(state).availableHot;
 
-            for (const [recipient, rewardList] of byRecipient.entries()) {
+            for (const [recipient, groupedRewards] of byRecipient.entries()) {
+              const rewardList = [];
+              for (const r of groupedRewards) {
+                const action = state.actions[r.actionId];
+                if (!action || this._isPartyDenylisted(state, action)) {
+                  r.status = "held";
+                  r.reason = "attestation_or_denylist_failed";
+                  continue;
+                }
+                rewardList.push(r);
+              }
+              if (rewardList.length === 0) continue;
               const totalAmt = rewardList.reduce((s, r) => s + BigInt(r.amount), 0n);
               if (totalAmt > availableHot) {
                 summary.hotWalletNeedsTopUp = true;
