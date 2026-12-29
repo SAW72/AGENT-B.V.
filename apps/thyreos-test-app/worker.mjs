@@ -3,6 +3,8 @@
  * API routes use the shared relay. Other requests serve Static Assets.
  * Anchor sessions use a Durable Object so one TCP connection stays open
  * for CHALLENGE, AUTH, and SUBMIT while the browser signs in memory.
+ * Registered-bot checks live on POST /api/agentbv/gate/verify.
+ * Human testers keep using the public throwaway-wallet routes.
  */
 
 import { connect } from "cloudflare:sockets";
@@ -14,6 +16,10 @@ import {
   withSecurityHeaders,
 } from "./shared/thyreos-client/relay.mjs";
 import { DEFAULT_SESSION_IDLE_TIMEOUT_MS } from "./shared/thyreos-client/version.mjs";
+import {
+  HUMAN_TESTER_POLICY,
+  handleAgentBvGateVerify,
+} from "./src/botGate.mjs";
 
 const connectTcp = (address, options) => connect(address, options);
 
@@ -25,6 +31,17 @@ const handleApiRequest = createThyreosRelayHandler({
 function sessionIdleTimeoutMs(env) {
   const n = Number(env?.SESSION_IDLE_TIMEOUT_MS);
   return Number.isFinite(n) && n > 0 ? n : DEFAULT_SESSION_IDLE_TIMEOUT_MS;
+}
+
+function withActorPolicy(response, policy) {
+  const headers = new Headers(response.headers);
+  headers.set("X-AgentBV-Actor-Policy", policy);
+  headers.set("X-AgentBV-Human-Tester-Policy", HUMAN_TESTER_POLICY);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 export class ThyreosNodeSession extends DurableObject {
@@ -104,10 +121,31 @@ export default {
       const id = env.THYREOS_NODE_SESSION.newUniqueId();
       return env.THYREOS_NODE_SESSION.get(id).fetch(request);
     }
+    if (pathname === "/api/agentbv/gate/verify") {
+      const limited = await handleApiRequest.enforceRateLimit(request, env, "agentbv-gate");
+      if (limited) return withActorPolicy(limited, "registered-bot-required");
+      if (request.method.toUpperCase() !== "POST") {
+        return withSecurityHeaders(
+          withActorPolicy(
+            new Response(JSON.stringify({ ok: false, error: "Method not allowed." }), {
+              status: 405,
+              headers: { "content-type": "application/json; charset=utf-8" },
+            }),
+            "registered-bot-required",
+          ),
+          { isApi: true },
+        );
+      }
+      const gate = await handleAgentBvGateVerify(request, env, {
+        fetchImpl: globalThis.fetch.bind(globalThis),
+      });
+      return withSecurityHeaders(gate, { isApi: true });
+    }
     if (pathname === "/api" || pathname.startsWith("/api/")) {
-      return handleApiRequest(request, env);
+      const resp = await handleApiRequest(request, env);
+      return withActorPolicy(resp, "human-tester-unauthenticated");
     }
     const resp = await env.ASSETS.fetch(request);
-    return withSecurityHeaders(resp, { isApi: false });
+    return withActorPolicy(withSecurityHeaders(resp, { isApi: false }), "human-tester-unauthenticated");
   },
 };

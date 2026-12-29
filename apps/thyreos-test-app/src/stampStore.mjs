@@ -1,0 +1,302 @@
+/**
+ * Durable Agent BV stamp store.
+ * File, snapshot, and Cloudflare KV backends share one JSON record format.
+ * Verify-only: secret key fields are refused on every load and write.
+ */
+
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { bytesToHex, hexToBytes } from "../shared/thyreos-client/wallet.mjs";
+import { assertVerifyOnly } from "./botIdentity.mjs";
+
+export const STAMP_STORE_VERSION = 1;
+export const KV_STORE_KEY = "agentbv-stamp-store";
+
+function emptyState() {
+  return { version: STAMP_STORE_VERSION, records: {} };
+}
+
+function normalizeFingerprintHex(value) {
+  if (value instanceof Uint8Array) {
+    if (value.length !== 32) {
+      throw Object.assign(new Error("Fingerprint must be 32 bytes."), { code: "bad_fingerprint" });
+    }
+    return bytesToHex(value);
+  }
+  const hex = String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^0x/, "");
+  if (hex.length !== 64 || /[^0-9a-f]/.test(hex)) {
+    throw Object.assign(new Error("Fingerprint must be 64 hex characters."), { code: "bad_fingerprint" });
+  }
+  return hex;
+}
+
+function normalizeAddressHex(value) {
+  const hex = String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^0x/, "");
+  if (hex.length !== 64 || /[^0-9a-f]/.test(hex)) {
+    throw Object.assign(new Error("Bot address must be 64 hex characters."), { code: "bad_bot_address" });
+  }
+  return hex;
+}
+
+function clone(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function parseState(raw) {
+  if (raw == null || raw === "") return emptyState();
+  const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  assertVerifyOnly(parsed);
+  if (Array.isArray(parsed)) {
+    const state = emptyState();
+    for (const record of parsed) {
+      const normalized = normalizeRecord(record);
+      state.records[normalized.fingerprintHash] = normalized;
+    }
+    return state;
+  }
+  if (parsed && typeof parsed === "object" && parsed.records && typeof parsed.records === "object") {
+    const state = emptyState();
+    const entries = Array.isArray(parsed.records)
+      ? parsed.records.map((record) => [record.fingerprintHash, record])
+      : Object.entries(parsed.records);
+    for (const [, record] of entries) {
+      const normalized = normalizeRecord(record);
+      state.records[normalized.fingerprintHash] = normalized;
+    }
+    return state;
+  }
+  throw Object.assign(new Error("Stamp store JSON is not a recognized snapshot."), { code: "bad_store" });
+}
+
+function stampToJson(stamp) {
+  if (!stamp || typeof stamp !== "object") return stamp;
+  const erc = stamp.erc8004;
+  return {
+    thyreosChainId: hexField(stamp.thyreosChainId ?? stamp.thyreos_chain_id, 32),
+    sourceChainId: Number(stamp.sourceChainId ?? stamp.source_chain_id),
+    fingerprintHash: hexField(stamp.fingerprintHash ?? stamp.fingerprint_hash ?? stamp.fingerprint, 32),
+    botId: stamp.botId ?? stamp.bot_id,
+    scoringMode: stamp.scoringMode ?? stamp.scoring_mode ?? 1,
+    attestationGrade: stamp.attestationGrade ?? stamp.attestation_grade ?? 1,
+    denied: stamp.denied,
+    issuedAt: Number(stamp.issuedAt ?? stamp.issued_at),
+    expiresAt: Number(stamp.expiresAt ?? stamp.expires_at),
+    sequence: Number(stamp.sequence),
+    allowlistEpoch: Number(stamp.allowlistEpoch ?? stamp.allowlist_epoch),
+    attestor: hexField(stamp.attestor, 32),
+    erc8004: erc
+      ? {
+          agentId: Number(erc.agentId ?? erc.agent_id),
+          registry: hexField(erc.registry, 20),
+        }
+      : null,
+  };
+}
+
+function hexField(value, length) {
+  if (value instanceof Uint8Array) {
+    if (length != null && value.length !== length) {
+      throw Object.assign(new Error("Hex field has the wrong length."), { code: "bad_record" });
+    }
+    return bytesToHex(value);
+  }
+  const hex = String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^0x/, "");
+  if (!hex || hex.length % 2 !== 0 || /[^0-9a-f]/.test(hex)) {
+    throw Object.assign(new Error("Hex field is invalid."), { code: "bad_record" });
+  }
+  if (length != null && hex.length !== length * 2) {
+    throw Object.assign(new Error("Hex field has the wrong length."), { code: "bad_record" });
+  }
+  return hex;
+}
+
+function normalizeRecord(record) {
+  if (!record || typeof record !== "object") {
+    throw Object.assign(new Error("Stamp record must be an object."), { code: "bad_record" });
+  }
+  assertVerifyOnly(record);
+  const fingerprintHash = normalizeFingerprintHex(record.fingerprintHash ?? record.fingerprint);
+  const identityPreimage = record.identityPreimage || {};
+  assertVerifyOnly(identityPreimage);
+  const botAddress = identityPreimage.botAddress
+    ? normalizeAddressHex(identityPreimage.botAddress)
+    : record.botAddress
+      ? normalizeAddressHex(record.botAddress)
+      : null;
+  return {
+    botId: record.botId,
+    botAddress,
+    fingerprintHash,
+    identityPreimage: {
+      botAddress: identityPreimage.botAddress
+        ? normalizeAddressHex(identityPreimage.botAddress)
+        : botAddress,
+      erc8004AgentId: String(identityPreimage.erc8004AgentId ?? ""),
+      erc8004Registry: identityPreimage.erc8004Registry
+        ? hexField(identityPreimage.erc8004Registry, 20)
+        : undefined,
+      profileId: identityPreimage.profileId ?? record.botId,
+      sourceChainId: Number(identityPreimage.sourceChainId ?? 84532),
+    },
+    stamp: stampToJson(record.stamp),
+    bodyHex: hexField(record.bodyHex),
+    commitmentHex: record.commitmentHex ? hexField(record.commitmentHex, 32) : null,
+    attestorVerifyingKeyHex: record.attestorVerifyingKeyHex
+      ? hexField(record.attestorVerifyingKeyHex, 2592)
+      : null,
+    signatureHex: record.signatureHex ? hexField(record.signatureHex, 4627) : null,
+    txHash: record.txHash ? hexField(record.txHash, 32) : null,
+    blockHeight: record.blockHeight ?? null,
+    anchoredAt: record.anchoredAt ?? null,
+    priorSequence: record.priorSequence ?? null,
+    history: Array.isArray(record.history) ? record.history : [],
+  };
+}
+
+function loadResult(record) {
+  if (!record) return null;
+  return {
+    body: hexToBytes(record.bodyHex),
+    bodyHex: record.bodyHex,
+    priorSequence: record.priorSequence ?? null,
+    txHash: record.txHash ?? null,
+    commitmentHex: record.commitmentHex ?? null,
+    record: clone(record),
+  };
+}
+
+function createMemoryBackend(initial) {
+  let state = parseState(initial);
+  return {
+    async read() {
+      assertVerifyOnly(state);
+      return clone(state);
+    },
+    async write(next) {
+      assertVerifyOnly(next);
+      state = parseState(next);
+    },
+  };
+}
+
+function wrapStore(backend) {
+  async function readState() {
+    const state = await backend.read();
+    assertVerifyOnly(state);
+    return parseState(state);
+  }
+
+  async function writeState(state) {
+    assertVerifyOnly(state);
+    await backend.write(state);
+  }
+
+  function indexRecord(state, record) {
+    state.records[record.fingerprintHash] = record;
+  }
+
+  return {
+    async loadStamp(fingerprintHex) {
+      const state = await readState();
+      const key = normalizeFingerprintHex(fingerprintHex);
+      const record = state.records[key] || null;
+      if (record) assertVerifyOnly(record);
+      return loadResult(record);
+    },
+    async loadStampByBotId(botId) {
+      const state = await readState();
+      const record = Object.values(state.records).find((item) => item.botId === botId) || null;
+      if (record) assertVerifyOnly(record);
+      return loadResult(record);
+    },
+    async loadStampByBotAddress(botAddressHex) {
+      const state = await readState();
+      const address = normalizeAddressHex(botAddressHex);
+      const record =
+        Object.values(state.records).find(
+          (item) => item.botAddress === address || item.identityPreimage?.botAddress === address,
+        ) || null;
+      if (record) assertVerifyOnly(record);
+      return loadResult(record);
+    },
+    async putRecord(record) {
+      assertVerifyOnly(record);
+      const normalized = normalizeRecord(record);
+      const state = await readState();
+      const previous = state.records[normalized.fingerprintHash];
+      if (previous && (!normalized.history || normalized.history.length === 0) && previous.history) {
+        normalized.history = previous.history;
+      }
+      indexRecord(state, normalized);
+      await writeState(state);
+      return clone(normalized);
+    },
+    async listRecords() {
+      const state = await readState();
+      return Object.values(state.records).map((record) => {
+        assertVerifyOnly(record);
+        return clone(record);
+      });
+    },
+    async snapshot() {
+      return readState();
+    },
+  };
+}
+
+export function createSnapshotStampStore(recordsOrJson) {
+  return wrapStore(createMemoryBackend(recordsOrJson ?? emptyState()));
+}
+
+export function createKvStampStore(kvNamespace) {
+  if (!kvNamespace || typeof kvNamespace.get !== "function" || typeof kvNamespace.put !== "function") {
+    throw Object.assign(new Error("A Cloudflare KV namespace with get and put is required."), {
+      code: "bad_kv",
+    });
+  }
+  const backend = {
+    async read() {
+      const raw = await kvNamespace.get(KV_STORE_KEY);
+      return parseState(raw);
+    },
+    async write(state) {
+      assertVerifyOnly(state);
+      await kvNamespace.put(KV_STORE_KEY, JSON.stringify(state));
+    },
+  };
+  return wrapStore(backend);
+}
+
+export function createFileStampStore(filePath) {
+  if (!filePath || typeof filePath !== "string") {
+    throw Object.assign(new Error("A stamp store file path is required."), { code: "bad_store_path" });
+  }
+  const backend = {
+    async read() {
+      try {
+        const raw = await readFile(filePath, "utf8");
+        return parseState(raw);
+      } catch (err) {
+        if (err && err.code === "ENOENT") return emptyState();
+        throw err;
+      }
+    },
+    async write(state) {
+      assertVerifyOnly(state);
+      await mkdir(dirname(filePath), { recursive: true });
+      const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+      await writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+      await rename(tmp, filePath);
+    },
+  };
+  return wrapStore(backend);
+}
