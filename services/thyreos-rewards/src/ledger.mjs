@@ -459,6 +459,7 @@ export class RewardsService {
               r.reservedAmount = "0";
               r.reservedMaxFee = "0";
             }
+            if (r) this._rebindUniquenessIndexes(state, r.actionId);
           }
           reconciledPaid += 1;
           this._audit(state, "system", "payout_batch_paid", {
@@ -661,19 +662,32 @@ export class RewardsService {
     return reward.rewardId !== excludeRewardId && this._countsTowardLimit(reward);
   }
 
+  _actionStillCounts(state, action, excludeRewardId = null) {
+    return Boolean(
+      action &&
+        action.rewardIds.some((rid) => {
+          const r = state.rewards[rid];
+          return r && this._otherCountsTowardLimit(r, excludeRewardId);
+        }),
+    );
+  }
+
   _assertUnderlyingUnique(state, underlyingKey, excludeRewardId = null) {
-    const existingUnderlying = state.underlyingKeys[underlyingKey];
-    if (!existingUnderlying) return;
-    const prevAct = state.actions[existingUnderlying];
-    const stillBlocks =
-      prevAct &&
-      prevAct.rewardIds.some((rid) => {
-        const r = state.rewards[rid];
-        return r && this._otherCountsTowardLimit(r, excludeRewardId);
-      });
-    if (stillBlocks) {
-      throw new ApiError(409, "duplicate_action", "This underlying action is already registered or rewarded.");
+    // Consult live actions, not only the index. A later registration can overwrite
+    // underlyingKeys, and restoring an earlier action must still block duplicates.
+    for (const prevAct of Object.values(state.actions)) {
+      if (prevAct.underlyingKey !== underlyingKey) continue;
+      if (this._actionStillCounts(state, prevAct, excludeRewardId)) {
+        throw new ApiError(409, "duplicate_action", "This underlying action is already registered or rewarded.");
+      }
     }
+  }
+
+  _rebindUniquenessIndexes(state, actionId) {
+    const action = state.actions[actionId];
+    if (!action) return;
+    if (action.underlyingKey) state.underlyingKeys[action.underlyingKey] = action.actionId;
+    if (action.tx) state.txToAction[`${PINNED_CHAIN_ID}:${action.tx}`] = action.actionId;
   }
 
   _assertFirstTimeUnique(state, builder, app, excludeRewardId = null) {
@@ -1925,6 +1939,12 @@ export class RewardsService {
       if (existingTxAction && existingTxAction !== actionId) {
         throw new ApiError(409, "duplicate_action", "This transaction hash is already registered to another action.");
       }
+      const liveTxOwner = Object.values(state.actions).find(
+        (other) => other.actionId !== actionId && other.tx === tx,
+      );
+      if (liveTxOwner) {
+        throw new ApiError(409, "duplicate_action", "This transaction hash is already registered to another action.");
+      }
 
       if (app === "migration" && body.sourceTx !== undefined && body.sourceTx !== null) {
         action.details.sourceTx = body.sourceTx;
@@ -2973,6 +2993,7 @@ export class RewardsService {
             reward.payoutBatchId = null;
             reward.payoutTx = null;
           }
+          if (reward) this._rebindUniquenessIndexes(state, reward.actionId);
         }
         this._audit(state, `operator:${operatorId}`, "payout_batch_released", {
           batchId,
@@ -3159,6 +3180,7 @@ export class RewardsService {
         reward.appeal.decision = "upheld";
         reward.status = REWARD_RULES[reward.rule].kind === "milestone" ? "review" : "pending";
         reward.reason = "appeal_upheld";
+        this._rebindUniquenessIndexes(state, reward.actionId);
       } else if (body.decision === "approve") {
         if (reward.status !== "review") {
           throw new ApiError(409, "invalid_state", "Only rewards in review can be approved.");

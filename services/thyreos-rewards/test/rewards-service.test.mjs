@@ -2491,3 +2491,185 @@ test("write-ahead payout record survives a later failure in the same tick", asyn
   assert.ok(batch, "write-ahead paying batch should remain");
   assert.equal(after.rewards[routine.rewardId].status, "paying");
 });
+
+function agentDetails(tag) {
+  return {
+    botId: tag,
+    projectFingerprint: "91".repeat(32),
+    projectDescription: "Underlying uniqueness",
+    revisionHash: "92".repeat(32),
+    changeDescription: "revision",
+    sample: false,
+    sourceChainId: 84532,
+    reusedProject: null,
+  };
+}
+
+async function registerUnderlying(h, session, payout, projectId, tag) {
+  return h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: payout.address,
+      projectId,
+      details: agentDetails(tag),
+    },
+  });
+}
+
+test("restored appeal keeps the underlying action unique after a replacement expires or is rejected", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const { payout, session } = await h.provisionAndSignIn("agent-bv");
+  const a = await registerUnderlying(h, session, payout, "proj-abc", "abc");
+  assert.equal(a.status, 201, JSON.stringify(a.body));
+  const rewardA = a.body.rewards[0].rewardId;
+  const cancel = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/reviews/${rewardA}`,
+    body: { decision: "cancel_abuse" },
+  });
+  assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
+  const appeal = await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${a.body.actionId}/appeal`,
+    session,
+    body: { rewardId: rewardA, reason: "not abuse" },
+  });
+  assert.equal(appeal.status, 202, JSON.stringify(appeal.body));
+
+  const b = await registerUnderlying(h, session, payout, "proj-abc", "abc");
+  assert.equal(b.status, 201, JSON.stringify(b.body));
+  const rewardB = b.body.rewards[0].rewardId;
+  const rejectB = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/reviews/${rewardB}`,
+    body: { decision: "reject", reason: "replacement rejected" },
+  });
+  assert.equal(rejectB.status, 200, JSON.stringify(rejectB.body));
+
+  const uphold = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/reviews/${rewardA}`,
+    body: { decision: "uphold_appeal" },
+  });
+  assert.equal(uphold.status, 200, JSON.stringify(uphold.body));
+  const restored = await h.service._loadState();
+  const key = restored.actions[a.body.actionId].underlyingKey;
+  assert.equal(restored.underlyingKeys[key], a.body.actionId);
+
+  const c = await registerUnderlying(h, session, payout, "proj-abc", "abc");
+  assert.equal(c.status, 409, JSON.stringify(c.body));
+  assert.ok(["duplicate_action", "first_action_in_progress"].includes(c.body.error?.code || c.body.code), JSON.stringify(c.body));
+
+  const stale = await h.service._loadState();
+  stale.underlyingKeys[key] = b.body.actionId;
+  await h.service._saveState(stale);
+  const cAgain = await registerUnderlying(h, session, payout, "proj-abc", "abc");
+  assert.equal(cAgain.status, 409, JSON.stringify(cAgain.body));
+  const counted = Object.values((await h.service._loadState()).rewards).filter((r) => r.projectId === "proj-abc" && h.service._countsTowardLimit(r));
+  assert.equal(counted.length, 1);
+});
+
+test("a landed payout rebinds uniqueness indexes to the paid action", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-landed-index");
+  h.setFailNextBroadcastUncertain(true);
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  const action = state.actions[routine.reg.body.actionId];
+  state.underlyingKeys[action.underlyingKey] = "act_stale";
+  if (action.tx) state.txToAction[`${PINNED_CHAIN_ID}:${action.tx}`] = "act_stale";
+  await h.service._saveState(state);
+  h.chain.putTx(batch.tx, {
+    included: true,
+    failed: false,
+    finality: "NODE-CLAIMED FINAL",
+    confirmations: 4,
+  });
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const after = await h.service._loadState();
+  assert.equal(after.rewards[routine.rewardId].status, "paid");
+  assert.equal(after.underlyingKeys[action.underlyingKey], action.actionId);
+  assert.equal(after.txToAction[`${PINNED_CHAIN_ID}:${action.tx}`], action.actionId);
+});
+
+test("releasing a stalled batch rebinds uniqueness indexes to the restored action", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-release-index");
+  h.setFailNextBroadcastUncertain(true);
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  const action = state.actions[routine.reg.body.actionId];
+  state.underlyingKeys[action.underlyingKey] = "act_stale";
+  await h.service._saveState(state);
+  h.chain.setNonce(h.signer.address, batch.nonce + 1);
+  const released = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/batches/${batch.batchId}/recover`,
+    body: { mode: "release", reason: "nonce consumed by another tx" },
+  });
+  assert.equal(released.status, 200, JSON.stringify(released.body));
+  const after = await h.service._loadState();
+  assert.equal(after.rewards[routine.rewardId].status, "approved");
+  assert.equal(after.underlyingKeys[action.underlyingKey], action.actionId);
+});
+
+test("restored repeat reward blocks the same underlying action with duplicate_action", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const { payout, session } = await h.provisionAndSignIn("agent-bv");
+  const first = await registerUnderlying(h, session, payout, "proj-first-paid", "first");
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  const state = await h.service._loadState();
+  for (const reward of Object.values(state.rewards)) {
+    if (reward.actionId === first.body.actionId) {
+      reward.status = "paid";
+      reward.reservedAmount = "0";
+      reward.reservedMaxFee = "0";
+    }
+  }
+  await h.service._saveState(state);
+
+  const a = await registerUnderlying(h, session, payout, "proj-repeat-abc", "repeat");
+  assert.equal(a.status, 201, JSON.stringify(a.body));
+  assert.equal(a.body.rewards[0].rule, "A2", JSON.stringify(a.body.rewards));
+  const rewardA = a.body.rewards[0].rewardId;
+  assert.equal((await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/reviews/${rewardA}`,
+    body: { decision: "cancel_abuse" },
+  })).status, 200);
+  assert.equal((await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${a.body.actionId}/appeal`,
+    session,
+    body: { rewardId: rewardA, reason: "not abuse" },
+  })).status, 202);
+
+  const b = await registerUnderlying(h, session, payout, "proj-repeat-abc", "repeat");
+  assert.equal(b.status, 201, JSON.stringify(b.body));
+  assert.equal((await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/reviews/${b.body.rewards[0].rewardId}`,
+    body: { decision: "reject", reason: "replacement rejected" },
+  })).status, 200);
+
+  const uphold = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/reviews/${rewardA}`,
+    body: { decision: "uphold_appeal" },
+  });
+  assert.equal(uphold.status, 200, JSON.stringify(uphold.body));
+  const c = await registerUnderlying(h, session, payout, "proj-repeat-abc", "repeat");
+  assert.equal(c.status, 409, JSON.stringify(c.body));
+  assert.equal(c.body.error?.code || c.body.code, "duplicate_action");
+});
