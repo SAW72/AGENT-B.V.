@@ -30,7 +30,9 @@
   //   REWARDS_APP_SECRET_POS
   //   REWARDS_APP_SECRET_MIGRATION
   //   REWARDS_OPERATOR_SECRET
-  //   THYREOS_PAYOUT_SIGNER_PUBLIC_KEY_HEX
-  //   THYREOS_PAYOUT_SIGNER_SECRET_KEY_HEX
+  //   THYREOS_PAYOUT_SIGNER_SEED_HEX (32-byte seed, 64 hex chars; keypair is derived with ml_dsa87.keygen)
+  //   THYREOS_PAYOUT_EXPECTED_ADDRESS (optional 64-hex pin; startup fails if the derived address differs)
+  // Do not store expanded ML-DSA-87 public or secret keys as Worker secrets. Those hex values
+  // are 5184 and 9792 characters, above the 5 KB Worker secret limit.
   // Do not auto-deploy. Testnet only.
 }

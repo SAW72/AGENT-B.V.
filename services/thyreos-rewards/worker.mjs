@@ -10,7 +10,7 @@ import { createThyreosChainClient } from "./src/chainClient.mjs";
 import { BATCH_INTERVAL_MS, PINNED_CHAIN_ID, PINNED_NETWORK_ID } from "./src/constants.mjs";
 import { createRewardsHttpHandler } from "./src/http.mjs";
 import { RewardsService } from "./src/ledger.mjs";
-import { createTestnetSigner } from "./src/signer.mjs";
+import { createTestnetSignerFromSeed } from "./src/signer.mjs";
 import { DurableObjectStorageAdapter } from "./src/storage.mjs";
 
 function buildServiceFromEnv(storage, env) {
@@ -18,10 +18,10 @@ function buildServiceFromEnv(storage, env) {
     fetchImpl: globalThis.fetch.bind(globalThis),
   });
   let signer = null;
-  if (env.THYREOS_PAYOUT_SIGNER_PUBLIC_KEY_HEX && env.THYREOS_PAYOUT_SIGNER_SECRET_KEY_HEX) {
-    signer = createTestnetSigner({
-      publicKey: env.THYREOS_PAYOUT_SIGNER_PUBLIC_KEY_HEX,
-      secretKey: env.THYREOS_PAYOUT_SIGNER_SECRET_KEY_HEX,
+  if (env.THYREOS_PAYOUT_SIGNER_SEED_HEX) {
+    signer = createTestnetSignerFromSeed({
+      seed: env.THYREOS_PAYOUT_SIGNER_SEED_HEX,
+      expectedAddress: env.THYREOS_PAYOUT_EXPECTED_ADDRESS || null,
       networkId: PINNED_NETWORK_ID,
       chainId: PINNED_CHAIN_ID,
     });

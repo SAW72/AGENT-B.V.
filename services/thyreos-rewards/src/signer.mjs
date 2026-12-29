@@ -11,6 +11,7 @@
  * No keys live in this repo. Keys are never logged or serialized.
  */
 
+import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import {
   HANDSHAKE_CONTEXT,
   HANDSHAKE_MESSAGE_LEN,
@@ -176,4 +177,42 @@ export function createDisabledLiveBroadcaster() {
       );
     },
   });
+}
+
+
+const SEED_LEN = 32;
+
+/**
+ * Derive the ML-DSA-87 payout keypair from a 32-byte seed.
+ * A hex seed is 64 characters, which fits the Cloudflare Worker secret limit of 5 KB.
+ * The expanded public key (5184 hex chars) and secret key (9792 hex chars) do not.
+ */
+export function createTestnetSignerFromSeed({
+  seed,
+  expectedAddress = null,
+  networkId = PINNED_NETWORK_ID,
+  chainId = PINNED_CHAIN_ID,
+}) {
+  const seedBytes = seed instanceof Uint8Array ? new Uint8Array(seed) : hexToBytes(seed);
+  if (!seedBytes || seedBytes.length !== SEED_LEN) {
+    throw Object.assign(new Error('Payout signer seed must be exactly 32 bytes.'), {
+      code: 'invalid_signer_seed',
+    });
+  }
+  const keys = ml_dsa87.keygen(seedBytes);
+  const signer = createTestnetSigner({
+    publicKey: keys.publicKey,
+    secretKey: keys.secretKey,
+    networkId,
+    chainId,
+  });
+  if (expectedAddress) {
+    const pinned = normalizeHex(expectedAddress, THYREOS_ADDRESS_LEN);
+    if (!pinned || pinned !== signer.address) {
+      throw Object.assign(new Error('Derived payout address does not match the pinned expected address.'), {
+        code: 'signer_address_mismatch',
+      });
+    }
+  }
+  return signer;
 }

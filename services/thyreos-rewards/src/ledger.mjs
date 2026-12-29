@@ -16,6 +16,7 @@ import {
   CLIENT_ID_RE,
   DISCLAIMER,
   MILESTONE_MIN_CONFIRMATIONS,
+  NONCE_RETENTION_MS,
   OUTSTANDING_REWARD_STATUSES,
   PINNED_CHAIN_ID,
   PINNED_NETWORK_ID,
@@ -44,7 +45,34 @@ import {
   verifyMlDsa87,
 } from "./crypto.mjs";
 
-const STATE_KEY = "rewards_ledger_state_v1";
+const LEGACY_STATE_KEY = "rewards_ledger_state_v1";
+const RECORD_PREFIX = "rewards:v2:";
+const META_KEY = "rewards:v2:meta";
+
+const MAP_COLLECTIONS = [
+  "builders",
+  "walletToBuilder",
+  "agents",
+  "challenges",
+  "sessions",
+  "actions",
+  "rewards",
+  "txToAction",
+  "underlyingKeys",
+  "attestations",
+  "denylist",
+  "payoutBatches",
+  "usedNonces",
+  "idempotency",
+];
+
+function recordKey(collection, id) {
+  return RECORD_PREFIX + collection + ":" + encodeURIComponent(id);
+}
+
+function decodeRecordId(encoded) {
+  return decodeURIComponent(encoded);
+}
 
 export class ApiError extends Error {
   constructor(status, code, message, { retryable = false, details = undefined } = {}) {
@@ -200,8 +228,10 @@ export class RewardsService {
   async _loadState() {
     if (this._state) return this._state;
     try {
-      const saved = await this.storage.get(STATE_KEY);
-      this._state = saved ? saved : defaultState();
+      const loaded = await this._readPersistedState();
+      this._state = loaded.state;
+      this._persisted = loaded.persisted;
+      this._legacyPresent = loaded.legacyPresent;
       if (!this._state.pool.reserveAddress && this.poolAddresses.reserveAddress) {
         this._state.pool.reserveAddress = normalizeHex(this.poolAddresses.reserveAddress, 32);
       }
@@ -209,16 +239,143 @@ export class RewardsService {
         this._state.pool.payoutWalletAddress = normalizeHex(this.poolAddresses.payoutWalletAddress, 32);
       }
       return this._state;
-    } catch {
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
       throw new ApiError(503, "service_paused", "Durable ledger storage is unavailable or corrupted.", {
         retryable: false,
       });
     }
   }
 
+  async _readPersistedState() {
+    if (typeof this.storage.list !== "function") {
+      const saved = await this.storage.get(LEGACY_STATE_KEY);
+      return {
+        state: saved ? saved : defaultState(),
+        persisted: new Map(),
+        legacyPresent: Boolean(saved),
+      };
+    }
+    const records = await this.storage.list(RECORD_PREFIX);
+    const meta = records[META_KEY];
+    if (meta) {
+      const state = defaultState();
+      Object.assign(state, meta);
+      for (const name of MAP_COLLECTIONS) state[name] = {};
+      for (const [key, value] of Object.entries(records)) {
+        if (key === META_KEY) continue;
+        const rest = key.slice(RECORD_PREFIX.length);
+        const splitAt = rest.indexOf(":");
+        if (splitAt < 0) continue;
+        const collection = rest.slice(0, splitAt);
+        if (!MAP_COLLECTIONS.includes(collection)) continue;
+        const id = decodeRecordId(rest.slice(splitAt + 1));
+        state[collection][id] = value;
+      }
+      const persisted = new Map();
+      for (const [key, value] of Object.entries(records)) persisted.set(key, JSON.stringify(value));
+      const legacy = await this.storage.get(LEGACY_STATE_KEY);
+      return { state, persisted, legacyPresent: legacy !== undefined };
+    }
+    const legacy = await this.storage.get(LEGACY_STATE_KEY);
+    if (legacy) {
+      return { state: legacy, persisted: new Map(), legacyPresent: true };
+    }
+    if (Object.keys(records).length > 0) {
+      throw new ApiError(503, "service_paused", "Durable ledger storage is unavailable or corrupted.", {
+        retryable: false,
+      });
+    }
+    return { state: defaultState(), persisted: new Map(), legacyPresent: false };
+  }
+
+  _pruneEphemeral(state) {
+    const nowMs = this.now();
+    for (const [id, challenge] of Object.entries(state.challenges || {})) {
+      if (challenge.expiresAtMs != null && challenge.expiresAtMs <= nowMs) {
+        delete state.challenges[id];
+      } else if (challenge.targetPublicKey) {
+        delete challenge.targetPublicKey;
+      }
+    }
+    for (const [token, session] of Object.entries(state.sessions || {})) {
+      if (session.expiresAtMs != null && session.expiresAtMs <= nowMs) {
+        delete state.sessions[token];
+      }
+    }
+    for (const [nonceKey, seenAt] of Object.entries(state.usedNonces || {})) {
+      if (typeof seenAt === "number" && nowMs - seenAt > NONCE_RETENTION_MS) {
+        delete state.usedNonces[nonceKey];
+      }
+    }
+    // Idempotency records stay for the whole open season (API contract).
+    // After the season is closed, records created before the close are expired.
+    if (state.season?.status === "closed" && state.season.closedAt) {
+      const closedAtMs = Date.parse(state.season.closedAt);
+      if (Number.isFinite(closedAtMs)) {
+        for (const [key, record] of Object.entries(state.idempotency || {})) {
+          const createdAtMs = record?.createdAt ? Date.parse(record.createdAt) : NaN;
+          if (Number.isFinite(createdAtMs) && createdAtMs <= closedAtMs) {
+            delete state.idempotency[key];
+          }
+        }
+      }
+    }
+    for (const agent of Object.values(state.agents || {})) {
+      if (agent && agent.publicKeyHex) delete agent.publicKeyHex;
+    }
+  }
+
+  _flattenState(state) {
+    const meta = {};
+    for (const [key, value] of Object.entries(state)) {
+      if (MAP_COLLECTIONS.includes(key)) continue;
+      meta[key] = value;
+    }
+    meta.storageLayout = "split-v1";
+    const flat = new Map();
+    flat.set(META_KEY, meta);
+    for (const collection of MAP_COLLECTIONS) {
+      const bucket = state[collection] || {};
+      for (const [id, value] of Object.entries(bucket)) {
+        flat.set(recordKey(collection, id), value);
+      }
+    }
+    return flat;
+  }
+
   async _saveState(state) {
+    this._pruneEphemeral(state);
     this._state = state;
-    await this.storage.put(STATE_KEY, state);
+    if (typeof this.storage.list !== "function" || typeof this.storage.commit !== "function") {
+      await this.storage.put(LEGACY_STATE_KEY, state);
+      return;
+    }
+    const flat = this._flattenState(state);
+    const previous = this._persisted instanceof Map ? this._persisted : new Map();
+    const puts = {};
+    const deletes = [];
+    for (const [key, value] of flat.entries()) {
+      const encoded = JSON.stringify(value);
+      if (previous.get(key) !== encoded) puts[key] = value;
+    }
+    for (const key of previous.keys()) {
+      if (!flat.has(key)) deletes.push(key);
+    }
+    if (this._legacyPresent) deletes.push(LEGACY_STATE_KEY);
+    if (Object.keys(puts).length > 0 || deletes.length > 0) {
+      try {
+        await this.storage.commit({ puts, deletes });
+      } catch (err) {
+        this._state = null;
+        this._persisted = null;
+        throw err;
+      }
+    }
+    const next = new Map();
+    for (const [key, value] of flat.entries()) next.set(key, JSON.stringify(value));
+    this._persisted = next;
+    this._legacyPresent = false;
   }
 
   _audit(state, actor, action, details = {}) {
@@ -774,7 +931,6 @@ export class RewardsService {
         app,
         builderId: builder.builderId,
         payoutWallet: builder.payoutWallet,
-        targetPublicKey: pkHex,
         targetAddress,
         message,
         expiresAtMs,
@@ -900,7 +1056,6 @@ export class RewardsService {
         agentId,
         builderId: builder.builderId,
         agentAddress: ch.targetAddress,
-        publicKeyHex: ch.targetPublicKey,
         createdAt: new Date(nowMs).toISOString(),
       };
       builder.agents.push(agentId);
@@ -1427,7 +1582,7 @@ export class RewardsService {
         throw new ApiError(
           503,
           "pool_insufficient",
-          "The 30% non-Agent-BV manual reward allocation cannot cover this reservation.",
+          "The 30% manual reward allocation for apps other than Agent BV cannot cover this reservation.",
           { retryable: false, details: { bucket: "other30" } },
         );
       }
