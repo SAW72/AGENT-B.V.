@@ -53,6 +53,19 @@ Other Thyreos testnet browser apps can reuse `shared/thyreos-client/` unchanged.
 - API responses send `Cache-Control: no-store` and the shared security headers, including Content-Security-Policy.
 - On chain, Thyreos stores a 32-byte `abv/stamp/v1` commitment as a zero-amount anchor. The stamp preimage stays off chain.
 
+## ERC-8004 link
+
+The stamp step has two optional fields for a Base Sepolia ERC-8004 agent:
+
+- **ERC-8004 agent id (optional)**: a non-negative integer that fits in 64 bits. Decimal is accepted. A `0x` hex value is also accepted.
+- **ERC-8004 registry address (optional, 20-byte 0x address)**: exactly 20 bytes of hex, with an optional `0x` prefix. The zero address is refused.
+
+Leave both fields empty to keep the current stamp with no link. Fill both fields to include the link in the encoded stamp body and in the 32-byte commitment. Filling only one field is an error.
+
+The receipt and a verified lookup show the stored link. Session lookup by Bot ID and fingerprint reuses the stored link. A pasted stamp preimage JSON can include an `erc8004` object with `agentId` and `registry`.
+
+This page never contacts Base Sepolia and never sends a Base Sepolia transaction. The Thyreos chain stores only the resulting commitment.
+
 ## Tests
 
 ```bash

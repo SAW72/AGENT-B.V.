@@ -71,6 +71,13 @@
         </select>
         <p id="chain-note" class="hint">Base Sepolia is the allowed test source chain.</p>
 
+        <label for="erc8004-agent-id">ERC-8004 agent id (optional)</label>
+        <input id="erc8004-agent-id" name="erc8004-agent-id" autocomplete="off" spellcheck="false" placeholder="1" />
+
+        <label for="erc8004-registry">ERC-8004 registry address (optional, 20-byte 0x address)</label>
+        <input id="erc8004-registry" name="erc8004-registry" autocomplete="off" spellcheck="false" placeholder="0x1111111111111111111111111111111111111111" />
+        <p class="hint">Leave both ERC-8004 fields empty to anchor a stamp with no link. Fill both to include a Base Sepolia ERC-8004 agent id and registry in the stamp commitment. This page does not send a Base Sepolia transaction.</p>
+
         <button type="button" id="anchor" class="primary" disabled>Anchor stamp on Thyreos</button>
         <p id="anchor-progress" class="hint" hidden></p>
       </section>
@@ -92,6 +99,7 @@
             <code id="receipt-commitment"></code>
             <button type="button" class="copy" data-copy="receipt-commitment">Copy</button>
           </div>
+          <p>ERC-8004 link: <strong id="receipt-erc8004">none</strong></p>
           <p>
             <a id="receipt-link" href="https://testnet.thyreos.dev" target="_blank" rel="noopener noreferrer">
               Open transaction on the testnet API

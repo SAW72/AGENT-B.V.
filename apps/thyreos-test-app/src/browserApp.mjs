@@ -14,6 +14,7 @@ import {
   createAgentBvSubmitGate,
   stampCommitmentHex,
   encodeStampBody,
+  parseOptionalErc8004Fields,
 } from "./agentBvStamp.mjs";
 
 const SESSION_KEY = "thyreos-abv-stamp-history";
@@ -41,6 +42,8 @@ const els = {
   fingerprint: document.getElementById("fingerprint"),
   fillSample: document.getElementById("fill-sample"),
   sourceChain: document.getElementById("source-chain"),
+  erc8004AgentId: document.getElementById("erc8004-agent-id"),
+  erc8004Registry: document.getElementById("erc8004-registry"),
   chainNote: document.getElementById("chain-note"),
   anchor: document.getElementById("anchor"),
   anchorProgress: document.getElementById("anchor-progress"),
@@ -51,6 +54,7 @@ const els = {
   receiptConfirmations: document.getElementById("receipt-confirmations"),
   receiptFinality: document.getElementById("receipt-finality"),
   receiptCommitment: document.getElementById("receipt-commitment"),
+  receiptErc8004: document.getElementById("receipt-erc8004"),
   receiptLink: document.getElementById("receipt-link"),
   sessionList: document.getElementById("session-list"),
   lookupTx: document.getElementById("lookup-tx"),
@@ -122,7 +126,7 @@ function friendlyError(err) {
     return "The network chain id did not match the pinned Thyreos testnet.";
   }
   if (err.code === "network_failure") {
-    return "The Thyreos testnet could not be reached. Check the network and retry.";
+    return "The testnet helper could not be reached. Is the local server running?";
   }
   if (typeof err.message === "string" && /JSON|Unexpected token|Expected property name/i.test(err.message)) {
     return "Stamp preimage is not valid JSON.";
@@ -294,7 +298,18 @@ function currentStampInput() {
     sequence: 1,
     allowlistEpoch: 1,
     denied: 0,
+    erc8004: parseOptionalErc8004Fields(els.erc8004AgentId.value, els.erc8004Registry.value),
   };
+}
+
+function formatErc8004Link(link) {
+  if (!link) return "none";
+  const agentId = link.agentId ?? link.agent_id;
+  const registry = String(link.registry || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^0x/, "");
+  return `agent id ${agentId}, registry 0x${registry}`;
 }
 
 async function onAnchor() {
@@ -346,8 +361,15 @@ async function onAnchor() {
     els.receiptConfirmations.textContent = String(finality.confirmations ?? tx.confirmations ?? "");
     els.receiptFinality.textContent = String(finality.label || tx.finality || tx.label || "");
     els.receiptCommitment.textContent = tx.commitment || built.commitmentHex;
+    const storedLink = built.stamp.erc8004
+      ? {
+          agentId: built.stamp.erc8004.agentId,
+          registry: bytesToHex(built.stamp.erc8004.registry),
+        }
+      : null;
+    els.receiptErc8004.textContent = formatErc8004Link(storedLink);
     els.receiptLink.href = `https://testnet.thyreos.dev/v1/tx/${receipt.tx}`;
-    state.lastReceipt = { tx: receipt.tx, commitment: built.commitmentHex };
+    state.lastReceipt = { tx: receipt.tx, commitment: built.commitmentHex, erc8004: storedLink };
     saveHistory({
       tx: receipt.tx,
       botId: els.botId.value,
@@ -363,6 +385,7 @@ async function onAnchor() {
         sequence: built.stamp.sequence,
         allowlistEpoch: built.stamp.allowlistEpoch,
         denied: built.stamp.denied,
+        erc8004: storedLink,
         thyreosChainId: PINNED_CHAIN_ID,
       },
     });
@@ -437,7 +460,16 @@ async function onLookup() {
     els.lookupResult.hidden = false;
     if (recomputed === onChain) {
       els.lookupResult.className = "lookup-result ok";
-      els.lookupResult.textContent = "Verified match: the recomputed Agent BV commitment equals the on-chain 32-byte value.";
+      const linkText = formatErc8004Link(
+        built.stamp.erc8004
+          ? {
+              agentId: built.stamp.erc8004.agentId,
+              registry: bytesToHex(built.stamp.erc8004.registry),
+            }
+          : null,
+      );
+      els.lookupResult.textContent =
+        `Verified match: the recomputed Agent BV commitment equals the on-chain 32-byte value. ERC-8004 link: ${linkText}.`;
     } else {
       els.lookupResult.className = "lookup-result bad";
       els.lookupResult.textContent = "Mismatch: the recomputed commitment does not equal the on-chain value.";

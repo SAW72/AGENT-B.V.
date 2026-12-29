@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -14,14 +15,16 @@ import {
 import { bytesToHex, hexToBytes } from "../shared/thyreos-client/wallet.mjs";
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const repoRoot = path.resolve(appRoot, "../..");
 const vendorRoot = path.join(appRoot, "vendor");
+const repoStampDir = path.join(repoRoot, "cross_chain");
 
-function python(script, payload) {
+function python(script, payload, pythonPath = vendorRoot) {
   const result = spawnSync("python3", ["-c", script], {
-    cwd: vendorRoot,
+    cwd: pythonPath,
     encoding: "utf8",
     input: payload ? JSON.stringify(payload) : "",
-    env: { ...process.env, PYTHONPATH: vendorRoot },
+    env: { ...process.env, PYTHONPATH: pythonPath },
   });
   if (result.status !== 0) {
     throw new Error(`python3 failed: ${result.stderr || result.stdout}`);
@@ -30,8 +33,12 @@ function python(script, payload) {
 }
 
 const PY_ENCODE = `
-import json, sys
+import hashlib, json, sys
 from stamp_v1 import Stamp, Erc8004Link, encode_stamp_body, thyreos_address, StampRejected, normalize_fingerprint
+
+def commitment_hex(body):
+    tag = b"abv/stamp/v1"
+    return hashlib.sha3_256(len(tag).to_bytes(2, "little") + tag + body).hexdigest()
 
 data = json.load(sys.stdin)
 vk = bytes.fromhex(data["vk"]) if data.get("vk") else None
@@ -65,7 +72,7 @@ stamp = Stamp(
 )
 try:
     body = encode_stamp_body(stamp)
-    print(json.dumps({"body": body.hex()}))
+    print(json.dumps({"body": body.hex(), "commitment": commitment_hex(body)}))
 except StampRejected as exc:
     print(json.dumps({"error": exc.code}))
 `;
@@ -134,9 +141,20 @@ describe("stamp parity with stamp_v1.py", () => {
       const py = JSON.parse(python(PY_ENCODE, vector));
       const body = encodeStampBody(jsStamp(vector));
       assert.equal(bytesToHex(body), py.body);
+      assert.equal(stampCommitmentHex(body), py.commitment);
       const decoded = decodeStampBody(body);
       assert.equal(decoded.botId, vector.bot_id);
-      assert.equal(stampCommitmentHex(body).length, 64);
+      if (vector.erc8004) {
+        assert.equal(decoded.erc8004.agentId, vector.erc8004.agent_id);
+        assert.equal(bytesToHex(decoded.erc8004.registry), vector.erc8004.registry);
+      } else {
+        assert.equal(decoded.erc8004, null);
+      }
+      if (existsSync(path.join(repoStampDir, "stamp_v1.py"))) {
+        const repo = JSON.parse(python(PY_ENCODE, vector, repoStampDir));
+        assert.equal(repo.body, py.body);
+        assert.equal(repo.commitment, py.commitment);
+      }
     });
   }
 
@@ -152,6 +170,8 @@ describe("stamp parity with stamp_v1.py", () => {
     ["bad_expiry", baseVector({ expires_at: 1700000000 })],
     ["mainnet_refused", baseVector({ source_chain_id: 1 })],
     ["mainnet_refused", baseVector({ source_chain_id: 8453 })],
+    ["bad_erc8004", baseVector({ erc8004: { agent_id: 1, registry: "00".repeat(20) } })],
+    ["bad_agent_id", baseVector({ erc8004: { agent_id: -1, registry: "44".repeat(20) } })],
   ];
 
   for (const [code, vector] of rejections) {

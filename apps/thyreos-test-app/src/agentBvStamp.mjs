@@ -38,6 +38,8 @@ const FRIENDLY = {
   bad_expiry: "Expiry must be strictly after the issue time.",
   bad_attestor: "Attestor must be a 32-byte Thyreos address that is not all zeros.",
   bad_erc8004: "ERC-8004 link needs an agent id and a 20-byte registry that is not all zeros.",
+  bad_erc8004_partial: "Fill both the ERC-8004 agent id and the registry address, or leave both empty.",
+  bad_registry: "ERC-8004 registry must be a 20-byte hex address that is not all zeros.",
   bad_source_chain_id: "Source chain id must be an unsigned 64-bit integer.",
   bad_issued_at: "Issue time must be an unsigned 64-bit integer.",
   bad_expires_at: "Expiry must be an unsigned 64-bit integer.",
@@ -151,6 +153,63 @@ function parseHexOrBytes(value, length, code) {
   reject(code);
 }
 
+const U64_MAX = 0xffffffffffffffffn;
+
+export function parseErc8004AgentId(value) {
+  if (typeof value === "boolean" || value === null || value === undefined) {
+    reject("bad_agent_id");
+  }
+  let n;
+  if (typeof value === "bigint") {
+    n = value;
+  } else if (typeof value === "number") {
+    if (!Number.isInteger(value)) reject("bad_agent_id");
+    n = BigInt(value);
+  } else if (typeof value === "string") {
+    const text = value.trim();
+    if (!text) reject("bad_agent_id");
+    if (/^0x[0-9a-fA-F]+$/.test(text)) {
+      n = BigInt(text);
+    } else if (/^[0-9]+$/.test(text)) {
+      n = BigInt(text);
+    } else {
+      reject("bad_agent_id");
+    }
+  } else {
+    reject("bad_agent_id");
+  }
+  if (n < 0n || n > U64_MAX) reject("bad_agent_id");
+  const asNumber = Number(n);
+  return Number.isSafeInteger(asNumber) ? asNumber : n;
+}
+
+export function parseErc8004Registry(value) {
+  const registry = parseHexOrBytes(value, 20, "bad_registry");
+  if (isZero(registry)) reject("bad_registry");
+  return registry;
+}
+
+export function normalizeErc8004Link(link) {
+  if (link == null) return null;
+  if (typeof link !== "object") reject("bad_erc8004");
+  return {
+    agentId: parseErc8004AgentId(link.agentId ?? link.agent_id),
+    registry: parseErc8004Registry(link.registry),
+  };
+}
+
+export function parseOptionalErc8004Fields(agentIdText, registryText) {
+  const agent = String(agentIdText ?? "").trim();
+  const registry = String(registryText ?? "").trim();
+  if (!agent && !registry) return null;
+  if (!agent || !registry) reject("bad_erc8004_partial");
+  const link = normalizeErc8004Link({ agentId: agent, registry });
+  return {
+    agentId: link.agentId,
+    registry: bytesToHex(link.registry),
+  };
+}
+
 export function encodeStampBody(stamp) {
   if (!stamp || typeof stamp !== "object") reject("bad_stamp");
   const chain = parseHexOrBytes(
@@ -194,16 +253,21 @@ export function encodeStampBody(stamp) {
   parts.push(issuedBytes, expiresBytes, sequenceBytes, epochBytes);
   parts.push(attestor);
 
-  const link = stamp.erc8004 ?? null;
+  let link;
+  try {
+    link = normalizeErc8004Link(stamp.erc8004 ?? null);
+  } catch (err) {
+    if (err instanceof StampError && err.code === "bad_registry") {
+      reject("bad_erc8004");
+    }
+    throw err;
+  }
   if (link == null) {
     parts.push(Uint8Array.of(0));
   } else {
-    if (typeof link !== "object") reject("bad_erc8004");
-    const registry = parseHexOrBytes(link.registry, 20, "bad_erc8004");
-    if (isZero(registry)) reject("bad_erc8004");
     parts.push(Uint8Array.of(1));
-    parts.push(u64("agent_id", link.agentId ?? link.agent_id));
-    parts.push(registry);
+    parts.push(u64("agent_id", link.agentId));
+    parts.push(link.registry);
   }
 
   const total = parts.reduce((sum, part) => sum + part.length, 0);

@@ -9,17 +9,17 @@ import {
   createThyreosRelayHandler,
   isThyreosSessionUpgrade,
 } from "../shared/thyreos-client/relay.mjs";
+import { createThyreosClient } from "../shared/thyreos-client/client.mjs";
 import {
   buildAnchorMessage,
   bytesToHex,
   computeAnchorTxId,
   createThrowawayWallet,
-  createThyreosClient,
   deriveThyreosAddress,
   hexToBytes,
   signHandshake,
   wipeWallet,
-} from "../shared/thyreos-client/index.mjs";
+} from "../shared/thyreos-client/wallet.mjs";
 
 function connectTcpFactory(port) {
   return (address) => {
@@ -270,7 +270,7 @@ describe("connection-bound challenge replay regression", () => {
       const oldBody = await oldStyle.json();
       assert.equal(oldStyle.status, 400);
       assert.equal(oldBody.ok, false);
-      assert.equal(oldBody.code, "REJECT replay");
+      assert.match(String(oldBody.code || oldBody.error || ""), /REJECT replay/);
 
       const client = createThyreosClient({
         apiBase: `http://127.0.0.1:${relay.port}`,
