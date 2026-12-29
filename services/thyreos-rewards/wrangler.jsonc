@@ -1,0 +1,33 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "thyreos-testnet-rewards",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-11-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "REWARDS_LEDGER",
+        "class_name": "RewardsLedgerDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RewardsLedgerDO"]
+    }
+  ],
+  "vars": {
+    "THYREOS_NETWORK_ID": "19741",
+    "THYREOS_CHAIN_ID": "c3ff89762ecd12ba98d671d70ba0972139f4d56d1d2de29e43618d6b6689aee6",
+    "LIVE_PAYOUT_ENABLED": "false"
+  }
+  // Secrets to configure via wrangler secret put (never commit values):
+  //   REWARDS_APP_SECRET_AGENT_BV
+  //   REWARDS_APP_SECRET_POS
+  //   REWARDS_APP_SECRET_MIGRATION
+  //   REWARDS_OPERATOR_SECRET
+  //   THYREOS_PAYOUT_SIGNER_PUBLIC_KEY_HEX (optional until payout wallet is provisioned)
+  //   THYREOS_PAYOUT_SIGNER_SECRET_KEY_HEX (optional until payout wallet is provisioned)
+  // Do not auto-deploy. Testnet only.
+}

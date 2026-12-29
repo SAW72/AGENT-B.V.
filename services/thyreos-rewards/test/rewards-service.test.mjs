@@ -1,0 +1,1205 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  AGENT_BV_SAMPLE_FINGERPRINT,
+  AGENT_EVIDENCE_WAIT_MS,
+  PINNED_CHAIN_ID,
+  PINNED_NETWORK_ID,
+  RESERVATION_TTL_MS,
+  REVIEW_HOLD_MS,
+  REWARDS_SIGN_CONTEXT,
+} from "../src/constants.mjs";
+import { signAdminRequest, signAppRequest } from "../src/auth.mjs";
+import {
+  bytesToHex,
+  canonicalJson,
+  generateTestnetKeypair,
+  randomHex,
+  signMlDsa87,
+} from "../src/crypto.mjs";
+import { createRewardsHttpHandler } from "../src/http.mjs";
+import { RewardsService } from "../src/ledger.mjs";
+import { createDisabledLiveBroadcaster, createTestnetSigner } from "../src/signer.mjs";
+import { MemoryStorage } from "../src/storage.mjs";
+
+const APP_SECRETS = {
+  "agent-bv": "test-secret-agent-bv-only",
+  pos: "test-secret-pos-only",
+  migration: "test-secret-migration-only",
+};
+const OPERATOR_SECRET = "test-secret-operator-only";
+
+function createMockChain() {
+  const txs = new Map();
+  const nonces = new Map();
+  let height = 3200000;
+  let unavailable = false;
+
+  return {
+    setHeight(h) {
+      height = h;
+    },
+    setNonce(addr, next) {
+      nonces.set(addr, next);
+    },
+    setUnavailable(flag) {
+      unavailable = flag;
+    },
+    putTx(tx, info) {
+      txs.set(tx, info);
+    },
+    async getHeight() {
+      if (unavailable) throw new Error("chain down");
+      return { chainId: PINNED_CHAIN_ID, networkId: PINNED_NETWORK_ID, height };
+    },
+    async getNonce(addr) {
+      if (unavailable) throw new Error("chain down");
+      const n = nonces.get(addr) ?? 0;
+      return { address: addr, confirmed: n, pending: n, next: n };
+    },
+    async getTransaction(tx) {
+      if (unavailable) throw new Error("chain down");
+      const found = txs.get(tx);
+      if (!found) return { tx, included: false, finality: "pending", confirmations: 0 };
+      return { tx, ...found };
+    },
+    async getFinality(tx) {
+      if (unavailable) throw new Error("chain down");
+      const found = txs.get(tx);
+      if (!found || !found.included) return { tx, included: false, confirmations: 0, label: "pending" };
+      return { tx, included: true, confirmations: found.confirmations ?? 1, label: found.finality || "NODE-CLAIMED FINAL" };
+    },
+  };
+}
+
+function createHarness({ broadcasterMode = "mock" } = {}) {
+  let clock = Date.parse("2026-12-29T21:00:00Z");
+  const now = () => clock;
+  const advance = (ms) => {
+    clock += ms;
+  };
+
+  const storage = new MemoryStorage();
+  const chain = createMockChain();
+  const signerKeys = generateTestnetKeypair();
+  const signer = createTestnetSigner({
+    publicKey: signerKeys.publicKey,
+    secretKey: signerKeys.secretKey,
+  });
+
+  const broadcasts = [];
+  let failNextBroadcastUncertain = false;
+  const mockBroadcaster = {
+    liveEnabled: true,
+    async submitTransfer(signed) {
+      broadcasts.push(signed);
+      if (failNextBroadcastUncertain) {
+        failNextBroadcastUncertain = false;
+        throw Object.assign(new Error("socket reset"), { code: "network_uncertain" });
+      }
+      return { ok: true, tx: signed.tx };
+    },
+  };
+
+  const broadcaster =
+    broadcasterMode === "disabled" ? createDisabledLiveBroadcaster() : mockBroadcaster;
+
+  const service = new RewardsService({
+    storage,
+    chainClient: chain,
+    signer,
+    broadcaster,
+    now,
+  });
+
+  const handler = createRewardsHttpHandler({
+    service,
+    appSecrets: APP_SECRETS,
+    operatorSecret: OPERATOR_SECRET,
+  });
+
+  async function callApp({
+    app = "agent-bv",
+    method = "GET",
+    path,
+    body = undefined,
+    session = "",
+    idempotencyKey = undefined,
+    timestamp = undefined,
+    nonce = undefined,
+    overrideSig = undefined,
+    contentType = "application/json",
+  }) {
+    const rawBody = body === undefined ? "" : typeof body === "string" ? body : JSON.stringify(body);
+    const ts = String(timestamp ?? Math.floor(clock / 1000));
+    const n = nonce ?? randomHex(16);
+    const idem = idempotencyKey !== undefined ? idempotencyKey : method === "POST" ? `idem-${randomHex(12)}` : "";
+    const sig =
+      overrideSig ??
+      signAppRequest(APP_SECRETS[app], {
+        app,
+        method,
+        pathAndQuery: path,
+        timestamp: ts,
+        nonce: n,
+        idempotencyKey: idem,
+        builderSession: session,
+        rawBody,
+      });
+    const headers = {
+      "x-rewards-app": app,
+      "x-rewards-timestamp": ts,
+      "x-rewards-nonce": n,
+      "x-rewards-signature": sig,
+    };
+    if (idem) headers["idempotency-key"] = idem;
+    if (session) headers["x-builder-session"] = session;
+    if (method === "POST" && contentType) headers["content-type"] = contentType;
+    const req = new Request(`https://rewards.example${path}`, {
+      method,
+      headers,
+      body: method === "POST" ? rawBody : undefined,
+    });
+    const res = await handler(req);
+    const json = await res.json();
+    return { status: res.status, headers: res.headers, body: json };
+  }
+
+  async function callAdmin({
+    operatorId = "op-spencer",
+    method = "GET",
+    path,
+    body = undefined,
+    secret = OPERATOR_SECRET,
+  }) {
+    const rawBody = body === undefined ? "" : JSON.stringify(body);
+    const ts = String(Math.floor(clock / 1000));
+    const n = randomHex(16);
+    const sig = signAdminRequest(secret, {
+      operatorId,
+      method,
+      pathAndQuery: path,
+      timestamp: ts,
+      nonce: n,
+      rawBody,
+    });
+    const headers = {
+      "x-rewards-operator": operatorId,
+      "x-rewards-timestamp": ts,
+      "x-rewards-nonce": n,
+      "x-rewards-signature": sig,
+    };
+    if (method === "POST") headers["content-type"] = "application/json";
+    const req = new Request(`https://rewards.example${path}`, {
+      method,
+      headers,
+      body: method === "POST" ? rawBody : undefined,
+    });
+    const res = await handler(req);
+    const json = await res.json();
+    return { status: res.status, headers: res.headers, body: json };
+  }
+
+  async function openFundedSeason(reserve = "800000", hot = "200000") {
+    const s = await callAdmin({
+      method: "POST",
+      path: "/v1/admin/season",
+      body: {
+        seasonId: "season_01",
+        status: "open",
+        reserveBalance: reserve,
+        payoutWalletBalance: hot,
+        maxFeePerPayout: "0",
+      },
+    });
+    assert.equal(s.status, 200);
+    const p = await callAdmin({
+      method: "POST",
+      path: "/v1/admin/pause",
+      body: { paused: false, reason: "open_for_testing" },
+    });
+    assert.equal(p.status, 200);
+  }
+
+  async function provisionAndSignIn(app = "agent-bv") {
+    const payout = generateTestnetKeypair();
+    const prov = await callAdmin({
+      method: "POST",
+      path: "/v1/admin/builders",
+      body: { payoutWallet: payout.address, humanCheckPassed: true },
+    });
+    assert.equal(prov.status, 200);
+    const builderId = prov.body.builderId;
+
+    const ch = await callApp({
+      app,
+      method: "POST",
+      path: "/v1/challenges",
+      body: { purpose: "session", publicKey: payout.publicKeyHex },
+    });
+    assert.equal(ch.status, 201);
+    const sig = bytesToHex(signMlDsa87(payout.secretKey, payout.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT));
+    const done = await callApp({
+      app,
+      method: "POST",
+      path: `/v1/challenges/${ch.body.challengeId}/complete`,
+      body: { proofs: [{ publicKey: payout.publicKeyHex, signature: sig }] },
+    });
+    assert.equal(done.status, 200);
+    return { builderId, payout, session: done.body.sessionToken };
+  }
+
+  return {
+    service,
+    chain,
+    signer,
+    broadcasts,
+    setFailNextBroadcastUncertain: (v) => {
+      failNextBroadcastUncertain = v;
+    },
+    now,
+    advance,
+    callApp,
+    callAdmin,
+    openFundedSeason,
+    provisionAndSignIn,
+  };
+}
+
+test("Auth, replay, headers, body limits, unknown fields, and default paused/disabled state", async () => {
+  const h = createHarness();
+
+  // GET /v1/rules works with app HMAC; starts paused, closed, POS/migration disabled
+  const rules = await h.callApp({ method: "GET", path: "/v1/rules" });
+  assert.equal(rules.status, 200);
+  assert.equal(rules.headers.get("cache-control"), "no-store");
+  assert.equal(rules.headers.get("access-control-allow-origin"), null);
+  assert.equal(rules.body.paused, true);
+  assert.equal(rules.body.season.status, "closed");
+  assert.deepEqual(rules.body.apps, [
+    { app: "agent-bv", enabled: true },
+    { app: "pos", enabled: false },
+    { app: "migration", enabled: false },
+  ]);
+
+  // Replay same nonce rejected
+  const fixedNonce = randomHex(16);
+  const r1 = await h.callApp({ method: "GET", path: "/v1/rules", nonce: fixedNonce });
+  assert.equal(r1.status, 200);
+  const r2 = await h.callApp({ method: "GET", path: "/v1/rules", nonce: fixedNonce });
+  assert.equal(r2.status, 401);
+  assert.equal(r2.body.error.code, "request_replayed");
+
+  // Timestamp skew rejected
+  const rSkew = await h.callApp({
+    method: "GET",
+    path: "/v1/rules",
+    timestamp: Math.floor(h.now() / 1000) - 400,
+  });
+  assert.equal(rSkew.status, 401);
+  assert.equal(rSkew.body.error.code, "timestamp_out_of_range");
+
+  // App secret cannot call admin endpoint
+  const badAdmin = await h.callAdmin({
+    method: "GET",
+    path: "/v1/admin/status",
+    secret: APP_SECRETS["agent-bv"],
+  });
+  assert.equal(badAdmin.status, 401);
+
+  // Content-Type check & 64 KiB body cap
+  const badCt = await h.callApp({
+    method: "POST",
+    path: "/v1/challenges",
+    body: "{}",
+    contentType: "text/plain",
+  });
+  assert.equal(badCt.status, 415);
+
+  const huge = await h.callApp({
+    method: "POST",
+    path: "/v1/challenges",
+    body: JSON.stringify({ pad: "a".repeat(65 * 1024) }),
+  });
+  assert.equal(huge.status, 413);
+
+  // Unknown field rejected
+  const unk = await h.callApp({
+    method: "POST",
+    path: "/v1/challenges",
+    body: { purpose: "session", publicKey: "11".repeat(2592), amount: "999999" },
+  });
+  assert.equal(unk.status, 400);
+  assert.equal(unk.body.error.code, "invalid_request");
+});
+
+test("End-to-end Agent BV A1 flow: wallet link, pre-register, submit, uncertain broadcast reconciliation, paid", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const { payout, session } = await h.provisionAndSignIn("agent-bv");
+
+  // Link throwaway app wallet (dual signature)
+  const throwaway = generateTestnetKeypair();
+  const ch = await h.callApp({
+    method: "POST",
+    path: "/v1/challenges",
+    session,
+    body: { purpose: "link_wallet", publicKey: throwaway.publicKeyHex },
+  });
+  assert.equal(ch.status, 201);
+  const sigPayout = bytesToHex(signMlDsa87(payout.secretKey, payout.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT));
+  const sigApp = bytesToHex(signMlDsa87(throwaway.secretKey, throwaway.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT));
+  const linked = await h.callApp({
+    method: "POST",
+    path: `/v1/challenges/${ch.body.challengeId}/complete`,
+    session,
+    body: {
+      proofs: [
+        { publicKey: payout.publicKeyHex, signature: sigPayout },
+        { publicKey: throwaway.publicKeyHex, signature: sigApp },
+      ],
+    },
+  });
+  assert.equal(linked.status, 200);
+  assert.equal(linked.body.linkedWalletCount, 2);
+
+  // Pre-register A1 with throwaway wallet; payout must still go to persistent payout wallet
+  const idemKey = "idem-register-a1-0001";
+  const regPayload = {
+    networkId: PINNED_NETWORK_ID,
+    chainId: PINNED_CHAIN_ID,
+    actionType: "stamp",
+    sender: throwaway.address,
+    projectId: "proj-alpha",
+    details: {
+      botId: "bot-alpha",
+      projectFingerprint: "11".repeat(32),
+      projectDescription: "My Thyreos project",
+      revisionHash: "33".repeat(32),
+      changeDescription: null,
+      sample: false,
+      sourceChainId: 84532,
+      reusedProject: null,
+    },
+  };
+  const reg = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    idempotencyKey: idemKey,
+    body: regPayload,
+  });
+  assert.equal(reg.status, 201);
+  assert.equal(reg.body.payoutWallet, payout.address);
+  assert.equal(reg.body.rewards[0].rule, "A1");
+  assert.equal(reg.body.rewards[0].amount, "2000");
+
+  // Idempotent replay returns same body + Idempotency-Replayed: true
+  const replay = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    idempotencyKey: idemKey,
+    body: regPayload,
+  });
+  assert.equal(replay.status, 201);
+  assert.equal(replay.headers.get("idempotency-replayed"), "true");
+  assert.equal(replay.body.actionId, reg.body.actionId);
+
+  // Reusing same key with different payload -> 409 idempotency_conflict
+  const conflict = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    idempotencyKey: idemKey,
+    body: { ...regPayload, projectId: "proj-other" },
+  });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.body.error.code, "idempotency_conflict");
+
+  // Second concurrent A1 registration -> 409 first_action_in_progress
+  const secondA1 = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    body: { ...regPayload, projectId: "proj-beta" },
+  });
+  assert.equal(secondA1.status, 409);
+  assert.equal(secondA1.body.error.code, "first_action_in_progress");
+
+  // Anchor lands on chain above registeredAfterHeight
+  const anchorTx = randomHex(32);
+  h.chain.setHeight(3200005);
+  h.chain.putTx(anchorTx, {
+    included: true,
+    sender: throwaway.address,
+    amount: "0",
+    blockHeight: 3200005,
+    confirmations: 3,
+    finality: "NODE-CLAIMED FINAL",
+    commitment: reg.body.commitment,
+    failed: false,
+  });
+
+  const sub = await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${reg.body.actionId}/submission`,
+    session,
+    body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx: anchorTx },
+  });
+  assert.equal(sub.status, 202);
+  assert.equal(sub.body.rewards[0].status, "approved");
+
+  // Simulate uncertain broadcast error: must stay paying and NOT broadcast a second tx!
+  h.setFailNextBroadcastUncertain(true);
+  const t1 = await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  assert.equal(t1.status, 200);
+  assert.equal(h.broadcasts.length, 1);
+
+  const stPaying = await h.callApp({ method: "GET", path: `/v1/actions/${reg.body.actionId}`, session });
+  assert.equal(stPaying.body.rewards[0].status, "paying");
+  const payoutTx = stPaying.body.rewards[0].payoutTx;
+  assert.equal(payoutTx.length, 64);
+
+  // Next tick before payout tx lands does NOT retry/double-pay
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  assert.equal(h.broadcasts.length, 1);
+
+  // Payout tx reaches finality on chain -> tick reconciles to paid and deducts pool balance once
+  h.chain.putTx(payoutTx, {
+    included: true,
+    sender: h.signer.address,
+    to: payout.address,
+    amount: "2000",
+    blockHeight: 3200010,
+    confirmations: 2,
+    finality: "NODE-CLAIMED FINAL",
+    failed: false,
+  });
+  const t3 = await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  assert.equal(t3.body.reconciledPaid, 1);
+
+  const stPaid = await h.callApp({ method: "GET", path: `/v1/actions/${reg.body.actionId}`, session });
+  assert.equal(stPaid.body.status, "paid");
+  assert.equal(stPaid.body.rewards[0].status, "paid");
+
+  const adminSt = await h.callAdmin({ method: "GET", path: "/v1/admin/status" });
+  assert.equal(adminSt.body.pool.payoutWalletBalance, "18000");
+  assert.equal(adminSt.body.pool.outstandingRewards, "0");
+});
+
+test("Agent evidence fallback to manual, solvency enforcement, expiration sweep, and disabled live broadcaster", async () => {
+  const h = createHarness({ broadcasterMode: "disabled" });
+  // Small pool: 5000 tokens
+  await h.openFundedSeason("0", "5000");
+  const { payout, session } = await h.provisionAndSignIn("agent-bv");
+
+  // Register agent
+  const agent = generateTestnetKeypair();
+  const ch = await h.callApp({
+    method: "POST",
+    path: "/v1/challenges",
+    session,
+    body: { purpose: "register_agent", publicKey: agent.publicKeyHex },
+  });
+  const done = await h.callApp({
+    method: "POST",
+    path: `/v1/challenges/${ch.body.challengeId}/complete`,
+    session,
+    body: {
+      proofs: [
+        { publicKey: payout.publicKeyHex, signature: bytesToHex(signMlDsa87(payout.secretKey, payout.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT)) },
+        { publicKey: agent.publicKeyHex, signature: bytesToHex(signMlDsa87(agent.secretKey, agent.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT)) },
+      ],
+    },
+  });
+  assert.equal(done.status, 200);
+  const agentId = done.body.agentId;
+
+  // Register A1 with agentId (reserves 4000 of 5000) -> leaves 1000 available (<20% => lowPoolAlert=false at 20%, let's check)
+  const reg = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: payout.address,
+      projectId: "proj-ag",
+      agentId,
+      details: {
+        botId: "ag-bot",
+        projectFingerprint: "44".repeat(32),
+        projectDescription: "Agent built project",
+        revisionHash: "55".repeat(32),
+        changeDescription: null,
+        sample: false,
+        sourceChainId: 84532,
+        reusedProject: null,
+      },
+    },
+  });
+  assert.equal(reg.status, 201);
+  assert.equal(reg.body.rewards[0].amount, "4000");
+
+  // Operator withdrawal below outstanding (4000) must fail
+  const badWithdraw = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/season",
+    body: { withdrawAmount: "2000" },
+  });
+  assert.equal(badWithdraw.status, 409);
+
+  // Another builder cannot reserve 2000 (only 1000 left in pool) -> 503 pool_insufficient
+  const b2 = await h.provisionAndSignIn("agent-bv");
+  const overPool = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session: b2.session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: b2.payout.address,
+      projectId: "proj-b2",
+      details: {
+        botId: "b2",
+        projectFingerprint: AGENT_BV_SAMPLE_FINGERPRINT,
+        projectDescription: "Sample test",
+        revisionHash: "66".repeat(32),
+        changeDescription: null,
+        sample: true,
+        sourceChainId: 84532,
+        reusedProject: null,
+      },
+    },
+  });
+  assert.equal(overPool.status, 503);
+  assert.equal(overPool.body.error.code, "pool_insufficient");
+
+  // Submit tx without agent evidence -> waits 10 min, then falls back to manual 2000 and releases 2000
+  const tx = randomHex(32);
+  h.chain.putTx(tx, {
+    included: true,
+    sender: payout.address,
+    amount: "0",
+    blockHeight: 3200002,
+    confirmations: 2,
+    finality: "NODE-CLAIMED FINAL",
+    commitment: reg.body.commitment,
+    failed: false,
+  });
+  const sub = await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${reg.body.actionId}/submission`,
+    session,
+    body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx },
+  });
+  assert.equal(sub.body.rewards[0].status, "pending");
+  assert.equal(sub.body.rewards[0].reason, "awaiting_agent_evidence");
+
+  h.advance(AGENT_EVIDENCE_WAIT_MS + 1000);
+  const tickRes = await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  assert.equal(tickRes.body.livePayoutDisabled, true);
+
+  const st = await h.callApp({ method: "GET", path: `/v1/actions/${reg.body.actionId}`, session });
+  assert.equal(st.body.rewards[0].tier, "manual");
+  assert.equal(st.body.rewards[0].amount, "2000");
+  assert.equal(st.body.rewards[0].status, "approved");
+
+  // Now b2 CAN register 2000 because 2000 was released!
+  const b2Reg = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session: b2.session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: b2.payout.address,
+      projectId: "proj-b2",
+      details: {
+        botId: "b2",
+        projectFingerprint: AGENT_BV_SAMPLE_FINGERPRINT,
+        projectDescription: "Sample test",
+        revisionHash: "66".repeat(32),
+        changeDescription: null,
+        sample: true,
+        sourceChainId: 84532,
+        reusedProject: null,
+      },
+    },
+  });
+  assert.equal(b2Reg.status, 201);
+
+  // Advance >1h with unchanged sender nonce -> safely expires b2 reservation
+  h.advance(RESERVATION_TTL_MS + 1000);
+  const expTick = await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  assert.equal(expTick.body.expired, 1);
+  // Re-authenticate b2 since >1h passed (session TTL is 1h)
+  const b2Ch = await h.callApp({
+    method: "POST",
+    path: "/v1/challenges",
+    body: { purpose: "session", publicKey: b2.payout.publicKeyHex },
+  });
+  const b2Done = await h.callApp({
+    method: "POST",
+    path: `/v1/challenges/${b2Ch.body.challengeId}/complete`,
+    body: {
+      proofs: [
+        {
+          publicKey: b2.payout.publicKeyHex,
+          signature: bytesToHex(signMlDsa87(b2.payout.secretKey, b2.payout.publicKey, b2Ch.body.message, REWARDS_SIGN_CONTEXT)),
+        },
+      ],
+    },
+  });
+  const b2St = await h.callApp({ method: "GET", path: `/v1/actions/${b2Reg.body.actionId}`, session: b2Done.body.sessionToken });
+  assert.equal(b2St.status, 200);
+  assert.equal(b2St.body.status, "expired");
+});
+
+test("Top-tier milestone B3/B4 human review queue, 100 confirmations, 24h hold, 2 independent users, and pause/appeal", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("500000", "500000");
+  const { builderId, payout, session } = await h.provisionAndSignIn("agent-bv");
+
+  // Register agent
+  const agent = generateTestnetKeypair();
+  const ch = await h.callApp({
+    method: "POST",
+    path: "/v1/challenges",
+    session,
+    body: { purpose: "register_agent", publicKey: agent.publicKeyHex },
+  });
+  const agDone = await h.callApp({
+    method: "POST",
+    path: `/v1/challenges/${ch.body.challengeId}/complete`,
+    session,
+    body: {
+      proofs: [
+        { publicKey: payout.publicKeyHex, signature: bytesToHex(signMlDsa87(payout.secretKey, payout.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT)) },
+        { publicKey: agent.publicKeyHex, signature: bytesToHex(signMlDsa87(agent.secretKey, agent.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT)) },
+      ],
+    },
+  });
+  const agentId = agDone.body.agentId;
+  const projectFp = "77".repeat(32);
+
+  // Register A1 + B3 + B4
+  const reg = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: payout.address,
+      projectId: "proj-top",
+      agentId,
+      milestones: ["B3", "B4"],
+      details: {
+        botId: "top-bot",
+        projectFingerprint: projectFp,
+        projectDescription: "Top milestone project",
+        revisionHash: "88".repeat(32),
+        changeDescription: null,
+        sample: false,
+        sourceChainId: 84532,
+        reusedProject: null,
+      },
+    },
+  });
+  assert.equal(reg.status, 201);
+  assert.equal(reg.body.rewards.length, 3);
+  const b3Id = reg.body.rewards.find((r) => r.rule === "B3").rewardId;
+  const b4Id = reg.body.rewards.find((r) => r.rule === "B4").rewardId;
+
+  // Submit tx with 105 confirmations
+  const tx = randomHex(32);
+  h.chain.putTx(tx, {
+    included: true,
+    sender: payout.address,
+    amount: "0",
+    blockHeight: 3200010,
+    confirmations: 105,
+    finality: "NODE-CLAIMED FINAL",
+    commitment: reg.body.commitment,
+    failed: false,
+  });
+  await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${reg.body.actionId}/submission`,
+    session,
+    body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx },
+  });
+
+  // Submit valid agentEvidence + milestoneEvidence
+  const toolActionsHash = "ab".repeat(32);
+  const evMsg = canonicalJson({
+    domain: "thyreos/rewards/agent-evidence/v1",
+    chainId: PINNED_CHAIN_ID,
+    app: "agent-bv",
+    builderId,
+    actionId: reg.body.actionId,
+    taskId: reg.body.agentTask.taskId,
+    nonce: reg.body.agentTask.nonce,
+    tx,
+    toolActionsHash,
+  });
+  const evSig = bytesToHex(signMlDsa87(agent.secretKey, agent.publicKey, evMsg, REWARDS_SIGN_CONTEXT));
+  const evRes = await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${reg.body.actionId}/evidence`,
+    session,
+    body: {
+      agentEvidence: {
+        taskId: reg.body.agentTask.taskId,
+        nonce: reg.body.agentTask.nonce,
+        tx,
+        toolActionsHash,
+        proof: { publicKey: agent.publicKeyHex, signature: evSig },
+      },
+      milestoneEvidence: {
+        artifactHash: "88".repeat(32),
+        demoUrl: "https://example.com/demo",
+        changeSummary: "Built working Thyreos Agent BV project.",
+        attestationId: null,
+      },
+    },
+  });
+  assert.equal(evRes.status, 202);
+  assert.equal(evRes.body.rewards.find((r) => r.rule === "A1").status, "approved");
+  assert.equal(evRes.body.rewards.find((r) => r.rule === "B3").status, "review");
+  assert.equal(evRes.body.rewards.find((r) => r.rule === "B4").status, "review");
+
+  // Cannot approve before 24h hold
+  const early = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/reviews/${b3Id}`,
+    body: { decision: "approve" },
+  });
+  assert.equal(early.status, 409);
+
+  // Record trusted attestation & advance past 24h hold
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: {
+      builderId,
+      agentId,
+      projectFingerprint: projectFp,
+      expiresAt: "2027-01-15T00:00:00Z",
+      denied: false,
+      revoked: false,
+    },
+  });
+  h.advance(REVIEW_HOLD_MS + 1000);
+
+  // Builder cannot review own milestone
+  const selfRev = await h.callAdmin({
+    operatorId: builderId,
+    method: "POST",
+    path: `/v1/admin/reviews/${b3Id}`,
+    body: { decision: "approve" },
+  });
+  assert.equal(selfRev.status, 403);
+
+  // Human operator approves B3
+  const b3Ok = await h.callAdmin({
+    operatorId: "reviewer-alice",
+    method: "POST",
+    path: `/v1/admin/reviews/${b3Id}`,
+    body: { decision: "approve" },
+  });
+  assert.equal(b3Ok.status, 200);
+  assert.equal(b3Ok.body.status, "approved");
+
+  // B4 still blocked until 2 independent builders reuse the project
+  const b4Early = await h.callAdmin({
+    operatorId: "reviewer-alice",
+    method: "POST",
+    path: `/v1/admin/reviews/${b4Id}`,
+    body: { decision: "approve" },
+  });
+  assert.equal(b4Early.status, 409);
+
+  for (let i = 0; i < 2; i += 1) {
+    const u = await h.provisionAndSignIn("agent-bv");
+    const uReg = await h.callApp({
+      method: "POST",
+      path: "/v1/actions",
+      session: u.session,
+      body: {
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        actionType: "stamp",
+        sender: u.payout.address,
+        projectId: `reuse-${i}`,
+        details: {
+          botId: `reuse-bot-${i}`,
+          projectFingerprint: "99".repeat(32),
+          projectDescription: "Independent reuse",
+          revisionHash: `0${i}`.repeat(32),
+          changeDescription: null,
+          sample: false,
+          sourceChainId: 84532,
+          reusedProject: { ownerBuilderId: builderId, projectId: "proj-top" },
+        },
+      },
+    });
+    const uTx = randomHex(32);
+    h.chain.putTx(uTx, {
+      included: true,
+      sender: u.payout.address,
+      amount: "0",
+      blockHeight: 3200020 + i,
+      confirmations: 2,
+      finality: "NODE-CLAIMED FINAL",
+      commitment: uReg.body.commitment,
+      failed: false,
+    });
+    await h.callApp({
+      method: "POST",
+      path: `/v1/actions/${uReg.body.actionId}/submission`,
+      session: u.session,
+      body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx: uTx },
+    });
+  }
+
+  const b4Ok = await h.callAdmin({
+    operatorId: "reviewer-alice",
+    method: "POST",
+    path: `/v1/admin/reviews/${b4Id}`,
+    body: { decision: "approve" },
+  });
+  assert.equal(b4Ok.status, 200);
+  assert.equal(b4Ok.body.status, "approved");
+
+  // Batched payout combines A1 (4000) + B3 (20000) + B4 (50000) = 74000 into ONE transfer for payout wallet!
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const ownerBatch = h.broadcasts.find((b) => b.to === payout.address);
+  assert.equal(ownerBatch.amount, "74000");
+
+  // Pause blocks new registrations (503 service_paused)
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/pause",
+    body: { paused: true, reason: "maintenance" },
+  });
+  const blocked = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: payout.address,
+      projectId: "proj-paused",
+      details: {
+        botId: "p",
+        projectFingerprint: "12".repeat(32),
+        projectDescription: "Blocked",
+        revisionHash: "34".repeat(32),
+        changeDescription: null,
+        sample: false,
+        sourceChainId: 84532,
+        reusedProject: null,
+      },
+    },
+  });
+  assert.equal(blocked.status, 503);
+  assert.equal(blocked.body.error.code, "service_paused");
+});
+
+test("POS and migration stay disabled until operator enables them, and completing all 3 apps awards B5", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("500000", "500000");
+  const { payout, session: abvSess } = await h.provisionAndSignIn("agent-bv");
+
+  // Sign into pos & migration with same persistent payout wallet
+  const signInOther = async (app) => {
+    const ch = await h.callApp({
+      app,
+      method: "POST",
+      path: "/v1/challenges",
+      body: { purpose: "session", publicKey: payout.publicKeyHex },
+    });
+    const sig = bytesToHex(signMlDsa87(payout.secretKey, payout.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT));
+    const d = await h.callApp({
+      app,
+      method: "POST",
+      path: `/v1/challenges/${ch.body.challengeId}/complete`,
+      body: { proofs: [{ publicKey: payout.publicKeyHex, signature: sig }] },
+    });
+    return d.body.sessionToken;
+  };
+  const posSess = await signInOther("pos");
+  const migSess = await signInOther("migration");
+
+  // POS disabled by default
+  const posBlocked = await h.callApp({
+    app: "pos",
+    method: "POST",
+    path: "/v1/actions",
+    session: posSess,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "sale",
+      sender: payout.address,
+      projectId: "pos-1",
+      details: {
+        saleId: "sale-1",
+        merchantHash: "aa".repeat(32),
+        customerHash: "bb".repeat(32),
+        projectFingerprint: "11".repeat(32),
+        projectDescription: "POS test",
+        revisionHash: "22".repeat(32),
+      },
+    },
+  });
+  assert.equal(posBlocked.status, 403);
+  assert.equal(posBlocked.body.error.code, "app_disabled");
+
+  // Operator enables POS and migration after verification
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/apps",
+    body: { app: "pos", enabled: true, verifiedNote: "Verified POS Thyreos anchor tx" },
+  });
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/apps",
+    body: { app: "migration", enabled: true, verifiedNote: "Verified migration Thyreos anchor tx" },
+  });
+
+  // Complete A1 and P1
+  const completeFirst = async (app, sess, actionType, details) => {
+    const r = await h.callApp({
+      app,
+      method: "POST",
+      path: "/v1/actions",
+      session: sess,
+      body: {
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        actionType,
+        sender: payout.address,
+        projectId: `proj-${app}`,
+        details,
+      },
+    });
+    assert.equal(r.status, 201);
+    const tx = randomHex(32);
+    h.chain.putTx(tx, {
+      included: true,
+      sender: payout.address,
+      amount: "0",
+      blockHeight: 3200030,
+      confirmations: 2,
+      finality: "NODE-CLAIMED FINAL",
+      commitment: r.body.commitment,
+      failed: false,
+    });
+    await h.callApp({
+      app,
+      method: "POST",
+      path: `/v1/actions/${r.body.actionId}/submission`,
+      session: sess,
+      body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx },
+    });
+    return r.body;
+  };
+
+  await completeFirst("agent-bv", abvSess, "stamp", {
+    botId: "b1",
+    projectFingerprint: "11".repeat(32),
+    projectDescription: "ABV",
+    revisionHash: "11".repeat(32),
+    changeDescription: null,
+    sample: false,
+    sourceChainId: 84532,
+    reusedProject: null,
+  });
+  await completeFirst("pos", posSess, "sale", {
+    saleId: "sale-1",
+    merchantHash: "aa".repeat(32),
+    customerHash: "bb".repeat(32),
+    projectFingerprint: "11".repeat(32),
+    projectDescription: "POS",
+    revisionHash: "22".repeat(32),
+  });
+  const third = await completeFirst("migration", migSess, "migration", {
+    migrationId: "mig-1",
+    sourceNetwork: "base-sepolia",
+    assetId: "asset-1",
+    sourceTx: "0x" + "cc".repeat(32),
+    reversalOf: null,
+    projectFingerprint: "11".repeat(32),
+    projectDescription: "MIG",
+    revisionHash: "33".repeat(32),
+  });
+
+  // Third app automatically reserved M1 (1500) + B5 (5000)!
+  assert.deepEqual(
+    third.rewards.map((r) => [r.rule, r.amount]),
+    [
+      ["M1", "1500"],
+      ["B5", "5000"],
+    ],
+  );
+});
+
+test("Concurrent duplicate registration race, partial routine cap (acceptPartial), uncertain expiry, and single appeal", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("500000", "500000");
+  const { builderId, payout, session } = await h.provisionAndSignIn("agent-bv");
+
+  // 1. Concurrent same-intent race with two different idempotency keys: only 1 succeeds
+  const reqBody = {
+    networkId: PINNED_NETWORK_ID,
+    chainId: PINNED_CHAIN_ID,
+    actionType: "stamp",
+    sender: payout.address,
+    projectId: "race-proj",
+    details: {
+      botId: "race-bot",
+      projectFingerprint: "aa".repeat(32),
+      projectDescription: "Race test",
+      revisionHash: "bb".repeat(32),
+      changeDescription: null,
+      sample: false,
+      sourceChainId: 84532,
+      reusedProject: null,
+    },
+  };
+  const [c1, c2] = await Promise.all([
+    h.callApp({ method: "POST", path: "/v1/actions", session, body: reqBody }),
+    h.callApp({ method: "POST", path: "/v1/actions", session, body: reqBody }),
+  ]);
+  const statuses = [c1.status, c2.status].sort();
+  assert.deepEqual(statuses, [201, 409]);
+  const winner = c1.status === 201 ? c1.body : c2.body;
+
+  // 2. Operator holds the reward -> builder appeals once -> second appeal 409 -> operator upholds
+  const rwdId = winner.rewards[0].rewardId;
+  const held = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/reviews/${rwdId}`,
+    body: { decision: "hold", reason: "suspicious_pattern" },
+  });
+  assert.equal(held.status, 200);
+  assert.equal(held.body.status, "held");
+
+  const ap1 = await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${winner.actionId}/appeal`,
+    session,
+    body: { rewardId: rwdId, reason: "Legitimate test run." },
+  });
+  assert.equal(ap1.status, 202);
+
+  const ap2 = await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${winner.actionId}/appeal`,
+    session,
+    body: { rewardId: rwdId, reason: "Trying second appeal." },
+  });
+  assert.equal(ap2.status, 409);
+  assert.equal(ap2.body.error.code, "appeal_already_used");
+
+  const upheld = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/reviews/${rwdId}`,
+    body: { decision: "uphold_appeal" },
+  });
+  assert.equal(upheld.status, 200);
+  assert.equal(upheld.body.status, "pending");
+
+  // 3. Partial routine cap flow (set custom routinePer24h = 2500 so second action has 500 remaining)
+  // First mark winner paid so builder can register A2
+  const winTx = randomHex(32);
+  h.chain.putTx(winTx, {
+    included: true,
+    sender: payout.address,
+    amount: "0",
+    blockHeight: 3200050,
+    confirmations: 2,
+    finality: "NODE-CLAIMED FINAL",
+    commitment: winner.commitment,
+    failed: false,
+  });
+  await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${winner.actionId}/submission`,
+    session,
+    body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx: winTx },
+  });
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const ptx = h.broadcasts.at(-1).tx;
+  h.chain.putTx(ptx, {
+    included: true,
+    sender: h.signer.address,
+    to: payout.address,
+    amount: "2000",
+    blockHeight: 3200055,
+    confirmations: 2,
+    finality: "NODE-CLAIMED FINAL",
+    failed: false,
+  });
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+
+  // Lower builder's routine cap to 2500 so 500 remains for A2 (which normally wants 1000)
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/builders",
+    body: {
+      builderId,
+      payoutWallet: payout.address,
+      teamAllowance: { routinePer24h: "2500", seasonTotal: "300000", note: "partial cap test" },
+    },
+  });
+
+  const a2Body = {
+    networkId: PINNED_NETWORK_ID,
+    chainId: PINNED_CHAIN_ID,
+    actionType: "stamp",
+    sender: payout.address,
+    projectId: "proj-second",
+    details: {
+      botId: "b2",
+      projectFingerprint: "cc".repeat(32),
+      projectDescription: "Second project",
+      revisionHash: "dd".repeat(32),
+      changeDescription: null,
+      sample: false,
+      sourceChainId: 84532,
+      reusedProject: null,
+    },
+  };
+  const partialOffer = await h.callApp({ method: "POST", path: "/v1/actions", session, body: a2Body });
+  assert.equal(partialOffer.status, 409);
+  assert.equal(partialOffer.body.error.code, "cap_reached");
+  assert.equal(partialOffer.body.error.details.availableAmount, "500");
+
+  const partialAccepted = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    body: { ...a2Body, acceptPartial: "500" },
+  });
+  assert.equal(partialAccepted.status, 201);
+  assert.equal(partialAccepted.body.rewards[0].amount, "500");
+
+  // 4. Uncertain expiry: sender nonce advances on chain without submission -> keeps reservation & flags operator
+  h.chain.setNonce(payout.address, 5);
+  h.advance(RESERVATION_TTL_MS + 1000);
+  const uncTick = await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  assert.equal(uncTick.body.flaggedUncertainExpiry, 1);
+  assert.equal(uncTick.body.expired, 0);
+});

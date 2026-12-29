@@ -1,0 +1,2327 @@
+/**
+ * Durable Thyreos testnet rewards ledger and payout state machine.
+ * All mutations run inside a single serialized queue so concurrent requests cannot double-reserve,
+ * double-pay, or race on nonces. Fails closed on storage corruption, chain errors, or pause.
+ */
+
+import {
+  AGENT_BV_SAMPLE_FINGERPRINT,
+  AGENT_EVIDENCE_WAIT_MS,
+  ALLOWED_AGENT_BV_SOURCE_CHAINS,
+  ALLOWED_APPS,
+  ALLOWED_MIGRATION_SOURCE_NETWORKS,
+  APP_CONFIG,
+  CHALLENGE_TTL_MS,
+  CLIENT_ID_RE,
+  DISCLAIMER,
+  LOW_POOL_ALERT_RATIO,
+  MILESTONE_MIN_CONFIRMATIONS,
+  OUTSTANDING_REWARD_STATUSES,
+  PINNED_CHAIN_ID,
+  PINNED_NETWORK_ID,
+  REFUSED_SOURCE_CHAIN_IDS,
+  RESERVATION_TTL_MS,
+  REVIEW_HOLD_MS,
+  REWARD_RULES,
+  REWARDS_SIGN_CONTEXT,
+  ROLLING_24H_MS,
+  ROLLING_30D_MS,
+  ROLLING_7D_MS,
+  RULES_VERSION,
+  SESSION_TTL_MS,
+  SHARED_LIMITS,
+  TERMINAL_REWARD_STATUSES,
+} from "./constants.mjs";
+import {
+  canonicalJson,
+  computeActionCommitment,
+  computeDetailsHash,
+  deriveThyreosAddress,
+  isAllZeroHex,
+  normalizeHex,
+  randomHex,
+  verifyMlDsa87,
+} from "./crypto.mjs";
+
+const STATE_KEY = "rewards_ledger_state_v1";
+
+export class ApiError extends Error {
+  constructor(status, code, message, { retryable = false, details = undefined } = {}) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.retryable = retryable;
+    this.details = details;
+  }
+}
+
+function defaultState() {
+  return {
+    version: 1,
+    paused: true,
+    pauseReason: "initial_closed_state",
+    season: {
+      id: "season_01",
+      status: "closed",
+      budget: "0",
+      openedAt: null,
+      closedAt: null,
+    },
+    pool: {
+      reserveBalance: "0",
+      payoutWalletBalance: "0",
+      maxFeePerPayout: "0",
+      seasonFunding: "0",
+    },
+    apps: {
+      "agent-bv": { enabled: true, verifiedNote: "Verified Agent BV Thyreos anchor app" },
+      pos: { enabled: false, verifiedNote: null },
+      migration: { enabled: false, verifiedNote: null },
+    },
+    builders: {},
+    walletToBuilder: {},
+    agents: {},
+    challenges: {},
+    sessions: {},
+    actions: {},
+    rewards: {},
+    txToAction: {},
+    underlyingKeys: {},
+    attestations: {},
+    denylist: {},
+    payoutBatches: {},
+    signerNextNonce: 0,
+    usedNonces: {},
+    idempotency: {},
+    auditLog: [],
+    seq: {
+      builder: 0,
+      agent: 0,
+      challenge: 0,
+      action: 0,
+      reward: 0,
+      task: 0,
+      batch: 0,
+    },
+  };
+}
+
+function toBigIntSafe(v) {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number" && Number.isInteger(v)) return BigInt(v);
+  if (typeof v === "string" && /^[0-9]+$/.test(v)) return BigInt(v);
+  throw new ApiError(400, "invalid_request", "Expected a non-negative integer amount.");
+}
+
+function assertAllowedKeys(obj, allowed, label = "body") {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    throw new ApiError(400, "invalid_request", `Expected JSON object for ${label}.`);
+  }
+  for (const k of Object.keys(obj)) {
+    if (!allowed.has(k)) {
+      throw new ApiError(400, "invalid_request", `Unknown or forbidden field: ${k}.`);
+    }
+  }
+}
+
+function assertPinnedNetwork(body) {
+  const net = Number(body.networkId);
+  const chain = normalizeHex(body.chainId, 32);
+  if (net !== PINNED_NETWORK_ID || chain !== PINNED_CHAIN_ID) {
+    throw new ApiError(
+      400,
+      "wrong_network",
+      "Only Thyreos testnet (networkId 19741) and its pinned chainId are supported.",
+    );
+  }
+}
+
+function assertClientId(value, field) {
+  if (typeof value !== "string" || !CLIENT_ID_RE.test(value)) {
+    throw new ApiError(400, "invalid_request", `Invalid ${field}.`);
+  }
+}
+
+function assertText(value, field, maxLen = 500) {
+  if (typeof value !== "string" || value.trim().length === 0 || value.length > maxLen) {
+    throw new ApiError(400, "invalid_request", `Invalid ${field}: expected 1 to ${maxLen} characters.`);
+  }
+}
+
+function normalizeRevisionHash(value) {
+  if (typeof value !== "string") return null;
+  const clean = value.trim().toLowerCase().replace(/^0x/, "");
+  if ((clean.length !== 40 && clean.length !== 64) || /[^0-9a-f]/.test(clean)) {
+    return null;
+  }
+  return clean;
+}
+
+export class RewardsService {
+  constructor({
+    storage,
+    chainClient,
+    signer = null,
+    broadcaster = null,
+    now = () => Date.now(),
+  }) {
+    this.storage = storage;
+    this.chainClient = chainClient;
+    this.signer = signer;
+    this.broadcaster = broadcaster;
+    this.now = now;
+    this._queue = Promise.resolve();
+    this._inFlightIdem = new Set();
+    this._state = null;
+  }
+
+  enqueue(fn) {
+    const run = this._queue.then(fn, fn);
+    this._queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async _loadState() {
+    if (this._state) return this._state;
+    try {
+      const saved = await this.storage.get(STATE_KEY);
+      this._state = saved ? saved : defaultState();
+      return this._state;
+    } catch (err) {
+      throw new ApiError(503, "service_paused", "Durable ledger storage is unavailable or corrupted.", {
+        retryable: false,
+      });
+    }
+  }
+
+  async _saveState(state) {
+    this._state = state;
+    await this.storage.put(STATE_KEY, state);
+  }
+
+  _audit(state, actor, action, details = {}) {
+    state.auditLog.push({
+      at: new Date(this.now()).toISOString(),
+      actor,
+      action,
+      details,
+    });
+    if (state.auditLog.length > 500) {
+      state.auditLog = state.auditLog.slice(-500);
+    }
+  }
+
+  _nextId(state, kind, prefix) {
+    state.seq[kind] = (state.seq[kind] || 0) + 1;
+    return `${prefix}_${String(state.seq[kind]).padStart(6, "0")}`;
+  }
+
+  _poolMetrics(state) {
+    const reserve = BigInt(state.pool.reserveBalance);
+    const hot = BigInt(state.pool.payoutWalletBalance);
+    const funded = reserve + hot;
+    let outstandingRewards = 0n;
+    let outstandingFees = 0n;
+    for (const r of Object.values(state.rewards)) {
+      if (OUTSTANDING_REWARD_STATUSES.has(r.status)) {
+        outstandingRewards += BigInt(r.reservedAmount);
+        outstandingFees += BigInt(r.reservedMaxFee || "0");
+      }
+    }
+    const totalOutstanding = outstandingRewards + outstandingFees;
+    const available = funded > totalOutstanding ? funded - totalOutstanding : 0n;
+    const seasonFunding = BigInt(state.pool.seasonFunding || "0");
+    const lowPoolAlert =
+      seasonFunding > 0n &&
+      Number(available) / Number(seasonFunding) < LOW_POOL_ALERT_RATIO;
+    return {
+      reserve,
+      hot,
+      funded,
+      outstandingRewards,
+      outstandingFees,
+      totalOutstanding,
+      available,
+      lowPoolAlert,
+    };
+  }
+
+  _builderRewards(state, builderId) {
+    return Object.values(state.rewards).filter((r) => r.builderId === builderId);
+  }
+
+  _countsTowardLimit(reward) {
+    return reward.status === "paid" || OUTSTANDING_REWARD_STATUSES.has(reward.status);
+  }
+
+  _builderLimits(state, builder) {
+    const routinePer24h = builder.teamAllowance?.routinePer24h
+      ? BigInt(builder.teamAllowance.routinePer24h)
+      : SHARED_LIMITS.routinePer24h;
+    const seasonTotal = builder.teamAllowance?.seasonTotal
+      ? BigInt(builder.teamAllowance.seasonTotal)
+      : SHARED_LIMITS.seasonTotal;
+    return { routinePer24h, seasonTotal };
+  }
+
+  _computeAllowance(state, builder, app, nowMs) {
+    const rewards = this._builderRewards(state, builder.builderId).filter((r) =>
+      this._countsTowardLimit(r),
+    );
+    const limits = this._builderLimits(state, builder);
+
+    let routineUsed24h = 0n;
+    let oldestRoutine24h = null;
+    let seasonUsed = 0n;
+    const cfg = APP_CONFIG[app];
+    let firstCount = 0;
+    let repeatCount24h = 0;
+    let oldestRepeat24h = null;
+    const b1ToB3Projects7d = new Map();
+    let b4Count30d = 0;
+    let oldestB430d = null;
+
+    for (const r of rewards) {
+      const amt = BigInt(r.status === "paid" ? r.amount : r.reservedAmount);
+      if (r.seasonId === state.season.id) {
+        seasonUsed += amt;
+      }
+      const ruleDef = REWARD_RULES[r.rule];
+      if (!ruleDef) continue;
+
+      if (ruleDef.kind === "routine") {
+        if (nowMs - r.createdAtMs < ROLLING_24H_MS) {
+          routineUsed24h += amt;
+          if (oldestRoutine24h === null || r.createdAtMs < oldestRoutine24h) {
+            oldestRoutine24h = r.createdAtMs;
+          }
+        }
+        if (r.rule === cfg.firstRule) {
+          firstCount += 1;
+        }
+        if (r.rule === cfg.repeatRule && nowMs - r.createdAtMs < ROLLING_24H_MS) {
+          repeatCount24h += 1;
+          if (oldestRepeat24h === null || r.createdAtMs < oldestRepeat24h) {
+            oldestRepeat24h = r.createdAtMs;
+          }
+        }
+      } else if (["B1", "B2", "B3"].includes(r.rule)) {
+        if (nowMs - r.createdAtMs < ROLLING_7D_MS) {
+          const prev = b1ToB3Projects7d.get(r.projectId);
+          if (prev === undefined || r.createdAtMs < prev) {
+            b1ToB3Projects7d.set(r.projectId, r.createdAtMs);
+          }
+        }
+      } else if (r.rule === "B4") {
+        if (nowMs - r.createdAtMs < ROLLING_30D_MS) {
+          b4Count30d += 1;
+          if (oldestB430d === null || r.createdAtMs < oldestB430d) {
+            oldestB430d = r.createdAtMs;
+          }
+        }
+      }
+    }
+
+    const routineRemaining24h =
+      limits.routinePer24h > routineUsed24h ? limits.routinePer24h - routineUsed24h : 0n;
+    const seasonRemaining =
+      limits.seasonTotal > seasonUsed ? limits.seasonTotal - seasonUsed : 0n;
+    const repeatMax = REWARD_RULES[cfg.repeatRule].limit.count;
+    const repeatRemaining = Math.max(0, repeatMax - repeatCount24h);
+    const firstRemaining = firstCount > 0 ? 0 : 1;
+    const b1ToB3Remaining = Math.max(0, SHARED_LIMITS.b1ToB3ProjectsPer7d - b1ToB3Projects7d.size);
+    const b4Remaining = Math.max(0, SHARED_LIMITS.b4Per30d - b4Count30d);
+
+    const nextRoutineAt =
+      routineRemaining24h === 0n && oldestRoutine24h !== null
+        ? new Date(oldestRoutine24h + ROLLING_24H_MS).toISOString()
+        : null;
+    const nextRepeatAt =
+      repeatRemaining === 0 && oldestRepeat24h !== null
+        ? new Date(oldestRepeat24h + ROLLING_24H_MS).toISOString()
+        : null;
+    const nextAvailableAt = nextRoutineAt || nextRepeatAt || null;
+    const capReached =
+      seasonRemaining === 0n ||
+      routineRemaining24h === 0n ||
+      (firstRemaining === 0 && repeatRemaining === 0);
+
+    return {
+      routineRemaining24h,
+      seasonRemaining,
+      firstRemaining,
+      repeatRemaining,
+      b1ToB3ProjectsRemaining7d: b1ToB3Remaining,
+      b4Remaining30d: b4Remaining,
+      nextRoutineAt,
+      nextRepeatAt,
+      nextB4At:
+        b4Remaining === 0 && oldestB430d !== null
+          ? new Date(oldestB430d + ROLLING_30D_MS).toISOString()
+          : null,
+      nextAvailableAt,
+      capReached,
+    };
+  }
+
+  _requireSession(state, app, sessionToken) {
+    if (!sessionToken) {
+      throw new ApiError(401, "invalid_session", "Builder session is required.");
+    }
+    const sess = state.sessions[sessionToken];
+    if (!sess || sess.app !== app || sess.expiresAtMs <= this.now()) {
+      throw new ApiError(401, "invalid_session", "Builder session missing, expired, or issued to another app.");
+    }
+    const builder = state.builders[sess.builderId];
+    if (!builder) {
+      throw new ApiError(401, "invalid_session", "Builder account not found.");
+    }
+    return { session: sess, builder };
+  }
+
+  _deriveActionStatus(state, action) {
+    const rewards = action.rewardIds.map((id) => state.rewards[id]).filter(Boolean);
+    if (!action.tx) {
+      if (rewards.length > 0 && rewards.every((r) => r.status === "expired")) {
+        return "expired";
+      }
+      return "reserved";
+    }
+    if (rewards.some((r) => !TERMINAL_REWARD_STATUSES.has(r.status))) {
+      return "pending";
+    }
+    const paidCount = rewards.filter((r) => r.status === "paid").length;
+    if (paidCount === rewards.length && rewards.length > 0) return "paid";
+    if (paidCount > 0) return "partially_paid";
+    if (rewards.length > 0 && rewards.every((r) => r.status === "expired")) return "expired";
+    return "rejected";
+  }
+
+  _formatReward(r) {
+    return {
+      rewardId: r.rewardId,
+      rule: r.rule,
+      tier: r.tier,
+      amount: r.amount,
+      fallbackAmount: r.fallbackAmount,
+      status: r.status,
+      reason: r.reason ?? null,
+      review: r.review
+        ? {
+            holdUntil: r.review.holdUntil,
+            decision: r.review.decision ?? null,
+          }
+        : null,
+      payoutTx: r.payoutTx ?? null,
+    };
+  }
+
+  _formatAction(state, action, { includeRegistrationFields = false } = {}) {
+    const rewards = action.rewardIds.map((id) => this._formatReward(state.rewards[id]));
+    const status = this._deriveActionStatus(state, action);
+    const out = {
+      actionId: action.actionId,
+      app: action.app,
+      actionType: action.actionType,
+      status,
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      tx: action.tx ?? null,
+      payoutWallet: action.payoutWallet,
+      createdAt: action.createdAt,
+      expiresAt: action.expiresAt,
+      rewards,
+      paused: state.paused,
+      disclaimer: DISCLAIMER,
+    };
+    if (includeRegistrationFields) {
+      out.sender = action.sender;
+      out.registeredAfterHeight = action.registeredAfterHeight;
+      out.commitment = action.commitment;
+      out.bindingRecord = action.bindingRecord;
+      out.stamp = action.stamp ?? null;
+      out.agentTask = action.agentTask ?? null;
+    } else {
+      out.verification = action.verification ?? null;
+    }
+    return out;
+  }
+
+  // ---------------- Public App Endpoints ----------------
+
+  async getRules() {
+    return this.enqueue(async () => {
+      const state = await this._loadState();
+      const rewards = Object.values(REWARD_RULES).map((r) => {
+        if (r.kind === "routine") {
+          return {
+            rule: r.rule,
+            manual: r.manual.toString(),
+            agent: r.agent.toString(),
+            limit: r.limit,
+          };
+        }
+        return {
+          rule: r.rule,
+          amount: r.amount.toString(),
+          limit: r.limit,
+        };
+      });
+      return {
+        rulesVersion: RULES_VERSION,
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        season: { id: state.season.id, status: state.season.status },
+        paused: state.paused,
+        apps: ALLOWED_APPS.map((a) => ({ app: a, enabled: Boolean(state.apps[a]?.enabled) })),
+        rewards,
+        limits: {
+          routinePer24h: SHARED_LIMITS.routinePer24h.toString(),
+          b1ToB3ProjectsPer7d: SHARED_LIMITS.b1ToB3ProjectsPer7d,
+          b4Per30d: SHARED_LIMITS.b4Per30d,
+          seasonTotal: SHARED_LIMITS.seasonTotal.toString(),
+          linkedWallets: SHARED_LIMITS.linkedWallets,
+          globalPayoutApprovalsPer24h: SHARED_LIMITS.globalPayoutApprovalsPer24h.toString(),
+        },
+        disclaimer: DISCLAIMER,
+      };
+    });
+  }
+
+  async createChallenge({ app, sessionToken, body }) {
+    return this.enqueue(async () => {
+      assertAllowedKeys(body, new Set(["purpose", "publicKey"]), "challenge");
+      const purpose = body.purpose;
+      if (!["session", "link_wallet", "register_agent"].includes(purpose)) {
+        throw new ApiError(400, "invalid_request", "Invalid challenge purpose.");
+      }
+      const pkHex = normalizeHex(body.publicKey, 2592);
+      if (!pkHex) {
+        throw new ApiError(400, "invalid_request", "publicKey must be a 2592-byte ML-DSA-87 hex key.");
+      }
+      const targetAddress = deriveThyreosAddress(pkHex);
+      const state = await this._loadState();
+      const nowMs = this.now();
+
+      let builder = null;
+      if (purpose === "session") {
+        const builderId = state.walletToBuilder[targetAddress];
+        builder = builderId ? state.builders[builderId] : null;
+        if (!builder || builder.payoutWallet !== targetAddress) {
+          throw new ApiError(
+            401,
+            "invalid_proof",
+            "Only a provisioned persistent payout wallet can start a session.",
+          );
+        }
+        if (builder.excluded) {
+          throw new ApiError(403, "builder_excluded", "Builder account is excluded from rewards.");
+        }
+      } else {
+        ({ builder } = this._requireSession(state, app, sessionToken));
+        if (builder.excluded) {
+          throw new ApiError(403, "builder_excluded", "Builder account is excluded from rewards.");
+        }
+        if (purpose === "link_wallet") {
+          const existingOwner = state.walletToBuilder[targetAddress];
+          if (existingOwner && existingOwner !== builder.builderId) {
+            throw new ApiError(409, "link_conflict", "Wallet is already linked to another builder.");
+          }
+          if (!builder.wallets.includes(targetAddress) && builder.wallets.length >= SHARED_LIMITS.linkedWallets) {
+            throw new ApiError(409, "wallet_limit_reached", "Builder already has 3 linked wallets.");
+          }
+        } else if (purpose === "register_agent") {
+          if (builder.wallets.includes(targetAddress) || state.walletToBuilder[targetAddress]) {
+            throw new ApiError(409, "link_conflict", "Agent key must be separate from wallet keys.");
+          }
+          const dupAgent = Object.values(state.agents).find((a) => a.agentAddress === targetAddress);
+          if (dupAgent) {
+            throw new ApiError(409, "link_conflict", "Agent key is already registered.");
+          }
+        }
+      }
+
+      const challengeId = this._nextId(state, "challenge", "ch");
+      const expiresAtMs = nowMs + CHALLENGE_TTL_MS;
+      const expiresAt = new Date(expiresAtMs).toISOString();
+      const messageObj = {
+        domain: `thyreos/rewards/${purpose}/v1`,
+        purpose,
+        challengeId,
+        nonce: randomHex(32),
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        app,
+        builderId: builder.builderId,
+        payoutWallet: builder.payoutWallet,
+        targetAddress,
+        expiresAt,
+      };
+      const message = canonicalJson(messageObj);
+      state.challenges[challengeId] = {
+        challengeId,
+        purpose,
+        app,
+        builderId: builder.builderId,
+        payoutWallet: builder.payoutWallet,
+        targetPublicKey: pkHex,
+        targetAddress,
+        message,
+        expiresAtMs,
+        expiresAt,
+        used: false,
+      };
+      await this._saveState(state);
+      return {
+        status: 201,
+        body: {
+          challengeId,
+          message,
+          context: REWARDS_SIGN_CONTEXT,
+          expiresAt,
+        },
+      };
+    });
+  }
+
+  async completeChallenge({ app, sessionToken, challengeId, body }) {
+    return this.enqueue(async () => {
+      assertAllowedKeys(body, new Set(["proofs"]), "challenge completion");
+      if (!Array.isArray(body.proofs) || body.proofs.length === 0 || body.proofs.length > 2) {
+        throw new ApiError(400, "invalid_request", "proofs must be a non-empty array of signature proofs.");
+      }
+      const state = await this._loadState();
+      const ch = state.challenges[challengeId];
+      if (!ch || ch.app !== app) {
+        throw new ApiError(404, "not_found", "Challenge not found.");
+      }
+      if (ch.used) {
+        throw new ApiError(409, "invalid_state", "Challenge was already completed.");
+      }
+      const nowMs = this.now();
+      if (nowMs > ch.expiresAtMs) {
+        throw new ApiError(410, "expired", "Challenge expired.");
+      }
+
+      const builder = state.builders[ch.builderId];
+      if (!builder) throw new ApiError(404, "not_found", "Builder not found.");
+      if (ch.purpose !== "session") {
+        const { builder: sessBuilder } = this._requireSession(state, app, sessionToken);
+        if (sessBuilder.builderId !== ch.builderId) {
+          throw new ApiError(404, "not_found", "Challenge not found.");
+        }
+      }
+
+      const verifiedAddresses = new Set();
+      for (const proof of body.proofs) {
+        assertAllowedKeys(proof, new Set(["publicKey", "signature"]), "proof");
+        const pkHex = normalizeHex(proof.publicKey, 2592);
+        const sigHex = normalizeHex(proof.signature, 4627);
+        if (!pkHex || !sigHex) {
+          throw new ApiError(401, "invalid_proof", "Malformed ML-DSA-87 publicKey or signature.");
+        }
+        const ok = verifyMlDsa87(pkHex, ch.message, sigHex, REWARDS_SIGN_CONTEXT);
+        if (!ok) {
+          throw new ApiError(401, "invalid_proof", "ML-DSA-87 signature verification failed.");
+        }
+        verifiedAddresses.add(deriveThyreosAddress(pkHex));
+      }
+
+      if (!verifiedAddresses.has(ch.payoutWallet)) {
+        throw new ApiError(401, "invalid_proof", "Persistent payout wallet signature is required.");
+      }
+      if (ch.purpose !== "session" && !verifiedAddresses.has(ch.targetAddress)) {
+        throw new ApiError(401, "invalid_proof", "Target wallet or agent signature is required.");
+      }
+
+      ch.used = true;
+
+      if (ch.purpose === "session") {
+        const token = `sess_${randomHex(24)}`;
+        const expiresAtMs = nowMs + SESSION_TTL_MS;
+        const expiresAt = new Date(expiresAtMs).toISOString();
+        state.sessions[token] = {
+          token,
+          app,
+          builderId: builder.builderId,
+          expiresAtMs,
+          expiresAt,
+        };
+        await this._saveState(state);
+        return {
+          status: 200,
+          body: {
+            purpose: "session",
+            builderId: builder.builderId,
+            sessionToken: token,
+            expiresAt,
+          },
+        };
+      }
+
+      if (ch.purpose === "link_wallet") {
+        const existingOwner = state.walletToBuilder[ch.targetAddress];
+        if (existingOwner && existingOwner !== builder.builderId) {
+          throw new ApiError(409, "link_conflict", "Wallet is already linked to another builder.");
+        }
+        if (!builder.wallets.includes(ch.targetAddress)) {
+          if (builder.wallets.length >= SHARED_LIMITS.linkedWallets) {
+            throw new ApiError(409, "wallet_limit_reached", "Builder already has 3 linked wallets.");
+          }
+          builder.wallets.push(ch.targetAddress);
+          state.walletToBuilder[ch.targetAddress] = builder.builderId;
+        }
+        this._audit(state, builder.builderId, "wallet_linked", { wallet: ch.targetAddress, app });
+        await this._saveState(state);
+        return {
+          status: 200,
+          body: {
+            purpose: "link_wallet",
+            builderId: builder.builderId,
+            wallet: ch.targetAddress,
+            payoutWallet: builder.payoutWallet,
+            linkedWalletCount: builder.wallets.length,
+          },
+        };
+      }
+
+      const agentId = this._nextId(state, "agent", "agt");
+      state.agents[agentId] = {
+        agentId,
+        builderId: builder.builderId,
+        agentAddress: ch.targetAddress,
+        publicKeyHex: ch.targetPublicKey,
+        createdAt: new Date(nowMs).toISOString(),
+      };
+      builder.agents.push(agentId);
+      this._audit(state, builder.builderId, "agent_registered", { agentId, agentAddress: ch.targetAddress, app });
+      await this._saveState(state);
+      return {
+        status: 200,
+        body: {
+          purpose: "register_agent",
+          builderId: builder.builderId,
+          agentId,
+          agentAddress: ch.targetAddress,
+        },
+      };
+    });
+  }
+
+  async getBuilder({ app, sessionToken }) {
+    return this.enqueue(async () => {
+      const state = await this._loadState();
+      const { builder } = this._requireSession(state, app, sessionToken);
+      const nowMs = this.now();
+      const al = this._computeAllowance(state, builder, app, nowMs);
+      const cfg = APP_CONFIG[app];
+      const recentActions = Object.values(state.actions)
+        .filter((a) => a.builderId === builder.builderId && a.app === app)
+        .sort((a, b) => b.createdAtMs - a.createdAtMs)
+        .slice(0, 20)
+        .map((a) => ({
+          actionId: a.actionId,
+          status: this._deriveActionStatus(state, a),
+          createdAt: a.createdAt,
+        }));
+
+      return {
+        builderId: builder.builderId,
+        payoutWallet: builder.payoutWallet,
+        wallets: [...builder.wallets],
+        agents: builder.agents.map((id) => ({
+          agentId: id,
+          agentAddress: state.agents[id]?.agentAddress,
+        })),
+        allowance: {
+          routineRemaining24h: al.routineRemaining24h.toString(),
+          seasonRemaining: al.seasonRemaining.toString(),
+          actions: {
+            first: {
+              rule: cfg.firstRule,
+              remaining: al.firstRemaining,
+              nextAvailableAt: null,
+            },
+            repeat: {
+              rule: cfg.repeatRule,
+              remaining: al.repeatRemaining,
+              nextAvailableAt: al.nextRepeatAt,
+            },
+          },
+          b1ToB3ProjectsRemaining7d: al.b1ToB3ProjectsRemaining7d,
+          b4Remaining30d: al.b4Remaining30d,
+          nextAvailableAt: al.nextAvailableAt,
+        },
+        capReached: al.capReached,
+        recentActions,
+        disclaimer: DISCLAIMER,
+      };
+    });
+  }
+
+  async registerAction({ app, sessionToken, body }) {
+    return this.enqueue(async () => {
+      assertAllowedKeys(
+        body,
+        new Set([
+          "networkId",
+          "chainId",
+          "actionType",
+          "sender",
+          "projectId",
+          "agentId",
+          "milestones",
+          "acceptPartial",
+          "details",
+        ]),
+        "action registration",
+      );
+      assertPinnedNetwork(body);
+      const state = await this._loadState();
+
+      if (state.paused) {
+        throw new ApiError(503, "service_paused", "Reward registrations are paused by the operator.", {
+          retryable: true,
+        });
+      }
+      if (state.season.status !== "open") {
+        throw new ApiError(503, "season_closed", "No funded reward season is currently open.", {
+          retryable: false,
+        });
+      }
+      if (!state.apps[app]?.enabled) {
+        throw new ApiError(
+          403,
+          "app_disabled",
+          "Rewards for this app are disabled until its Thyreos testnet transactions are verified.",
+          { details: { app } },
+        );
+      }
+
+      const { builder } = this._requireSession(state, app, sessionToken);
+      if (builder.excluded) {
+        throw new ApiError(403, "builder_excluded", "Builder account is excluded from rewards.");
+      }
+
+      const cfg = APP_CONFIG[app];
+      if (body.actionType !== cfg.actionType) {
+        throw new ApiError(403, "action_not_allowed", `App ${app} cannot register actionType ${body.actionType}.`);
+      }
+
+      const sender = normalizeHex(body.sender, 32);
+      if (!sender || isAllZeroHex(sender)) {
+        throw new ApiError(400, "invalid_request", "sender must be a 64-character hex Thyreos address.");
+      }
+      if (!builder.wallets.includes(sender)) {
+        throw new ApiError(403, "wallet_not_linked", "sender wallet is not linked to this builder.");
+      }
+
+      assertClientId(body.projectId, "projectId");
+      const projectId = body.projectId;
+
+      const agentId = body.agentId ?? null;
+      if (agentId !== null) {
+        const agent = state.agents[agentId];
+        if (!agent || agent.builderId !== builder.builderId) {
+          throw new ApiError(403, "wallet_not_linked", "agentId is not registered to this builder.");
+        }
+      }
+
+      const requestedMilestones = body.milestones ?? [];
+      if (!Array.isArray(requestedMilestones)) {
+        throw new ApiError(400, "invalid_request", "milestones must be an array.");
+      }
+      const uniqueMilestones = [...new Set(requestedMilestones)];
+      for (const m of uniqueMilestones) {
+        if (!cfg.allowedMilestones.includes(m)) {
+          throw new ApiError(403, "action_not_allowed", `Milestone ${m} is not allowed for app ${app}.`);
+        }
+      }
+      if (uniqueMilestones.length > 0 && !agentId) {
+        throw new ApiError(400, "invalid_request", "Milestones B1 to B4 require a registered agentId.");
+      }
+
+      // Check first_action_in_progress
+      const activeFirst = Object.values(state.rewards).find(
+        (r) =>
+          r.builderId === builder.builderId &&
+          r.rule === cfg.firstRule &&
+          OUTSTANDING_REWARD_STATUSES.has(r.status),
+      );
+      if (activeFirst) {
+        throw new ApiError(
+          409,
+          "first_action_in_progress",
+          "Your first-time action in this app is still unresolved.",
+        );
+      }
+
+      const paidFirst = Object.values(state.rewards).find(
+        (r) =>
+          r.builderId === builder.builderId &&
+          r.rule === cfg.firstRule &&
+          r.status === "paid",
+      );
+      const routineRuleId = paidFirst ? cfg.repeatRule : cfg.firstRule;
+      const routineRule = REWARD_RULES[routineRuleId];
+
+      // Validate app-specific details
+      const details = body.details;
+      let underlyingKey;
+      let underlyingId;
+      let normalizedDetails;
+      let isSample = false;
+
+      if (app === "agent-bv") {
+        assertAllowedKeys(
+          details,
+          new Set([
+            "botId",
+            "projectFingerprint",
+            "projectDescription",
+            "revisionHash",
+            "changeDescription",
+            "sample",
+            "sourceChainId",
+            "reusedProject",
+          ]),
+          "details",
+        );
+        assertText(details.botId, "botId", 64);
+        const fp = normalizeHex(details.projectFingerprint, 32);
+        if (!fp) throw new ApiError(400, "invalid_request", "Invalid projectFingerprint.");
+        assertText(details.projectDescription, "projectDescription", 500);
+        const revHash = normalizeRevisionHash(details.revisionHash);
+        if (!revHash) throw new ApiError(400, "invalid_request", "revisionHash must be 40 or 64 hex chars.");
+        const srcChain = Number(details.sourceChainId);
+        if (REFUSED_SOURCE_CHAIN_IDS.has(srcChain) || !ALLOWED_AGENT_BV_SOURCE_CHAINS.has(srcChain)) {
+          throw new ApiError(400, "wrong_network", "sourceChainId must be allowed testnet 84532; mainnet refused.");
+        }
+        isSample = details.sample === true || fp === AGENT_BV_SAMPLE_FINGERPRINT;
+        if (isSample && (routineRuleId !== "A1" || uniqueMilestones.length > 0)) {
+          throw new ApiError(409, "sample_not_eligible", "Sample data can earn only the one-time A1 reward.");
+        }
+        let reusedProject = null;
+        if (details.reusedProject !== null && details.reusedProject !== undefined) {
+          assertAllowedKeys(details.reusedProject, new Set(["ownerBuilderId", "projectId"]), "reusedProject");
+          assertClientId(details.reusedProject.ownerBuilderId, "ownerBuilderId");
+          assertClientId(details.reusedProject.projectId, "projectId");
+          if (details.reusedProject.ownerBuilderId === builder.builderId) {
+            throw new ApiError(422, "not_rewardable", "Cannot count your own wallet as an independent B4 user.");
+          }
+          reusedProject = {
+            ownerBuilderId: details.reusedProject.ownerBuilderId,
+            projectId: details.reusedProject.projectId,
+          };
+        }
+        // For A2, if same projectId was already rewarded/active, require changeDescription
+        const sameProjectPrior = Object.values(state.actions).find(
+          (a) =>
+            a.app === "agent-bv" &&
+            a.builderId === builder.builderId &&
+            a.projectId === projectId &&
+            a.rewardIds.some((rid) => this._countsTowardLimit(state.rewards[rid])),
+        );
+        if (routineRuleId === "A2" && sameProjectPrior) {
+          if (!details.changeDescription || typeof details.changeDescription !== "string" || !details.changeDescription.trim()) {
+            throw new ApiError(
+              400,
+              "invalid_request",
+              "A2 revision of an existing project requires a non-empty changeDescription.",
+            );
+          }
+        }
+        if (details.changeDescription !== null && details.changeDescription !== undefined) {
+          assertText(details.changeDescription, "changeDescription", 500);
+        }
+        underlyingId = `${projectId}:${revHash}`;
+        underlyingKey = `agent-bv:${builder.builderId}:${projectId}:${revHash}`;
+        normalizedDetails = {
+          botId: details.botId.trim(),
+          projectFingerprint: fp,
+          projectDescription: details.projectDescription,
+          revisionHash: revHash,
+          changeDescription: details.changeDescription ?? null,
+          sample: isSample,
+          sourceChainId: srcChain,
+          reusedProject,
+        };
+      } else if (app === "pos") {
+        assertAllowedKeys(
+          details,
+          new Set([
+            "saleId",
+            "merchantHash",
+            "customerHash",
+            "projectFingerprint",
+            "projectDescription",
+            "revisionHash",
+          ]),
+          "details",
+        );
+        assertClientId(details.saleId, "saleId");
+        const mHash = normalizeHex(details.merchantHash, 32);
+        const cHash = normalizeHex(details.customerHash, 32);
+        const fp = normalizeHex(details.projectFingerprint, 32);
+        const revHash = normalizeRevisionHash(details.revisionHash);
+        if (!mHash || !cHash || !fp || !revHash) {
+          throw new ApiError(400, "invalid_request", "Invalid POS hashes or revisionHash.");
+        }
+        if (mHash === cHash) {
+          throw new ApiError(422, "not_rewardable", "merchantHash and customerHash must differ.");
+        }
+        assertText(details.projectDescription, "projectDescription", 500);
+        underlyingId = details.saleId;
+        underlyingKey = `pos:${details.saleId}`;
+        normalizedDetails = {
+          saleId: details.saleId,
+          merchantHash: mHash,
+          customerHash: cHash,
+          projectFingerprint: fp,
+          projectDescription: details.projectDescription,
+          revisionHash: revHash,
+        };
+      } else {
+        assertAllowedKeys(
+          details,
+          new Set([
+            "migrationId",
+            "sourceNetwork",
+            "assetId",
+            "sourceTx",
+            "reversalOf",
+            "projectFingerprint",
+            "projectDescription",
+            "revisionHash",
+          ]),
+          "details",
+        );
+        assertClientId(details.migrationId, "migrationId");
+        if (!ALLOWED_MIGRATION_SOURCE_NETWORKS.has(details.sourceNetwork)) {
+          throw new ApiError(400, "wrong_network", "sourceNetwork is not an allowed testnet.");
+        }
+        if (details.reversalOf !== null && details.reversalOf !== undefined) {
+          throw new ApiError(422, "not_rewardable", "Reversing a migration is not rewardable.");
+        }
+        assertClientId(details.assetId, "assetId");
+        const fp = normalizeHex(details.projectFingerprint, 32);
+        const revHash = normalizeRevisionHash(details.revisionHash);
+        if (!fp || !revHash) {
+          throw new ApiError(400, "invalid_request", "Invalid migration fingerprint or revisionHash.");
+        }
+        assertText(details.projectDescription, "projectDescription", 500);
+        underlyingId = details.migrationId;
+        underlyingKey = `migration:${details.migrationId}`;
+        normalizedDetails = {
+          migrationId: details.migrationId,
+          sourceNetwork: details.sourceNetwork,
+          assetId: details.assetId,
+          sourceTx: details.sourceTx ?? null,
+          reversalOf: null,
+          projectFingerprint: fp,
+          projectDescription: details.projectDescription,
+          revisionHash: revHash,
+        };
+      }
+
+      // Duplicate underlying action check
+      const existingUnderlying = state.underlyingKeys[underlyingKey];
+      if (existingUnderlying) {
+        const prevAct = state.actions[existingUnderlying];
+        const stillBlocks =
+          prevAct &&
+          prevAct.rewardIds.some((rid) => this._countsTowardLimit(state.rewards[rid]));
+        if (stillBlocks) {
+          throw new ApiError(409, "duplicate_action", "This underlying action is already registered or rewarded.");
+        }
+      }
+
+      // Compute builder limits
+      const nowMs = this.now();
+      const al = this._computeAllowance(state, builder, app, nowMs);
+      if (routineRuleId === cfg.repeatRule && al.repeatRemaining <= 0) {
+        throw new ApiError(409, "cap_reached", "Daily repeat count limit reached for this app.", {
+          details: {
+            limit: routineRuleId,
+            nextAvailableAt: al.nextRepeatAt,
+          },
+        });
+      }
+
+      const fullRoutineAmount = agentId ? routineRule.agent : routineRule.manual;
+      const manualRoutineAmount = routineRule.manual;
+      const availableRoutine =
+        al.routineRemaining24h < al.seasonRemaining ? al.routineRemaining24h : al.seasonRemaining;
+
+      if (availableRoutine <= 0n) {
+        throw new ApiError(409, "cap_reached", "Builder reward allowance is exhausted.", {
+          details: {
+            requestedAmount: fullRoutineAmount.toString(),
+            availableAmount: "0",
+            limit: al.seasonRemaining === 0n ? "seasonTotal" : "routinePer24h",
+            nextAvailableAt: al.nextAvailableAt,
+            options: ["skip"],
+          },
+        });
+      }
+
+      let reservedRoutineAmount = fullRoutineAmount;
+      let fallbackManualAmount = manualRoutineAmount;
+      if (availableRoutine < fullRoutineAmount) {
+        const accepted =
+          body.acceptPartial !== null && body.acceptPartial !== undefined
+            ? toBigIntSafe(body.acceptPartial)
+            : null;
+        if (accepted === null || accepted !== availableRoutine) {
+          throw new ApiError(
+            409,
+            "cap_reached",
+            "Only part of this reward fits under the current limit.",
+            {
+              details: {
+                requestedAmount: fullRoutineAmount.toString(),
+                availableAmount: availableRoutine.toString(),
+                limit: al.seasonRemaining < al.routineRemaining24h ? "seasonTotal" : "routinePer24h",
+                nextAvailableAt: al.nextAvailableAt,
+                options: ["accept_partial", "skip"],
+              },
+            },
+          );
+        }
+        reservedRoutineAmount = availableRoutine;
+        fallbackManualAmount =
+          manualRoutineAmount < availableRoutine ? manualRoutineAmount : availableRoutine;
+      }
+
+      // Resolve milestones (at most one of B1/B2/B3 per project; pick largest if multiple requested)
+      const plannedRewards = [
+        {
+          rule: routineRuleId,
+          tier: agentId ? "agent_evidenced" : "manual",
+          amount: reservedRoutineAmount,
+          fallbackAmount: fallbackManualAmount,
+        },
+      ];
+
+      const b123 = uniqueMilestones.filter((m) => ["B1", "B2", "B3"].includes(m));
+      if (b123.length > 0) {
+        b123.sort((a, b) => Number(REWARD_RULES[b].amount - REWARD_RULES[a].amount));
+        const chosen = b123[0];
+        const priorProjectMilestone = Object.values(state.rewards).find(
+          (r) =>
+            r.builderId === builder.builderId &&
+            r.projectId === projectId &&
+            ["B1", "B2", "B3"].includes(r.rule) &&
+            this._countsTowardLimit(r),
+        );
+        if (priorProjectMilestone) {
+          throw new ApiError(409, "duplicate_action", "This project already has a B1 to B3 milestone.");
+        }
+        if (al.b1ToB3ProjectsRemaining7d <= 0) {
+          throw new ApiError(409, "cap_reached", "Weekly B1 to B3 project milestone limit reached.");
+        }
+        plannedRewards.push({
+          rule: chosen,
+          tier: "milestone",
+          amount: REWARD_RULES[chosen].amount,
+          fallbackAmount: 0n,
+        });
+      }
+
+      if (uniqueMilestones.includes("B4")) {
+        const priorB4Project = Object.values(state.rewards).find(
+          (r) =>
+            r.builderId === builder.builderId &&
+            r.projectId === projectId &&
+            r.rule === "B4" &&
+            this._countsTowardLimit(r),
+        );
+        if (priorB4Project) {
+          throw new ApiError(409, "duplicate_action", "This project already has a B4 milestone.");
+        }
+        if (al.b4Remaining30d <= 0) {
+          throw new ApiError(409, "cap_reached", "30-day B4 milestone limit reached.", {
+            details: { limit: "b4Per30d", nextAvailableAt: al.nextB4At },
+          });
+        }
+        plannedRewards.push({
+          rule: "B4",
+          tier: "milestone",
+          amount: REWARD_RULES.B4.amount,
+          fallbackAmount: 0n,
+        });
+      }
+
+      // Automatic B5 check: first qualifying action in all three apps
+      if (routineRuleId === cfg.firstRule) {
+        const alreadyHasB5 = Object.values(state.rewards).some(
+          (r) => r.builderId === builder.builderId && r.rule === "B5" && this._countsTowardLimit(r),
+        );
+        if (!alreadyHasB5) {
+          const otherApps = ALLOWED_APPS.filter((a) => a !== app);
+          const othersDone = otherApps.every((other) => {
+            const otherFirst = APP_CONFIG[other].firstRule;
+            return Object.values(state.rewards).some(
+              (r) =>
+                r.builderId === builder.builderId &&
+                r.rule === otherFirst &&
+                (r.status === "paid" || r.status === "approved"),
+            );
+          });
+          if (othersDone) {
+            plannedRewards.push({
+              rule: "B5",
+              tier: "bonus",
+              amount: REWARD_RULES.B5.amount,
+              fallbackAmount: REWARD_RULES.B5.amount,
+            });
+          }
+        }
+      }
+
+      // Verify total planned rewards fit in season limit
+      const totalPlannedAmount = plannedRewards.reduce((sum, p) => sum + p.amount, 0n);
+      if (totalPlannedAmount > al.seasonRemaining) {
+        throw new ApiError(409, "cap_reached", "Planned rewards exceed remaining builder season allowance.", {
+          details: {
+            requestedAmount: totalPlannedAmount.toString(),
+            availableAmount: al.seasonRemaining.toString(),
+            limit: "seasonTotal",
+          },
+        });
+      }
+
+      // Solvency check against funded pool
+      const maxFeePerPayout = BigInt(state.pool.maxFeePerPayout || "0");
+      const totalPlannedFees = maxFeePerPayout * BigInt(plannedRewards.length);
+      const metrics = this._poolMetrics(state);
+      if (metrics.totalOutstanding + totalPlannedAmount + totalPlannedFees > metrics.funded) {
+        throw new ApiError(
+          503,
+          "pool_insufficient",
+          "Reward pool cannot cover this reservation and its maximum payout fees.",
+          { retryable: false },
+        );
+      }
+
+      // Read pinned chain height & sender nonce (fails closed on chain mismatch/timeout)
+      let heightInfo;
+      let senderNonceInfo;
+      try {
+        [heightInfo, senderNonceInfo] = await Promise.all([
+          this.chainClient.getHeight(),
+          this.chainClient.getNonce(sender),
+        ]);
+      } catch {
+        throw new ApiError(
+          503,
+          "chain_unavailable",
+          "Unable to verify pinned Thyreos testnet height and sender nonce.",
+          { retryable: true },
+        );
+      }
+
+      const actionId = this._nextId(state, "action", "act");
+      const createdAt = new Date(nowMs).toISOString();
+      const expiresAtMs = nowMs + RESERVATION_TTL_MS;
+      const expiresAt = new Date(expiresAtMs).toISOString();
+
+      const bindingRecord = {
+        domain: cfg.bindingDomain,
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        app,
+        actionType: cfg.actionType,
+        builderId: builder.builderId,
+        actionId,
+        sender,
+        projectId,
+        underlyingId,
+        detailsHash: computeDetailsHash(normalizedDetails),
+        salt: randomHex(32),
+      };
+
+      const issuedSec = Math.floor(nowMs / 1000);
+      const stampBase =
+        app === "agent-bv"
+          ? {
+              botId: normalizedDetails.botId,
+              sourceChainId: normalizedDetails.sourceChainId,
+              attestorHex: sender,
+              issuedAt: issuedSec,
+              expiresAt: issuedSec + 86400,
+              sequence: 1,
+              allowlistEpoch: 1,
+              denied: 0,
+              thyreosChainId: PINNED_CHAIN_ID,
+            }
+          : null;
+
+      const { commitment, stamp } = computeActionCommitment(app, bindingRecord, stampBase);
+
+      const agentTask = agentId
+        ? {
+            taskId: this._nextId(state, "task", "task"),
+            nonce: randomHex(32),
+          }
+        : null;
+
+      const rewardIds = [];
+      for (const p of plannedRewards) {
+        const rewardId = this._nextId(state, "reward", "rwd");
+        state.rewards[rewardId] = {
+          rewardId,
+          actionId,
+          app,
+          builderId: builder.builderId,
+          projectId,
+          seasonId: state.season.id,
+          rulesVersion: RULES_VERSION,
+          rule: p.rule,
+          tier: p.tier,
+          amount: p.amount.toString(),
+          fallbackAmount: p.fallbackAmount.toString(),
+          reservedAmount: p.amount.toString(),
+          reservedMaxFee: maxFeePerPayout.toString(),
+          status: "reserved",
+          reason: null,
+          review: null,
+          payoutTx: null,
+          payoutBatchId: null,
+          appealUsed: false,
+          appeal: null,
+          createdAtMs: nowMs,
+          approvedAtMs: null,
+          paidAtMs: null,
+        };
+        rewardIds.push(rewardId);
+      }
+
+      const actionRecord = {
+        actionId,
+        app,
+        actionType: cfg.actionType,
+        builderId: builder.builderId,
+        sender,
+        payoutWallet: builder.payoutWallet,
+        projectId,
+        underlyingKey,
+        underlyingId,
+        agentId,
+        agentTask,
+        details: normalizedDetails,
+        bindingRecord,
+        stamp,
+        commitment,
+        registeredAfterHeight: heightInfo.height,
+        registeredSenderNonce: senderNonceInfo.next,
+        createdAtMs: nowMs,
+        createdAt,
+        expiresAtMs,
+        expiresAt,
+        submittedAtMs: null,
+        tx: null,
+        verification: null,
+        agentEvidence: null,
+        milestoneEvidence: null,
+        operatorFlag: null,
+        rewardIds,
+      };
+
+      state.actions[actionId] = actionRecord;
+      state.underlyingKeys[underlyingKey] = actionId;
+      this._audit(state, builder.builderId, "action_registered", {
+        actionId,
+        app,
+        rules: plannedRewards.map((p) => p.rule),
+        totalReserved: totalPlannedAmount.toString(),
+      });
+      await this._saveState(state);
+
+      return {
+        status: 201,
+        body: this._formatAction(state, actionRecord, { includeRegistrationFields: true }),
+      };
+    });
+  }
+
+  async submitTransaction({ app, sessionToken, actionId, body }) {
+    return this.enqueue(async () => {
+      const allowed =
+        app === "migration"
+          ? new Set(["networkId", "chainId", "tx", "sourceTx"])
+          : new Set(["networkId", "chainId", "tx"]);
+      assertAllowedKeys(body, allowed, "submission");
+      assertPinnedNetwork(body);
+      const tx = normalizeHex(body.tx, 32);
+      if (!tx || isAllZeroHex(tx)) {
+        throw new ApiError(400, "invalid_request", "tx must be a 64-character hex Thyreos transaction id.");
+      }
+
+      const state = await this._loadState();
+      const { builder } = this._requireSession(state, app, sessionToken);
+      const action = state.actions[actionId];
+      if (!action || action.app !== app || action.builderId !== builder.builderId) {
+        throw new ApiError(404, "not_found", "Action not found.");
+      }
+
+      const nowMs = this.now();
+      if (action.tx) {
+        if (action.tx === tx) {
+          return { status: 200, body: this._formatAction(state, action) };
+        }
+        throw new ApiError(409, "submission_conflict", "A different transaction is already attached to this action.");
+      }
+
+      const currentStatus = this._deriveActionStatus(state, action);
+      if (currentStatus === "expired" || nowMs > action.expiresAtMs) {
+        throw new ApiError(410, "expired", "Action registration expired before submission.");
+      }
+
+      if (app === "migration" && body.sourceTx !== undefined && body.sourceTx !== null) {
+        if (action.details.sourceTx && action.details.sourceTx !== body.sourceTx) {
+          throw new ApiError(409, "submission_conflict", "sourceTx does not match the registered value.");
+        }
+        action.details.sourceTx = body.sourceTx;
+      }
+
+      const txKey = `${PINNED_CHAIN_ID}:${tx}`;
+      const existingTxAction = state.txToAction[txKey];
+      if (existingTxAction && existingTxAction !== actionId) {
+        throw new ApiError(409, "duplicate_action", "This transaction hash is already registered to another action.");
+      }
+
+      action.tx = tx;
+      action.submittedAtMs = nowMs;
+      state.txToAction[txKey] = actionId;
+      for (const rid of action.rewardIds) {
+        const r = state.rewards[rid];
+        if (r.status === "reserved") {
+          r.status = "pending";
+          r.reason = "awaiting_inclusion";
+        }
+      }
+
+      this._audit(state, builder.builderId, "tx_submitted", { actionId, tx });
+      await this._verifyActionLocked(state, action, nowMs);
+      await this._saveState(state);
+
+      return { status: 202, body: this._formatAction(state, action) };
+    });
+  }
+
+  async submitEvidence({ app, sessionToken, actionId, body }) {
+    return this.enqueue(async () => {
+      assertAllowedKeys(body, new Set(["agentEvidence", "milestoneEvidence"]), "evidence");
+      if (!body.agentEvidence && !body.milestoneEvidence) {
+        throw new ApiError(400, "invalid_request", "Provide agentEvidence, milestoneEvidence, or both.");
+      }
+      const state = await this._loadState();
+      const { builder } = this._requireSession(state, app, sessionToken);
+      const action = state.actions[actionId];
+      if (!action || action.app !== app || action.builderId !== builder.builderId) {
+        throw new ApiError(404, "not_found", "Action not found.");
+      }
+      if (!action.tx) {
+        throw new ApiError(409, "invalid_state", "Submit the transaction before submitting evidence.");
+      }
+      const nowMs = this.now();
+
+      if (body.agentEvidence) {
+        if (!action.agentId || !action.agentTask) {
+          throw new ApiError(409, "invalid_state", "Action was not registered with an agentId.");
+        }
+        const routineReward = action.rewardIds
+          .map((id) => state.rewards[id])
+          .find((r) => REWARD_RULES[r.rule]?.kind === "routine");
+        if (
+          routineReward &&
+          ["approved", "paying", "paid"].includes(routineReward.status) &&
+          !action.agentEvidence
+        ) {
+          throw new ApiError(409, "invalid_state", "Evidence arrived too late to change an approved reward.");
+        }
+        const ev = body.agentEvidence;
+        assertAllowedKeys(ev, new Set(["taskId", "nonce", "tx", "toolActionsHash", "proof"]), "agentEvidence");
+        const evTx = normalizeHex(ev.tx, 32);
+        const toolHash = normalizeHex(ev.toolActionsHash, 32);
+        if (
+          ev.taskId !== action.agentTask.taskId ||
+          ev.nonce !== action.agentTask.nonce ||
+          evTx !== action.tx ||
+          !toolHash
+        ) {
+          throw new ApiError(400, "invalid_request", "agentEvidence does not match action task, nonce, or tx.");
+        }
+        assertAllowedKeys(ev.proof, new Set(["publicKey", "signature"]), "agentEvidence.proof");
+        const pkHex = normalizeHex(ev.proof.publicKey, 2592);
+        const sigHex = normalizeHex(ev.proof.signature, 4627);
+        const agent = state.agents[action.agentId];
+        if (!pkHex || !sigHex || !agent || deriveThyreosAddress(pkHex) !== agent.agentAddress) {
+          throw new ApiError(401, "invalid_proof", "Agent publicKey does not match the registered agent.");
+        }
+        const signedObj = {
+          domain: "thyreos/rewards/agent-evidence/v1",
+          chainId: PINNED_CHAIN_ID,
+          app: action.app,
+          builderId: builder.builderId,
+          actionId: action.actionId,
+          taskId: ev.taskId,
+          nonce: ev.nonce,
+          tx: evTx,
+          toolActionsHash: toolHash,
+        };
+        const ok = verifyMlDsa87(pkHex, canonicalJson(signedObj), sigHex, REWARDS_SIGN_CONTEXT);
+        if (!ok) {
+          throw new ApiError(401, "invalid_proof", "Agent evidence ML-DSA-87 signature is invalid.");
+        }
+        action.agentEvidence = {
+          verified: true,
+          taskId: ev.taskId,
+          toolActionsHash: toolHash,
+          submittedAt: new Date(nowMs).toISOString(),
+        };
+      }
+
+      if (body.milestoneEvidence) {
+        const me = body.milestoneEvidence;
+        assertAllowedKeys(
+          me,
+          new Set(["artifactHash", "demoUrl", "changeSummary", "attestationId"]),
+          "milestoneEvidence",
+        );
+        const artHash = normalizeRevisionHash(me.artifactHash);
+        if (!artHash) throw new ApiError(400, "invalid_request", "Invalid artifactHash.");
+        assertText(me.demoUrl, "demoUrl", 500);
+        if (!/^https?:\/\//i.test(me.demoUrl)) {
+          throw new ApiError(400, "invalid_request", "demoUrl must be an http or https URL.");
+        }
+        assertText(me.changeSummary, "changeSummary", 1000);
+        action.milestoneEvidence = {
+          artifactHash: artHash,
+          demoUrl: me.demoUrl,
+          changeSummary: me.changeSummary,
+          attestationId: me.attestationId ?? null,
+          submittedAt: new Date(nowMs).toISOString(),
+        };
+      }
+
+      this._audit(state, builder.builderId, "evidence_submitted", {
+        actionId,
+        hasAgent: Boolean(body.agentEvidence),
+        hasMilestone: Boolean(body.milestoneEvidence),
+      });
+      await this._verifyActionLocked(state, action, nowMs);
+      await this._saveState(state);
+
+      return { status: 202, body: this._formatAction(state, action) };
+    });
+  }
+
+  async getAction({ app, sessionToken, actionId }) {
+    return this.enqueue(async () => {
+      const state = await this._loadState();
+      const { builder } = this._requireSession(state, app, sessionToken);
+      const action = state.actions[actionId];
+      if (!action || action.app !== app || action.builderId !== builder.builderId) {
+        throw new ApiError(404, "not_found", "Action not found.");
+      }
+      return this._formatAction(state, action);
+    });
+  }
+
+  async appealReward({ app, sessionToken, actionId, body }) {
+    return this.enqueue(async () => {
+      assertAllowedKeys(body, new Set(["rewardId", "reason"]), "appeal");
+      assertClientId(body.rewardId, "rewardId");
+      assertText(body.reason, "reason", 1000);
+      const state = await this._loadState();
+      const { builder } = this._requireSession(state, app, sessionToken);
+      const action = state.actions[actionId];
+      if (!action || action.app !== app || action.builderId !== builder.builderId) {
+        throw new ApiError(404, "not_found", "Action not found.");
+      }
+      const reward = state.rewards[body.rewardId];
+      if (!reward || reward.actionId !== actionId) {
+        throw new ApiError(404, "not_found", "Reward not found for this action.");
+      }
+      if (reward.appealUsed) {
+        throw new ApiError(409, "appeal_already_used", "This reward already used its single appeal.");
+      }
+      const canAppeal =
+        reward.status === "held" ||
+        (reward.status === "rejected" && reward.reason === "confirmed_abuse");
+      if (!canAppeal) {
+        throw new ApiError(
+          409,
+          "invalid_state",
+          "Only held rewards or rewards cancelled for confirmed abuse can be appealed.",
+        );
+      }
+      reward.appealUsed = true;
+      reward.appeal = {
+        reason: body.reason,
+        submittedAt: new Date(this.now()).toISOString(),
+        decision: null,
+      };
+      this._audit(state, builder.builderId, "reward_appealed", {
+        actionId,
+        rewardId: reward.rewardId,
+      });
+      await this._saveState(state);
+      return { status: 202, body: this._formatAction(state, action) };
+    });
+  }
+
+  // ---------------- Internal Verification, Expiration & Payout Engine ----------------
+
+  async _verifyActionLocked(state, action, nowMs) {
+    if (!action.tx) return;
+    const pendingRewards = action.rewardIds
+      .map((id) => state.rewards[id])
+      .filter((r) => r.status === "pending");
+    if (pendingRewards.length === 0) return;
+
+    let txInfo;
+    let finalityInfo;
+    try {
+      txInfo = await this.chainClient.getTransaction(action.tx);
+      if (!txInfo.included) {
+        action.verification = {
+          included: false,
+          blockHeight: null,
+          confirmations: 0,
+          finality: txInfo.finality || "pending",
+        };
+        return;
+      }
+      finalityInfo = await this.chainClient.getFinality(action.tx);
+    } catch {
+      // Fail closed: keep pending on chain read failure
+      return;
+    }
+
+    const confirmations = Math.max(txInfo.confirmations || 0, finalityInfo.confirmations || 0);
+    const finality = finalityInfo.label || txInfo.finality || "";
+    action.verification = {
+      included: true,
+      blockHeight: txInfo.blockHeight,
+      confirmations,
+      finality,
+    };
+
+    const rejectAll = (reason) => {
+      for (const r of pendingRewards) {
+        r.status = "rejected";
+        r.reason = reason;
+        r.reservedAmount = "0";
+        r.reservedMaxFee = "0";
+      }
+    };
+
+    if (txInfo.failed) return rejectAll("transaction_failed");
+    if (txInfo.sender !== action.sender) return rejectAll("sender_mismatch");
+    if (txInfo.blockHeight === null || txInfo.blockHeight <= action.registeredAfterHeight) {
+      return rejectAll("transaction_before_registration");
+    }
+    if (txInfo.amount !== "0") return rejectAll("invalid_anchor_amount");
+    if (txInfo.commitment !== action.commitment) return rejectAll("commitment_mismatch");
+
+    if (action.app === "agent-bv" && action.stamp) {
+      if (action.stamp.denied !== 0) return rejectAll("stamp_denied");
+      if (action.stamp.expiresAt <= Math.floor(nowMs / 1000)) return rejectAll("stamp_expired");
+    }
+
+    if (finality !== "NODE-CLAIMED FINAL") {
+      for (const r of pendingRewards) r.reason = "awaiting_finality";
+      return;
+    }
+
+    for (const r of pendingRewards) {
+      const ruleDef = REWARD_RULES[r.rule];
+      if (ruleDef.kind === "milestone") {
+        if (confirmations < MILESTONE_MIN_CONFIRMATIONS) {
+          r.reason = "awaiting_confirmations";
+          continue;
+        }
+        if (!action.agentEvidence?.verified || !action.milestoneEvidence) {
+          r.reason = "awaiting_evidence";
+          continue;
+        }
+        const holdUntilMs = nowMs + REVIEW_HOLD_MS;
+        r.status = "review";
+        r.reason = "human_review_required";
+        r.review = {
+          holdUntilMs,
+          holdUntil: new Date(holdUntilMs).toISOString(),
+          decision: null,
+        };
+      } else {
+        if (r.tier === "agent_evidenced" && !action.agentEvidence?.verified) {
+          if (nowMs < (action.submittedAtMs || nowMs) + AGENT_EVIDENCE_WAIT_MS) {
+            r.reason = "awaiting_agent_evidence";
+            continue;
+          }
+          // Fall back to manual amount and release the difference
+          r.tier = "manual";
+          r.amount = r.fallbackAmount;
+          r.reservedAmount = r.fallbackAmount;
+        }
+        r.status = "approved";
+        r.reason = null;
+        r.approvedAtMs = nowMs;
+      }
+    }
+  }
+
+  _countIndependentB4Reuses(state, ownerBuilderId, projectId) {
+    const distinctBuilders = new Set();
+    for (const act of Object.values(state.actions)) {
+      if (
+        act.app === "agent-bv" &&
+        act.builderId !== ownerBuilderId &&
+        act.details?.reusedProject?.ownerBuilderId === ownerBuilderId &&
+        act.details?.reusedProject?.projectId === projectId &&
+        act.verification?.included === true &&
+        act.verification?.finality === "NODE-CLAIMED FINAL"
+      ) {
+        distinctBuilders.add(act.builderId);
+      }
+    }
+    return distinctBuilders.size;
+  }
+
+  _checkAttestationAndDenylist(state, action, nowMs) {
+    const builder = state.builders[action.builderId];
+    if (!builder || builder.excluded) return false;
+    if (state.denylist[action.builderId] || state.denylist[action.sender]) return false;
+    if (action.agentId) {
+      const ag = state.agents[action.agentId];
+      if (!ag || state.denylist[action.agentId] || state.denylist[ag.agentAddress]) return false;
+    }
+    const attKey = `${action.builderId}:${action.agentId}:${action.details?.projectFingerprint}`;
+    const att = state.attestations[attKey];
+    if (!att) return false;
+    if (att.denied || att.revoked || att.expiresAtMs <= nowMs) return false;
+    return true;
+  }
+
+  async tick() {
+    return this.enqueue(async () => {
+      const state = await this._loadState();
+      const nowMs = this.now();
+      const summary = {
+        expired: 0,
+        flaggedUncertainExpiry: 0,
+        verifiedChecked: 0,
+        reconciledPaid: 0,
+        batchesBroadcast: 0,
+        livePayoutDisabled: false,
+        hotWalletNeedsTopUp: false,
+        lowPoolAlert: false,
+      };
+
+      // 1. Expiration sweep for unused reservations (> 1 hour)
+      for (const action of Object.values(state.actions)) {
+        if (action.tx || nowMs <= action.expiresAtMs) continue;
+        const hasReserved = action.rewardIds.some((id) => state.rewards[id]?.status === "reserved");
+        if (!hasReserved) continue;
+        try {
+          const nonceInfo = await this.chainClient.getNonce(action.sender);
+          if (nonceInfo.next === action.registeredSenderNonce) {
+            for (const rid of action.rewardIds) {
+              const r = state.rewards[rid];
+              if (r.status === "reserved") {
+                r.status = "expired";
+                r.reason = "reservation_expired";
+                r.reservedAmount = "0";
+                r.reservedMaxFee = "0";
+              }
+            }
+            summary.expired += 1;
+          } else {
+            action.operatorFlag = "uncertain_expiry_nonce_advanced";
+            summary.flaggedUncertainExpiry += 1;
+          }
+        } catch {
+          action.operatorFlag = "uncertain_expiry_chain_unavailable";
+          summary.flaggedUncertainExpiry += 1;
+        }
+      }
+
+      // 2. Verify pending actions
+      for (const action of Object.values(state.actions)) {
+        if (!action.tx) continue;
+        const hasPending = action.rewardIds.some((id) => state.rewards[id]?.status === "pending");
+        if (!hasPending) continue;
+        summary.verifiedChecked += 1;
+        await this._verifyActionLocked(state, action, nowMs);
+      }
+
+      // 3. Reconcile in-flight ("paying") payout batches before broadcasting new ones
+      for (const batch of Object.values(state.payoutBatches)) {
+        if (batch.status !== "paying") continue;
+        try {
+          const txInfo = await this.chainClient.getTransaction(batch.tx);
+          if (!txInfo.included) continue;
+          if (txInfo.failed) {
+            batch.status = "failed";
+            for (const rid of batch.rewardIds) {
+              const r = state.rewards[rid];
+              if (r && r.status === "paying") {
+                r.status = "held";
+                r.reason = "payout_tx_failed";
+              }
+            }
+            this._audit(state, "system", "payout_batch_failed", { batchId: batch.batchId, tx: batch.tx });
+          } else if (txInfo.finality === "NODE-CLAIMED FINAL") {
+            batch.status = "paid";
+            batch.paidAt = new Date(nowMs).toISOString();
+            const hot = BigInt(state.pool.payoutWalletBalance);
+            const amt = BigInt(batch.amount);
+            state.pool.payoutWalletBalance = (hot >= amt ? hot - amt : 0n).toString();
+            for (const rid of batch.rewardIds) {
+              const r = state.rewards[rid];
+              if (r && r.status === "paying") {
+                r.status = "paid";
+                r.payoutTx = batch.tx;
+                r.paidAtMs = nowMs;
+                r.reason = null;
+                r.reservedAmount = "0";
+                r.reservedMaxFee = "0";
+              }
+            }
+            summary.reconciledPaid += 1;
+            this._audit(state, "system", "payout_batch_paid", {
+              batchId: batch.batchId,
+              tx: batch.tx,
+              amount: batch.amount,
+              rewardCount: batch.rewardIds.length,
+            });
+          }
+        } catch {
+          // Keep paying until chain read succeeds
+        }
+      }
+
+      // 4. Batched payouts (only if unpaused, season open, signer & broadcaster present)
+      if (!state.paused && state.season.status === "open" && this.signer && this.broadcaster) {
+        const globalPaidOrPaying24h = Object.values(state.payoutBatches)
+          .filter((b) => (b.status === "paid" || b.status === "paying") && nowMs - b.createdAtMs < ROLLING_24H_MS)
+          .reduce((sum, b) => sum + BigInt(b.amount), 0n);
+
+        let globalRemaining =
+          SHARED_LIMITS.globalPayoutApprovalsPer24h > globalPaidOrPaying24h
+            ? SHARED_LIMITS.globalPayoutApprovalsPer24h - globalPaidOrPaying24h
+            : 0n;
+
+        const approved = Object.values(state.rewards)
+          .filter((r) => r.status === "approved")
+          .sort((a, b) => {
+            // Prioritize Agent BV actions first within a batch (plan section 4)
+            const aPrio = a.app === "agent-bv" ? 0 : 1;
+            const bPrio = b.app === "agent-bv" ? 0 : 1;
+            if (aPrio !== bPrio) return aPrio - bPrio;
+            return (a.approvedAtMs || a.createdAtMs) - (b.approvedAtMs || b.createdAtMs);
+          });
+
+        const byRecipient = new Map();
+        for (const r of approved) {
+          const action = state.actions[r.actionId];
+          if (!action) continue;
+          const ruleDef = REWARD_RULES[r.rule];
+          if (ruleDef.kind === "milestone") {
+            // Re-check denylist/attestation immediately before paying
+            const ok =
+              !state.denylist[action.builderId] &&
+              !state.denylist[action.sender] &&
+              (r.review?.operatorAttestationOverride === true ||
+                this._checkAttestationAndDenylist(state, action, nowMs));
+            if (!ok) {
+              r.status = "held";
+              r.reason = "attestation_or_denylist_failed";
+              continue;
+            }
+          }
+          const amt = BigInt(r.amount);
+          if (amt <= 0n || amt > globalRemaining) continue;
+          globalRemaining -= amt;
+          const list = byRecipient.get(action.payoutWallet) || [];
+          list.push(r);
+          byRecipient.set(action.payoutWallet, list);
+        }
+
+        if (byRecipient.size > 0) {
+          let chainNonce;
+          try {
+            chainNonce = await this.chainClient.getNonce(this.signer.address);
+          } catch {
+            chainNonce = null;
+          }
+          if (chainNonce !== null) {
+            let nextNonce = Math.max(chainNonce.next, state.signerNextNonce || 0);
+            let availableHot = BigInt(state.pool.payoutWalletBalance);
+
+            for (const [recipient, rewardList] of byRecipient.entries()) {
+              const totalAmt = rewardList.reduce((s, r) => s + BigInt(r.amount), 0n);
+              if (totalAmt > availableHot) {
+                summary.hotWalletNeedsTopUp = true;
+                continue;
+              }
+              const signed = this.signer.signTransfer({
+                to: recipient,
+                amount: totalAmt,
+                nonce: nextNonce,
+                networkId: PINNED_NETWORK_ID,
+                chainId: PINNED_CHAIN_ID,
+              });
+              const batchId = this._nextId(state, "batch", "bat");
+              const batch = {
+                batchId,
+                tx: signed.tx,
+                recipient,
+                amount: totalAmt.toString(),
+                nonce: nextNonce,
+                rewardIds: rewardList.map((r) => r.rewardId),
+                status: "paying",
+                createdAtMs: nowMs,
+                createdAt: new Date(nowMs).toISOString(),
+                paidAt: null,
+              };
+              // Write-ahead persistence BEFORE broadcast
+              state.payoutBatches[batchId] = batch;
+              state.signerNextNonce = nextNonce + 1;
+              for (const r of rewardList) {
+                r.status = "paying";
+                r.payoutBatchId = batchId;
+                r.payoutTx = signed.tx;
+              }
+              await this._saveState(state);
+
+              try {
+                await this.broadcaster.submitTransfer(signed);
+                availableHot -= totalAmt;
+                nextNonce += 1;
+                summary.batchesBroadcast += 1;
+                this._audit(state, "system", "payout_batch_broadcast", {
+                  batchId,
+                  tx: signed.tx,
+                  recipient,
+                  amount: totalAmt.toString(),
+                  rewardCount: rewardList.length,
+                });
+              } catch (err) {
+                if (err?.code === "live_payout_disabled") {
+                  // Clean rollback: nothing was broadcast
+                  delete state.payoutBatches[batchId];
+                  state.signerNextNonce = nextNonce;
+                  for (const r of rewardList) {
+                    r.status = "approved";
+                    r.payoutBatchId = null;
+                    r.payoutTx = null;
+                  }
+                  summary.livePayoutDisabled = true;
+                  await this._saveState(state);
+                  break;
+                }
+                // Uncertain broadcast failure: KEEP paying so next tick reconciles against chain
+                nextNonce += 1;
+                this._audit(state, "system", "payout_batch_uncertain", {
+                  batchId,
+                  tx: signed.tx,
+                  error: err?.code || "broadcast_error",
+                });
+              }
+            }
+          }
+        }
+      }
+
+      const metrics = this._poolMetrics(state);
+      summary.lowPoolAlert = metrics.lowPoolAlert;
+      await this._saveState(state);
+      return summary;
+    });
+  }
+
+  // ---------------- Operator / Admin Endpoints ----------------
+
+  async adminGetStatus() {
+    return this.enqueue(async () => {
+      const state = await this._loadState();
+      const m = this._poolMetrics(state);
+      const reviewCount = Object.values(state.rewards).filter(
+        (r) => r.status === "review" || r.status === "held" || r.appeal?.decision === null && r.appealUsed,
+      ).length;
+      return {
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        paused: state.paused,
+        pauseReason: state.pauseReason,
+        season: state.season,
+        apps: state.apps,
+        pool: {
+          reserveBalance: m.reserve.toString(),
+          payoutWalletBalance: m.hot.toString(),
+          fundedTotal: m.funded.toString(),
+          outstandingRewards: m.outstandingRewards.toString(),
+          outstandingFees: m.outstandingFees.toString(),
+          available: m.available.toString(),
+          maxFeePerPayout: state.pool.maxFeePerPayout,
+          lowPoolAlert: m.lowPoolAlert,
+        },
+        signerAddress: this.signer?.address ?? null,
+        livePayoutEnabled: Boolean(this.broadcaster?.liveEnabled),
+        reviewQueueCount: reviewCount,
+        recentAudit: state.auditLog.slice(-20),
+      };
+    });
+  }
+
+  async adminSetPause({ operatorId, body }) {
+    return this.enqueue(async () => {
+      assertAllowedKeys(body, new Set(["paused", "reason"]), "admin pause");
+      if (typeof body.paused !== "boolean") {
+        throw new ApiError(400, "invalid_request", "paused must be a boolean.");
+      }
+      const state = await this._loadState();
+      state.paused = body.paused;
+      state.pauseReason = typeof body.reason === "string" ? body.reason : null;
+      this._audit(state, `operator:${operatorId}`, body.paused ? "paused" : "unpaused", {
+        reason: state.pauseReason,
+      });
+      await this._saveState(state);
+      return { paused: state.paused, pauseReason: state.pauseReason };
+    });
+  }
+
+  async adminUpdateSeasonAndPool({ operatorId, body }) {
+    return this.enqueue(async () => {
+      assertAllowedKeys(
+        body,
+        new Set([
+          "seasonId",
+          "status",
+          "reserveBalance",
+          "payoutWalletBalance",
+          "maxFeePerPayout",
+          "withdrawAmount",
+        ]),
+        "admin season",
+      );
+      const state = await this._loadState();
+      const mBefore = this._poolMetrics(state);
+
+      let nextReserve = BigInt(state.pool.reserveBalance);
+      let nextHot = BigInt(state.pool.payoutWalletBalance);
+      if (body.reserveBalance !== undefined) nextReserve = toBigIntSafe(body.reserveBalance);
+      if (body.payoutWalletBalance !== undefined) nextHot = toBigIntSafe(body.payoutWalletBalance);
+      if (body.withdrawAmount !== undefined) {
+        const w = toBigIntSafe(body.withdrawAmount);
+        if (nextReserve + nextHot - w < mBefore.totalOutstanding) {
+          throw new ApiError(
+            409,
+            "invalid_state",
+            "Withdrawal would reduce funded pool below outstanding rewards and maximum fees.",
+          );
+        }
+        if (w <= nextReserve) {
+          nextReserve -= w;
+        } else {
+          const rem = w - nextReserve;
+          nextReserve = 0n;
+          nextHot -= rem;
+        }
+      }
+      if (nextReserve + nextHot < mBefore.totalOutstanding) {
+        throw new ApiError(
+          409,
+          "invalid_state",
+          "Funded pool cannot be set below outstanding rewards and maximum fees.",
+        );
+      }
+
+      state.pool.reserveBalance = nextReserve.toString();
+      state.pool.payoutWalletBalance = nextHot.toString();
+      if (body.maxFeePerPayout !== undefined) {
+        state.pool.maxFeePerPayout = toBigIntSafe(body.maxFeePerPayout).toString();
+      }
+      if (body.seasonId) {
+        assertClientId(body.seasonId, "seasonId");
+        state.season.id = body.seasonId;
+      }
+      if (body.status !== undefined) {
+        if (!["open", "closed"].includes(body.status)) {
+          throw new ApiError(400, "invalid_request", "season status must be open or closed.");
+        }
+        if (body.status === "open" && nextReserve + nextHot <= 0n) {
+          throw new ApiError(409, "pool_insufficient", "Cannot open a season with zero funded pool balance.");
+        }
+        state.season.status = body.status;
+        if (body.status === "open") {
+          state.season.openedAt = new Date(this.now()).toISOString();
+          state.pool.seasonFunding = (nextReserve + nextHot).toString();
+        } else {
+          state.season.closedAt = new Date(this.now()).toISOString();
+        }
+      }
+
+      this._audit(state, `operator:${operatorId}`, "season_pool_updated", {
+        season: state.season,
+        pool: state.pool,
+      });
+      await this._saveState(state);
+      return { season: state.season, pool: state.pool };
+    });
+  }
+
+  async adminSetAppEnabled({ operatorId, body }) {
+    return this.enqueue(async () => {
+      assertAllowedKeys(body, new Set(["app", "enabled", "verifiedNote"]), "admin apps");
+      if (!ALLOWED_APPS.includes(body.app) || typeof body.enabled !== "boolean") {
+        throw new ApiError(400, "invalid_request", "Invalid app or enabled boolean.");
+      }
+      if (body.enabled && (body.app === "pos" || body.app === "migration")) {
+        assertText(body.verifiedNote, "verifiedNote", 500);
+      }
+      const state = await this._loadState();
+      state.apps[body.app] = {
+        enabled: body.enabled,
+        verifiedNote: body.verifiedNote ?? state.apps[body.app]?.verifiedNote ?? null,
+      };
+      this._audit(state, `operator:${operatorId}`, "app_toggled", {
+        app: body.app,
+        enabled: body.enabled,
+      });
+      await this._saveState(state);
+      return { app: body.app, ...state.apps[body.app] };
+    });
+  }
+
+  async adminProvisionBuilder({ operatorId, body }) {
+    return this.enqueue(async () => {
+      assertAllowedKeys(
+        body,
+        new Set(["builderId", "payoutWallet", "humanCheckPassed", "excluded", "teamAllowance"]),
+        "admin builder",
+      );
+      const payoutWallet = normalizeHex(body.payoutWallet, 32);
+      if (!payoutWallet || isAllZeroHex(payoutWallet)) {
+        throw new ApiError(400, "invalid_request", "payoutWallet must be a 64-char hex Thyreos address.");
+      }
+      const state = await this._loadState();
+      const existingOwner = state.walletToBuilder[payoutWallet];
+      let builderId = body.builderId || existingOwner || this._nextId(state, "builder", "bld");
+      if (existingOwner && existingOwner !== builderId) {
+        throw new ApiError(409, "link_conflict", "payoutWallet is already assigned to another builder.");
+      }
+      const existing = state.builders[builderId];
+      if (!existing && body.humanCheckPassed !== true) {
+        throw new ApiError(400, "invalid_request", "humanCheckPassed must be true when provisioning a builder.");
+      }
+      const builder = existing || {
+        builderId,
+        payoutWallet,
+        wallets: [payoutWallet],
+        agents: [],
+        humanCheckPassed: true,
+        excluded: false,
+        teamAllowance: null,
+        createdAt: new Date(this.now()).toISOString(),
+      };
+      if (body.excluded !== undefined) builder.excluded = Boolean(body.excluded);
+      if (body.teamAllowance !== undefined) {
+        builder.teamAllowance = body.teamAllowance
+          ? {
+              routinePer24h: toBigIntSafe(body.teamAllowance.routinePer24h).toString(),
+              seasonTotal: toBigIntSafe(body.teamAllowance.seasonTotal).toString(),
+              note: String(body.teamAllowance.note || ""),
+            }
+          : null;
+      }
+      state.builders[builderId] = builder;
+      state.walletToBuilder[payoutWallet] = builderId;
+      this._audit(state, `operator:${operatorId}`, "builder_provisioned", {
+        builderId,
+        payoutWallet,
+        excluded: builder.excluded,
+      });
+      await this._saveState(state);
+      return builder;
+    });
+  }
+
+  async adminSetAttestation({ operatorId, body }) {
+    return this.enqueue(async () => {
+      assertAllowedKeys(
+        body,
+        new Set(["builderId", "agentId", "projectFingerprint", "expiresAt", "denied", "revoked", "denylistTarget"]),
+        "admin attestation",
+      );
+      const state = await this._loadState();
+      if (body.denylistTarget) {
+        const key = String(body.denylistTarget).toLowerCase();
+        if (body.denied === false) delete state.denylist[key];
+        else state.denylist[key] = { at: new Date(this.now()).toISOString(), by: operatorId };
+      }
+      if (body.builderId && body.agentId && body.projectFingerprint) {
+        const fp = normalizeHex(body.projectFingerprint, 32);
+        if (!fp) throw new ApiError(400, "invalid_request", "Invalid projectFingerprint.");
+        const expMs = Date.parse(body.expiresAt);
+        if (!Number.isFinite(expMs)) throw new ApiError(400, "invalid_request", "Invalid expiresAt.");
+        const key = `${body.builderId}:${body.agentId}:${fp}`;
+        state.attestations[key] = {
+          builderId: body.builderId,
+          agentId: body.agentId,
+          projectFingerprint: fp,
+          expiresAtMs: expMs,
+          denied: Boolean(body.denied),
+          revoked: Boolean(body.revoked),
+          recordedBy: operatorId,
+        };
+      }
+      this._audit(state, `operator:${operatorId}`, "attestation_updated", {
+        builderId: body.builderId ?? null,
+        denylistTarget: body.denylistTarget ?? null,
+      });
+      await this._saveState(state);
+      return { ok: true };
+    });
+  }
+
+  async adminListReviews() {
+    return this.enqueue(async () => {
+      const state = await this._loadState();
+      const items = Object.values(state.rewards)
+        .filter((r) => r.status === "review" || r.status === "held" || (r.appealUsed && r.appeal?.decision === null))
+        .map((r) => {
+          const action = state.actions[r.actionId];
+          return {
+            ...this._formatReward(r),
+            actionId: r.actionId,
+            builderId: r.builderId,
+            projectId: r.projectId,
+            tx: action?.tx ?? null,
+            milestoneEvidence: action?.milestoneEvidence ?? null,
+            appeal: r.appeal,
+            independentReuseCount:
+              r.rule === "B4"
+                ? this._countIndependentB4Reuses(state, r.builderId, r.projectId)
+                : null,
+          };
+        });
+      return { items };
+    });
+  }
+
+  async adminReviewDecision({ operatorId, rewardId, body }) {
+    return this.enqueue(async () => {
+      assertAllowedKeys(
+        body,
+        new Set(["decision", "reason", "operatorAttestationOverride"]),
+        "admin review",
+      );
+      if (!["approve", "reject", "hold", "cancel_abuse", "uphold_appeal"].includes(body.decision)) {
+        throw new ApiError(400, "invalid_request", "Invalid review decision.");
+      }
+      const state = await this._loadState();
+      const reward = state.rewards[rewardId];
+      if (!reward) throw new ApiError(404, "not_found", "Reward not found.");
+      const action = state.actions[reward.actionId];
+      const nowMs = this.now();
+
+      if (operatorId === reward.builderId) {
+        throw new ApiError(403, "action_not_allowed", "Human reviewer cannot be the builder.");
+      }
+
+      if (body.decision === "hold") {
+        if (TERMINAL_REWARD_STATUSES.has(reward.status)) {
+          throw new ApiError(409, "invalid_state", "Cannot hold a terminal reward.");
+        }
+        assertText(body.reason, "reason", 500);
+        reward.status = "held";
+        reward.reason = body.reason;
+      } else if (body.decision === "cancel_abuse") {
+        if (reward.status === "paid") {
+          throw new ApiError(409, "invalid_state", "Paid rewards cannot be clawed back.");
+        }
+        reward.status = "rejected";
+        reward.reason = "confirmed_abuse";
+        reward.reservedAmount = "0";
+        reward.reservedMaxFee = "0";
+      } else if (body.decision === "reject") {
+        if (reward.status === "paid") {
+          throw new ApiError(409, "invalid_state", "Paid rewards cannot be rejected.");
+        }
+        reward.status = "rejected";
+        reward.reason = body.reason || "reviewer_rejected";
+        reward.reservedAmount = "0";
+        reward.reservedMaxFee = "0";
+        if (reward.review) reward.review.decision = "rejected";
+        if (reward.appeal && reward.appeal.decision === null) reward.appeal.decision = "rejected";
+      } else if (body.decision === "uphold_appeal") {
+        if (!reward.appealUsed || reward.appeal?.decision !== null) {
+          throw new ApiError(409, "invalid_state", "No open appeal to uphold.");
+        }
+        const needReserve = reward.reservedAmount === "0";
+        if (needReserve) {
+          const metrics = this._poolMetrics(state);
+          const amt = BigInt(reward.amount);
+          const fee = BigInt(state.pool.maxFeePerPayout || "0");
+          if (metrics.totalOutstanding + amt + fee > metrics.funded) {
+            throw new ApiError(503, "pool_insufficient", "Pool cannot re-reserve funds for this appeal.");
+          }
+          reward.reservedAmount = amt.toString();
+          reward.reservedMaxFee = fee.toString();
+        }
+        reward.appeal.decision = "upheld";
+        reward.status = REWARD_RULES[reward.rule].kind === "milestone" ? "review" : "pending";
+        reward.reason = "appeal_upheld";
+      } else if (body.decision === "approve") {
+        if (reward.status !== "review") {
+          throw new ApiError(409, "invalid_state", "Only rewards in review can be approved.");
+        }
+        if (reward.review?.holdUntilMs && nowMs < reward.review.holdUntilMs) {
+          throw new ApiError(409, "invalid_state", "24-hour review hold has not elapsed yet.", {
+            details: { holdUntil: reward.review.holdUntil },
+          });
+        }
+        if (reward.rule === "B4") {
+          const reuseCount = this._countIndependentB4Reuses(state, reward.builderId, reward.projectId);
+          if (reuseCount < 2) {
+            throw new ApiError(
+              409,
+              "invalid_state",
+              `B4 requires 2 independent builder reuses; currently ${reuseCount}.`,
+            );
+          }
+        }
+        const override = body.operatorAttestationOverride === true;
+        if (!override && !this._checkAttestationAndDenylist(state, action, nowMs)) {
+          throw new ApiError(
+            409,
+            "invalid_state",
+            "Trusted Agent BV attestation is missing/expired/denied, or builder/agent is denylisted.",
+          );
+        }
+        reward.review.decision = "approved";
+        reward.review.operatorAttestationOverride = override;
+        reward.status = "approved";
+        reward.reason = null;
+        reward.approvedAtMs = nowMs;
+      }
+
+      this._audit(state, `operator:${operatorId}`, "review_decision", {
+        rewardId,
+        decision: body.decision,
+        status: reward.status,
+      });
+      await this._saveState(state);
+      return this._formatReward(reward);
+    });
+  }
+}
