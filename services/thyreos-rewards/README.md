@@ -72,7 +72,7 @@ npm test
 
 Configure `REWARDS_OPERATOR_CREDENTIALS` as a Worker secret containing a JSON object that maps each operator id to its own secret, for example `{"reviewer-alice":"<secret>"}`. The whole secret must stay under 5 KB. A request is accepted only when `X-Rewards-Operator` names a configured operator and the HMAC was made with that operator's secret. The old shared `REWARDS_OPERATOR_SECRET` is not used, so one shared secret cannot choose an arbitrary operator id.
 
-Builder session tokens are stored under SHA-256 hashes. The session token returned by session completion is sealed in the idempotency record with a key derived from that app's HMAC secret, so a storage export does not contain the live token, while an idempotent replay can still return the original token.
+Builder session tokens are stored under SHA-256 hashes. Every request hashes the presented token before lookup; presenting a stored hash does not authenticate a session or scope an idempotent replay. The session token returned by session completion is sealed in the idempotency record with a key derived from that app's HMAC secret, so a storage export does not contain the live token, while an idempotent replay can still return the original token.
 
 ## Known testnet limit: plaintext TCP
 
@@ -81,3 +81,7 @@ The payout broadcaster opens a plaintext TCP connection (`secureTransport: "off"
 ## Stalled payout recovery
 
 `POST /v1/admin/batches/{batchId}/recover` with `{ "mode": "rebroadcast" | "release", "reason": "..." }` is an operator route. `rebroadcast` resubmits the same signed transaction while it can still land. `release` is allowed only when the chain shows that nonce was consumed by a different transaction and the original payout transaction is not included. Otherwise the batch stays in `paying`. An upheld appeal is refused while an earlier payout transaction could still land.
+
+## Known limit: failed on-chain payouts
+
+If the node reports a payout transaction as included and failed, the batch is marked `failed` and its rewards are held with reason `payout_tx_failed`. These failed on-chain payouts cannot currently be repaid automatically or through the service. Batch recovery only handles batches in `paying`, an appeal on such a reward cannot be upheld, and holding it again does not create a new payout. This is intentional for now, to avoid paying twice while it is uncertain whether the earlier transaction could still land. Any future repayment path requires a separate decision.

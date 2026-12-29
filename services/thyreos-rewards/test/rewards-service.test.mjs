@@ -1979,3 +1979,138 @@ test("rebroadcast refuses an excluded builder and a denied milestone attestation
     assert.equal(h.broadcasts.length, before);
   }
 });
+
+test("stored session hash is rejected on every session-authenticated path and for idempotency replay", async () => {
+  const { sha256Hex } = await import("../src/crypto.mjs");
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const { payout, session } = await h.provisionAndSignIn("agent-bv");
+  const registerKey = "idem-session-hash-register-0001";
+  const regBody = {
+    networkId: PINNED_NETWORK_ID,
+    chainId: PINNED_CHAIN_ID,
+    actionType: "stamp",
+    sender: payout.address,
+    projectId: "proj-session-hash",
+    details: {
+      botId: "session-bot",
+      projectFingerprint: "11".repeat(32),
+      projectDescription: "Session hash project",
+      revisionHash: "33".repeat(32),
+      changeDescription: null,
+      sample: false,
+      sourceChainId: 84532,
+      reusedProject: null,
+    },
+  };
+  const reg = await h.callApp({ method: "POST", path: "/v1/actions", session, body: regBody, idempotencyKey: registerKey });
+  assert.equal(reg.status, 201, JSON.stringify(reg.body));
+  const actionPath = `/v1/actions/${reg.body.actionId}`;
+  const wallet = generateTestnetKeypair();
+  const ch = await h.callApp({
+    method: "POST",
+    path: "/v1/challenges",
+    session,
+    body: { purpose: "link_wallet", publicKey: wallet.publicKeyHex },
+  });
+  assert.equal(ch.status, 201, JSON.stringify(ch.body));
+  const proofs = [payout, wallet].map((k) => ({
+    publicKey: k.publicKeyHex,
+    signature: bytesToHex(signMlDsa87(k.secretKey, k.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT)),
+  }));
+
+  const listed = await h.service.storage.list("rewards:v2:sessions:");
+  const storedKeys = Object.keys(listed);
+  assert.equal(storedKeys.length, 1);
+  const storedHash = decodeURIComponent(storedKeys[0].slice("rewards:v2:sessions:".length));
+  assert.equal(storedHash, sha256Hex(session));
+
+  const requests = [
+    { method: "GET", path: "/v1/builder" },
+    { method: "GET", path: actionPath },
+    { method: "POST", path: "/v1/challenges", body: { purpose: "link_wallet", publicKey: wallet.publicKeyHex } },
+    { method: "POST", path: "/v1/challenges", body: { purpose: "register_agent", publicKey: wallet.publicKeyHex } },
+    { method: "POST", path: `/v1/challenges/${ch.body.challengeId}/complete`, body: { proofs } },
+    { method: "POST", path: "/v1/actions", body: { ...regBody, projectId: "proj-session-hash-2" } },
+    {
+      method: "POST",
+      path: `${actionPath}/submission`,
+      body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx: randomHex(32) },
+    },
+    { method: "POST", path: `${actionPath}/evidence`, body: { milestoneEvidence: {} } },
+    {
+      method: "POST",
+      path: `${actionPath}/appeal`,
+      body: { rewardId: reg.body.rewards[0].rewardId, reason: "Trying a stored hash." },
+    },
+  ];
+  for (const req of requests) {
+    const res = await h.callApp({ ...req, session: storedHash });
+    assert.equal(res.status, 401, `${req.method} ${req.path}: ${JSON.stringify(res.body)}`);
+    assert.equal(res.body.error.code, "invalid_session", `${req.method} ${req.path}`);
+  }
+
+  const replay = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session: storedHash,
+    body: regBody,
+    idempotencyKey: registerKey,
+  });
+  assert.equal(replay.status, 401, JSON.stringify(replay.body));
+  assert.equal(replay.body.error.code, "invalid_session");
+
+  // The original token still works, including idempotent replay.
+  assert.equal((await h.callApp({ method: "GET", path: "/v1/builder", session })).status, 200);
+  assert.equal((await h.callApp({ method: "GET", path: actionPath, session })).status, 200);
+  const goodReplay = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    body: regBody,
+    idempotencyKey: registerKey,
+  });
+  assert.equal(goodReplay.status, 201);
+  assert.equal(goodReplay.headers.get("idempotency-replayed"), "true");
+
+  // A legacy plaintext session is migrated on restart and only the original token works.
+  const legacy = await h.service._loadState();
+  const record = legacy.sessions[storedHash];
+  delete legacy.sessions[storedHash];
+  legacy.sessions[session] = { ...record, token: session };
+  await h.service._saveState(legacy);
+  const restarted = new RewardsService({
+    storage: h.service.storage,
+    chainClient: h.chain,
+    signer: h.signer,
+    now: h.now,
+  });
+  const handler = createRewardsHttpHandler({ service: restarted, appSecrets: APP_SECRETS, operatorSecrets: {} });
+  async function viaRestart(token) {
+    const path = "/v1/builder";
+    const ts = String(Math.floor(h.now() / 1000));
+    const nonce = randomHex(16);
+    const sig = signAppRequest(APP_SECRETS["agent-bv"], {
+      app: "agent-bv",
+      method: "GET",
+      pathAndQuery: path,
+      timestamp: ts,
+      nonce,
+      idempotencyKey: "",
+      builderSession: token,
+      rawBody: "",
+    });
+    return handler(new Request(`https://rewards.example${path}`, {
+      method: "GET",
+      headers: {
+        "x-rewards-app": "agent-bv",
+        "x-rewards-timestamp": ts,
+        "x-rewards-nonce": nonce,
+        "x-rewards-signature": sig,
+        "x-builder-session": token,
+      },
+    }));
+  }
+  assert.equal((await viaRestart(storedHash)).status, 401);
+  assert.equal((await viaRestart(session)).status, 200);
+});

@@ -752,7 +752,7 @@ export class RewardsService {
     if (!sessionToken) {
       throw new ApiError(401, "invalid_session", "Builder session is required.");
     }
-    const sess = state.sessions[sha256Hex(sessionToken)] || state.sessions[sessionToken];
+    const sess = state.sessions[sha256Hex(sessionToken)];
     if (!sess || sess.app !== app || sess.expiresAtMs <= this.now()) {
       throw new ApiError(401, "invalid_session", "Builder session missing, expired, or issued to another app.");
     }

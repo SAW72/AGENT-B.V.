@@ -261,7 +261,7 @@ export function createRewardsHttpHandler({ service, appSecrets, operatorSecrets 
           const state = await service._loadState();
           let builderScope = "_app";
           if (builderSession) {
-            const sess = state.sessions[sha256Hex(builderSession)] || state.sessions[builderSession];
+            const sess = state.sessions[sha256Hex(builderSession)];
             if (sess && sess.app === app) builderScope = sess.builderId;
           }
           const key = `${app}:${builderScope}:${idempotencyKey}`;
