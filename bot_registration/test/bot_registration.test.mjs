@@ -15,10 +15,10 @@ import {
   computeBotIdentityFingerprint,
 } from "../src/botIdentity.mjs";
 import {
-  createFileStampStore,
   createKvStampStore,
   createSnapshotStampStore,
 } from "../src/stampStore.mjs";
+import { createFileStampStore } from "../src/stampFileStore.mjs";
 import { issueBotStamps, reinstateBotStamp, reinstateConfirmToken, signedStampMessage, STAMP_CONTEXT } from "../src/botBatchIssuer.mjs";
 import { encodeStampBody, stampCommitmentHex } from "../src/stampCodec.mjs";
 import { createMemoryReplayStore } from "../src/replayStore.mjs";

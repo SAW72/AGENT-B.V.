@@ -9,10 +9,10 @@ import { BASE_SEPOLIA_ERC8004_REGISTRY } from "../src/botIdentity.mjs";
 import {
   KV_LAYOUT_KEY,
   KV_STORE_KEY,
-  createFileStampStore,
   createKvStampStore,
   createSnapshotStampStore,
 } from "../src/stampStore.mjs";
+import { createFileStampStore } from "../src/stampFileStore.mjs";
 import { exportStampStoreToKvBulkFile } from "../src/stampKvSync.mjs";
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");

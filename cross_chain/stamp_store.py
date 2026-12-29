@@ -3,6 +3,13 @@
 Reads the JSON file written by bot_registration/src/stampStore.mjs.
 This class is an independent load_stamp source for stamp_v1.verify_stamp.
 It is not a dict, not a demo memory store, and not defined in api.stamp_api.
+
+load_stamp applies the stored denylist, including historical fingerprints, and
+refuses a current record with record.revoked, record.denied, stamp.revoked, or
+stamp.denied by raising StampRejected("denied"). History denied flags are not
+treated as current revocation. load_record still returns the raw current record
+so an operator can inspect a denied or denylisted bot. A corrupt stored denylist
+fails closed with StampRejected("bad_store").
 """
 
 from __future__ import annotations
@@ -43,6 +50,53 @@ def _record_sequence(record: dict) -> int:
         return int(stamp.get("sequence") or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _normalize_denylist(value) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise StampRejected("bad_store")
+    seen = []
+    for item in value:
+        try:
+            fingerprint = normalize_fingerprint(item).hex()
+        except StampRejected as exc:
+            raise StampRejected("bad_store") from exc
+        if fingerprint not in seen:
+            seen.append(fingerprint)
+    return seen
+
+
+def _add_fingerprint(target: set[str], value) -> None:
+    if value is None or value == "":
+        return
+    try:
+        target.add(normalize_fingerprint(value).hex())
+    except StampRejected:
+        return
+
+
+def _record_fingerprints(record: dict) -> set[str]:
+    fingerprints: set[str] = set()
+    if not isinstance(record, dict):
+        return fingerprints
+    _add_fingerprint(fingerprints, record.get("fingerprintHash"))
+    _add_fingerprint(fingerprints, record.get("fingerprint"))
+    stamp = record.get("stamp") if isinstance(record.get("stamp"), dict) else {}
+    _add_fingerprint(fingerprints, stamp.get("fingerprintHash"))
+    _add_fingerprint(fingerprints, stamp.get("fingerprint"))
+    history = record.get("history")
+    if isinstance(history, list):
+        for entry in history:
+            if not isinstance(entry, dict):
+                continue
+            _add_fingerprint(fingerprints, entry.get("fingerprintHash"))
+            _add_fingerprint(fingerprints, entry.get("fingerprint"))
+            entry_stamp = entry.get("stamp") if isinstance(entry.get("stamp"), dict) else {}
+            _add_fingerprint(fingerprints, entry_stamp.get("fingerprintHash"))
+            _add_fingerprint(fingerprints, entry_stamp.get("fingerprint"))
+    return fingerprints
 
 
 def _record_denied(record: dict) -> bool:
@@ -208,15 +262,12 @@ class DurableStampStore:
                 _assert_verify_only_tree(record)
                 collected.append(record)
             records = {_fingerprint_of(record): record for record in consolidate_stamp_records(collected)}
-            return {"version": 1, "records": records}
+            return {"version": 1, "records": records, "denylist": []}
         if not isinstance(data, dict):
             raise StampRejected("bad_store")
         if "records" not in data:
             raise StampRejected("bad_store")
-        # Extra top-level fields such as denylist are ignored for load_stamp.
-        # A present denylist must still be a list so a corrupt value is refused.
-        if "denylist" in data and not isinstance(data["denylist"], list):
-            raise StampRejected("bad_store")
+        denylist = _normalize_denylist(data["denylist"]) if "denylist" in data else []
         records = data["records"]
         if isinstance(records, list):
             collected = []
@@ -231,23 +282,25 @@ class DurableStampStore:
         else:
             raise StampRejected("bad_store")
         mapped = {_fingerprint_of(record): record for record in consolidate_stamp_records(collected)}
-        return {"version": data.get("version", 1), "records": mapped}
+        return {"version": data.get("version", 1), "records": mapped, "denylist": denylist}
 
-    def _record_for(self, fingerprint) -> dict | None:
+    def _record_for(self, fingerprint) -> tuple[dict | None, list[str]]:
         key = normalize_fingerprint(fingerprint).hex()
         state = self._read_state()
         record = state["records"].get(key)
         if record is None:
-            return None
+            return None, state.get("denylist") or []
         _assert_verify_only_tree(record)
         if _fingerprint_of(record) != key:
-            return None
-        return record
+            return None, state.get("denylist") or []
+        return record, state.get("denylist") or []
 
     def load_stamp(self, fingerprint: bytes | str):
-        record = self._record_for(fingerprint)
+        record, denylist = self._record_for(fingerprint)
         if record is None:
             return None
+        if _record_denied(record) or _record_fingerprints(record).intersection(denylist):
+            raise StampRejected("denied")
         body_hex = record.get("bodyHex")
         if not isinstance(body_hex, str) or not body_hex:
             raise StampRejected("source_mismatch")
@@ -259,4 +312,5 @@ class DurableStampStore:
         }
 
     def load_record(self, fingerprint: bytes | str):
-        return self._record_for(fingerprint)
+        record, _denylist = self._record_for(fingerprint)
+        return record

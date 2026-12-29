@@ -10,8 +10,8 @@ import { assertVerifyOnly } from "./botIdentity.mjs";
 import {
   KV_LAYOUT_KEY,
   buildKvLayoutFromRecords,
-  createFileStampStore,
 } from "./stampStore.mjs";
+import { createFileStampStore } from "./stampFileStore.mjs";
 
 function refuse(code, message) {
   throw Object.assign(new Error(message), { code });

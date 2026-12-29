@@ -1,11 +1,11 @@
 /**
  * Durable Agent BV stamp store.
- * File, snapshot, and Cloudflare KV backends share one JSON record format.
+ * Snapshot and Cloudflare KV backends share one JSON record format.
+ * The Node file backend lives in stampFileStore.mjs so a Worker can import
+ * this module without node: builtins.
  * Verify-only: secret key fields are refused on every load and write.
  */
 
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
 import { bytesToHex, hexToBytes, taggedSha3 } from "../shared/thyreos-client/wallet.mjs";
 import { assertVerifyOnly } from "./botIdentity.mjs";
 
@@ -21,7 +21,7 @@ export const KV_FP_PREFIX = "fp:";
 export const KV_BOT_PREFIX = "bot:";
 export const KV_ADDR_PREFIX = "addr:";
 
-function emptyState() {
+export function emptyState() {
   return { version: STAMP_STORE_VERSION, records: {}, denylist: [] };
 }
 
@@ -143,7 +143,7 @@ function stateFromRecords(records, denylist) {
   return state;
 }
 
-function parseState(raw) {
+export function parseState(raw) {
   if (raw == null) {
     throw badStore("Stamp store is missing.");
   }
@@ -184,6 +184,7 @@ function stampToJson(stamp) {
     scoringMode: stamp.scoringMode ?? stamp.scoring_mode ?? 1,
     attestationGrade: stamp.attestationGrade ?? stamp.attestation_grade ?? 1,
     denied: stamp.denied,
+    revoked: stamp.revoked,
     issuedAt: Number(stamp.issuedAt ?? stamp.issued_at),
     expiresAt: Number(stamp.expiresAt ?? stamp.expires_at),
     sequence: Number(stamp.sequence),
@@ -771,7 +772,7 @@ function createMemoryBackend(initial) {
   };
 }
 
-function wrapStore(backend) {
+export function wrapStore(backend) {
   async function readState() {
     const state = await backend.read();
     assertVerifyOnly(state);
@@ -1117,27 +1118,3 @@ export function createKvStampStore(kvNamespace, options = {}) {
   };
 }
 
-export function createFileStampStore(filePath) {
-  if (!filePath || typeof filePath !== "string") {
-    throw Object.assign(new Error("A stamp store file path is required."), { code: "bad_store_path" });
-  }
-  const backend = {
-    async read() {
-      try {
-        const raw = await readFile(filePath, "utf8");
-        return parseState(raw);
-      } catch (err) {
-        if (err && err.code === "ENOENT") return emptyState();
-        throw err;
-      }
-    },
-    async write(state) {
-      assertVerifyOnly(state);
-      await mkdir(dirname(filePath), { recursive: true });
-      const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-      await writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, "utf8");
-      await rename(tmp, filePath);
-    },
-  };
-  return wrapStore(backend);
-}

@@ -79,7 +79,7 @@ Cloudflare KV is eventually consistent. A bulk put is not atomic, and a Worker P
 
 `/api/agentbv/bot/session` and `POST /api/agentbv/gate/verify` use the same KV layout. `loadStampByBotAddress` returns a record only for a current `addr:` entry. Historical addresses stay known on the human route and do not authenticate as the current bot key. Both gate routes union the stored denylist with optional `AGENTBV_DENYLIST_JSON`. An entry on either list denies the bot. Neither list can cancel the other.
 
-`AgentBvReplayGuard` Durable Object provides global single-use `(botAddressHex, proofNonce)` consumption with TTL at least `2 * proofSkewSeconds` across PoPs. Unit tests fall back to an in-memory replay store when the Durable Object binding is absent.
+`AgentBvReplayGuard` Durable Object provides global single-use `(botAddressHex, proofNonce)` consumption with TTL at least `2 * proofSkewSeconds` across PoPs. `verifyRegisteredBot` requires a usable replay store. A missing store is refused with `replay_store_required`. A deployed Worker must bind `AGENTBV_REPLAY_GUARD`. If that binding is absent, `/api/agentbv/bot/session` and `POST /api/agentbv/gate/verify` fail closed with `gate_unconfigured`. The Worker does not fall back to a module-level in-memory replay store.
 
 ## Fingerprint
 
@@ -103,7 +103,7 @@ This binds the bot profile id, the ML-DSA-87 Thyreos address, and the Base Sepol
 - Renewal window: the last 7 days (`STAMP_RENEWAL_WINDOW_SECONDS = 604800`), or an explicit renew.
 - Renewal writes `sequence = priorSequence + 1` and stores the previous sequence as `priorSequence`.
 - The gate fails closed when `issuedAt <= now < expiresAt` is false (`expired`).
-- Revocation is `denied = 1` on the stamp, a record-level revoked or denied marker, or a fingerprint on the denylist. Both return `denied`.
+- Revocation is `denied = 1` on the stamp, `record.denied`, `record.revoked`, `stamp.revoked`, or a fingerprint on the denylist. `verifyRegisteredBot`, `checkRegisteredBotStatus`, and Python `load_stamp` all honor those current-record markers. A denied flag that remains only in history after reinstatement is not current revocation. Historical fingerprints on the denylist still deny the current record.
 - The issuer denylist is stored in the stamp store. Passing `--denylist` unions those fingerprints into the stored list. It never replaces or removes stored entries. Every supplied fingerprint is persisted, even when no current bot matches it. Later reruns and `--renew` apply the stored denylist even when `--denylist` is omitted. A dry run does not write denylist entries or stamp records.
 - `putRecord`, renewal, reinstatement, and denylist add or remove all preserve the stored denylist. Those writes are atomic for the file store. KV writes keep the denylist key and write the layout marker last.
 - Removing a denylist entry is a separate operator action: CLI `--remove-denylist <fingerprint> --operator-confirm removing-<fingerprint>`. Without that confirmation the issuer refuses. Removal does not need attestor secrets. Removal deletes only that denylist entry. It does not by itself turn a denied stamp into a valid stamp.
@@ -137,6 +137,8 @@ A denied current bot stays denied on rerun and renewal, including when the next 
 
 JavaScript module: `bot_registration/src/botGate.mjs`
 
+The rewards service imports the gate from `bot_registration/src/botGate.mjs`. That module and its static and dynamic import graph have no `node:` builtins. Snapshot and KV stores come from `bot_registration/src/stampStore.mjs`. The Node file store is `createFileStampStore` in `bot_registration/src/stampFileStore.mjs`.
+
 ```js
 verifyRegisteredBot({
   botPublicKeyHex,
@@ -154,6 +156,24 @@ verifyRegisteredBot({
   proofSkewSeconds,
 })
 ```
+
+Payment-time status, with no fresh bot proof:
+
+```js
+checkRegisteredBotStatus({
+  profileId,
+  botAddress,
+  fingerprintHash,
+  store,
+  trustedAttestorVkHex,
+  denylist,
+  now,
+})
+```
+
+`checkRegisteredBotStatus` is exported from `bot_registration/src/botGate.mjs`. It accepts a bot identifier (`profileId`, bot Thyreos address, or current `fingerprintHash`), `store`, `trustedAttestorVkHex`, `denylist`, and `now`. It verifies the stored stamp body, the attestor signature against the trusted attestor, the expiry window, denial and revocation markers, the stored denylist unioned with the supplied denylist including historical fingerprints, and that the record is the current identity for that bot. It does not require or consume a bot proof or replay store. A successful result has `kind: "status"` and `sessionEligible: false`. The bot session path never accepts that result. `/api/agentbv/bot/session` still requires a fresh bot proof. There is no Worker route that opens a session from a status check.
+
+`verifyRegisteredBot` and `checkRegisteredBotStatus` share one stored-stamp validation. Both accept only source chain 84532. Any other source chain, including 1 and 8453, is refused.
 
 Anchor proofs bind `action`, `commitment`, submit `nonce`, and single-use `proofNonce`. A reused proof returns `proof_replayed`.
 
@@ -217,7 +237,7 @@ Error codes include: `stamp_not_found`, `expired`, `denied`, `sequence_regressed
 
 When `verifyOnChain` is true, the gate reads only `https://testnet.thyreos.dev/v1/tx/<txHash>` and checks `included === true` plus the 32-byte commitment.
 
-Python independent source: `cross_chain/stamp_store.py` `DurableStampStore(path).load_stamp(fingerprint)` reads the same JSON file written by `bot_registration/src/stampStore.mjs` and can be passed as `source=` to `cross_chain.stamp_v1.verify_stamp`. A missing, empty, truncated, or shapeless store file is refused with `bad_store` rather than treated as an empty roster. A store that also carries a `denylist` array remains readable. A present denylist that is not a list is refused with `bad_store`. The reader returns only the current stamp for a bot. A superseded fingerprint is not accepted. Duplicate records for one bot are resolved by the highest sequence, and ambiguous duplicates fail closed with `bad_store`.
+Python independent source: `cross_chain/stamp_store.py` `DurableStampStore(path).load_stamp(fingerprint)` reads the same JSON file written by `bot_registration/src/stampFileStore.mjs` and can be passed as `source=` to `cross_chain.stamp_v1.verify_stamp`. A missing, empty, truncated, or shapeless store file is refused with `bad_store` rather than treated as an empty roster. A store that also carries a `denylist` array remains readable. A present denylist that is not a list of 64-hex fingerprints is refused with `bad_store`. `load_stamp` applies that stored denylist, including historical fingerprints, and refuses a current record with `record.revoked`, `record.denied`, `stamp.revoked`, or `stamp.denied` by raising `StampRejected("denied")`. A denied flag that remains only in history is not current revocation. `load_record` still returns the raw current record, including a denied or denylisted record, so an operator can inspect it. The reader returns only the current stamp for a bot. A superseded fingerprint is not accepted. Duplicate records for one bot are resolved by the highest sequence, and ambiguous duplicates fail closed with `bad_store`.
 
 ## Batch issuer CLI
 

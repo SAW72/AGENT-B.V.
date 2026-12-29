@@ -19,11 +19,11 @@ import {
   verifyWithContext,
 } from "../shared/thyreos-client/wallet.mjs";
 import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
-import { decodeStampBody, encodeStampBody } from "./stampCodec.mjs";
+import { BASE_SEPOLIA_CHAIN_ID, decodeStampBody, encodeStampBody } from "./stampCodec.mjs";
 import { assertVerifyOnly, computeBotIdentityFingerprint } from "./botIdentity.mjs";
 import { signedStampMessage, STAMP_CONTEXT } from "./botBatchIssuer.mjs";
 import { consumeReplayProof, DEFAULT_PROOF_SKEW_SECONDS } from "./replayStore.mjs";
-import { botIdOf, recordFingerprints, unionDenylist } from "./stampStore.mjs";
+import { botIdOf, recordFingerprints, recordIsDenied, unionDenylist } from "./stampStore.mjs";
 
 export const BOT_AUTH_DOMAIN = "abv/bot-auth/v1";
 export { DEFAULT_PROOF_SKEW_SECONDS };
@@ -33,6 +33,7 @@ export const HUMAN_TESTER_POLICY =
   "Human testers use /api/thyreos/session. When REQUIRE_HUMAN_CHECK is true, that route requires Cloudflare Turnstile. Those routes do not grant registered-bot status.";
 export const REGISTERED_BOT_POLICY =
   "Registered bots must pass /api/agentbv/bot/session or POST /api/agentbv/gate/verify with an ML-DSA-87 proof and a live Thyreos stamp. Base Sepolia ERC-8004 is a linked test copy only.";
+export const ALLOWED_SOURCE_CHAIN_ID = BASE_SEPOLIA_CHAIN_ID;
 
 const PINNED_TX_PREFIX = `${TESTNET_HTTP_BASE}/v1/tx/`;
 const textEncoder = new TextEncoder();
@@ -346,6 +347,320 @@ async function maybe(value) {
   return value && typeof value.then === "function" ? value : value;
 }
 
+function replayStoreUsable(replayStore) {
+  return Boolean(replayStore && typeof replayStore.consume === "function");
+}
+
+function sourceChainFailure(sourceChainId) {
+  const chainId = Number(sourceChainId);
+  if (chainId === 1 || chainId === 8453) {
+    return fail("mainnet_refused", "Mainnet source chains 1 and 8453 are refused.");
+  }
+  if (chainId !== ALLOWED_SOURCE_CHAIN_ID) {
+    return fail("wrong_chain", "Source chain must be Base Sepolia 84532.");
+  }
+  return null;
+}
+
+async function assertCurrentIdentity(store, record) {
+  const currentFingerprint = normalizeHex(record.fingerprintHash);
+  if (typeof store.loadStampByBotId === "function" && botIdOf(record)) {
+    const current = await maybe(store.loadStampByBotId(botIdOf(record)));
+    if (current?.record && normalizeHex(current.record.fingerprintHash) !== currentFingerprint) {
+      return fail("stamp_not_found", "Stored stamp is not the current identity for this bot.");
+    }
+  }
+  if (typeof store.loadStamp === "function") {
+    const currentByFingerprint = await maybe(store.loadStamp(record.fingerprintHash));
+    if (!currentByFingerprint?.record) {
+      return fail("stamp_not_found", "Stored stamp is not the current identity for this bot.");
+    }
+  }
+  return null;
+}
+
+async function validateStoredStamp({
+  record,
+  store,
+  trustedAttestorVkHex,
+  denylist = [],
+  now,
+  expectedBotAddressHex = null,
+} = {}) {
+  try {
+    assertVerifyOnly(record);
+  } catch (err) {
+    return fail(err.code || "signing_key_refused", err.message);
+  }
+
+  const currentAddress = normalizeHex(record.botAddress || record.identityPreimage?.botAddress);
+  if (!currentAddress) {
+    return fail("stamp_not_found", "No Thyreos stamp is stored for this bot.");
+  }
+  if (expectedBotAddressHex && currentAddress !== expectedBotAddressHex) {
+    return fail("stamp_not_found", "No Thyreos stamp is stored for this bot.");
+  }
+
+  try {
+    const currentFailure = await assertCurrentIdentity(store, record);
+    if (currentFailure) return currentFailure;
+  } catch (err) {
+    return fail(err.code === "gate_unconfigured" ? err.code : "gate_unconfigured", err.message || "Stamp store is unreadable.");
+  }
+
+  let body;
+  try {
+    body = encodeStampBody(stampFromRecord(record));
+  } catch (err) {
+    return fail(err.code || "tampered_body", "Stored stamp fields do not re-encode.");
+  }
+  const bodyHex = bytesToHex(body);
+  if (normalizeHex(record.bodyHex) !== bodyHex) {
+    return fail("tampered_body", "Re-encoded stamp body does not match record.bodyHex.");
+  }
+  if (typeof store.loadStamp === "function") {
+    const independent = await maybe(store.loadStamp(record.fingerprintHash));
+    if (!independent || bytesToHex(independent.body) !== bodyHex) {
+      return fail("tampered_body", "Independent store load does not match the re-encoded body.");
+    }
+  }
+
+  const stamp = stampFromRecord(record);
+  if (normalizeHex(stamp.thyreosChainId) !== PINNED_CHAIN_ID) {
+    return fail("chain_mismatch", "Stamp Thyreos chain id is not the pinned testnet.");
+  }
+  const sourceChainId = Number(stamp.sourceChainId);
+  const chainFailure = sourceChainFailure(sourceChainId);
+  if (chainFailure) return chainFailure;
+  const preimageChain = Number(record.identityPreimage?.sourceChainId ?? sourceChainId);
+  const preimageChainFailure = sourceChainFailure(preimageChain);
+  if (preimageChainFailure) return preimageChainFailure;
+
+  let attestorVk;
+  try {
+    attestorVk = asBytes(trustedAttestorVkHex, ML_DSA_87_PUBLIC_KEY_LEN, "bad_verifying_key");
+  } catch {
+    return fail("bad_verifying_key", "Trusted attestor verifying key must be 2592-byte ML-DSA-87.");
+  }
+  const trustedAttestor = bytesToHex(deriveThyreosAddress(attestorVk));
+  if (normalizeHex(stamp.attestor) !== trustedAttestor) {
+    return fail("attestor_mismatch", "Stamp attestor is not the trusted testnet attestor.");
+  }
+
+  const attestorSig = record.signatureHex;
+  const refusedAttestor = refuseAlgorithm(attestorSig);
+  if (refusedAttestor) return refusedAttestor;
+  let signatureBytes;
+  try {
+    signatureBytes = asBytes(attestorSig, ML_DSA_87_SIGNATURE_LEN, "bad_signature");
+  } catch {
+    return fail("bad_signature", "Attestor signature must be 4627-byte ML-DSA-87.");
+  }
+  const stampMessage = signedStampMessage(body);
+  if (!verifyWithContext(attestorVk, stampMessage, signatureBytes, STAMP_CONTEXT)) {
+    return fail("bad_signature", "Attestor ML-DSA-87 signature did not verify.");
+  }
+
+  const nowN = Number(now);
+  if (!(Number(stamp.issuedAt) <= nowN && nowN < Number(stamp.expiresAt))) {
+    return fail("expired", "Stamp is outside its validity window.");
+  }
+  if (recordIsDenied(record) || Number(stamp.denied) !== 0) {
+    return fail("denied", "Stamp is denied.");
+  }
+
+  let combinedDenylist;
+  try {
+    combinedDenylist = await loadCombinedDenylist(store, denylist);
+  } catch (err) {
+    return fail(err.code || "gate_unconfigured", err.message || "Denylist is unreadable.");
+  }
+  let decodedStamp = null;
+  try {
+    decodedStamp = decodeStampBody(body);
+  } catch (err) {
+    return fail(err.code || "tampered_body", "Stored stamp body could not be decoded.");
+  }
+  try {
+    for (const fingerprint of gateFingerprints(record, decodedStamp)) {
+      if (denylistHas(combinedDenylist, fingerprint)) {
+        return fail("denied", "Fingerprint is on the denylist.");
+      }
+    }
+  } catch (err) {
+    return fail(err.code || "gate_unconfigured", err.message || "Denylist is unreadable.");
+  }
+  if (record.priorSequence != null && !(Number(stamp.sequence) > Number(record.priorSequence))) {
+    return fail("sequence_regressed", "Stamp sequence must be greater than priorSequence.");
+  }
+
+  let recomputed;
+  try {
+    recomputed = computeBotIdentityFingerprint(record.identityPreimage);
+  } catch (err) {
+    return fail(err.code || "bot_key_mismatch", "Identity preimage could not be recomputed.");
+  }
+  if (recomputed.fingerprintHex !== normalizeHex(stamp.fingerprintHash)) {
+    return fail("bot_key_mismatch", "Recomputed identity fingerprint does not match the stamp.");
+  }
+  if (expectedBotAddressHex && normalizeHex(record.identityPreimage?.botAddress) !== expectedBotAddressHex) {
+    return fail("bot_key_mismatch", "Stamp identity is bound to a different bot address.");
+  }
+  if (normalizeHex(record.identityPreimage?.botAddress) !== currentAddress) {
+    return fail("bot_key_mismatch", "Stamp identity is bound to a different bot address.");
+  }
+  if (record.identityPreimage?.profileId !== stamp.botId) {
+    return fail("bot_key_mismatch", "Stamp bot id does not match the identity preimage.");
+  }
+
+  return {
+    ok: true,
+    record,
+    stamp,
+    body,
+    decodedStamp,
+    sourceChainId,
+    botAddressHex: currentAddress,
+    combinedDenylist,
+    nowN,
+  };
+}
+
+function stampSuccessFields(validated) {
+  const { record, stamp, sourceChainId, botAddressHex } = validated;
+  const erc8004 = stamp.erc8004
+    ? {
+        agentId: stamp.erc8004.agentId,
+        registry: normalizeHex(stamp.erc8004.registry),
+        sourceChainId,
+        trustedAlone: false,
+      }
+    : null;
+  return {
+    botId: stamp.botId,
+    botAddress: botAddressHex,
+    fingerprintHash: normalizeHex(record.fingerprintHash),
+    txHash: record.txHash,
+    commitmentHex: record.commitmentHex,
+    erc8004,
+    issuedAt: stamp.issuedAt,
+    expiresAt: stamp.expiresAt,
+    sequence: stamp.sequence,
+  };
+}
+
+export function isRegisteredBotSessionResult(result) {
+  return Boolean(
+    result &&
+      result.ok === true &&
+      result.actorType === "registered_bot" &&
+      result.kind !== "status" &&
+      result.sessionEligible !== false,
+  );
+}
+
+async function loadStatusRecord(store, { profileId, botAddressHex, fingerprintHash }) {
+  const matches = [];
+  if (fingerprintHash) {
+    if (typeof store.loadStamp !== "function") {
+      return { failure: fail("stamp_not_found", "Stamp store cannot load by fingerprint.") };
+    }
+    matches.push(await maybe(store.loadStamp(fingerprintHash)));
+  }
+  if (botAddressHex) {
+    if (typeof store.loadStampByBotAddress !== "function") {
+      return { failure: fail("stamp_not_found", "Stamp store cannot load by bot address.") };
+    }
+    matches.push(await maybe(store.loadStampByBotAddress(botAddressHex)));
+  }
+  if (profileId) {
+    if (typeof store.loadStampByBotId !== "function") {
+      return { failure: fail("stamp_not_found", "Stamp store cannot load by profile id.") };
+    }
+    matches.push(await maybe(store.loadStampByBotId(profileId)));
+  }
+  const records = matches.map((item) => item?.record).filter(Boolean);
+  if (records.length === 0 || records.length !== matches.length) {
+    return { failure: fail("stamp_not_found", "No Thyreos stamp is stored for this bot.") };
+  }
+  const fingerprint = normalizeHex(records[0].fingerprintHash);
+  if (records.some((record) => normalizeHex(record.fingerprintHash) !== fingerprint)) {
+    return { failure: fail("stamp_not_found", "Stored stamp is not the current identity for this bot.") };
+  }
+  if (botAddressHex) {
+    const currentAddress = normalizeHex(records[0].botAddress || records[0].identityPreimage?.botAddress);
+    if (currentAddress !== botAddressHex) {
+      return { failure: fail("stamp_not_found", "No Thyreos stamp is stored for this bot.") };
+    }
+  }
+  if (profileId && botIdOf(records[0]) !== profileId) {
+    return { failure: fail("stamp_not_found", "No Thyreos stamp is stored for this bot.") };
+  }
+  return { record: records[0] };
+}
+
+export async function checkRegisteredBotStatus({
+  profileId,
+  botAddress,
+  botAddressHex,
+  fingerprintHash,
+  store,
+  trustedAttestorVkHex,
+  denylist = [],
+  now = Math.floor(Date.now() / 1000),
+} = {}) {
+  try {
+    assertVerifyOnly({
+      profileId,
+      botAddress,
+      botAddressHex,
+      fingerprintHash,
+      store,
+      trustedAttestorVkHex,
+      denylist,
+    });
+  } catch (err) {
+    return fail(err.code || "signing_key_refused", err.message);
+  }
+
+  const resolvedAddress = botAddressHex || botAddress || null;
+  if (!profileId && !resolvedAddress && !fingerprintHash) {
+    return fail("bad_request", "A profileId, bot Thyreos address, or current fingerprintHash is required.");
+  }
+  if (!store || (typeof store.loadStamp !== "function" && typeof store.loadStampByBotId !== "function" && typeof store.loadStampByBotAddress !== "function")) {
+    return fail("stamp_not_found", "Stamp store is missing.");
+  }
+
+  let loaded;
+  try {
+    loaded = await loadStatusRecord(store, {
+      profileId: profileId || null,
+      botAddressHex: resolvedAddress ? normalizeHex(resolvedAddress) : null,
+      fingerprintHash: fingerprintHash ? normalizeHex(fingerprintHash) : null,
+    });
+  } catch (err) {
+    return fail(err.code === "gate_unconfigured" ? err.code : "gate_unconfigured", err.message || "Stamp store is unreadable.");
+  }
+  if (loaded.failure) return loaded.failure;
+
+  const validated = await validateStoredStamp({
+    record: loaded.record,
+    store,
+    trustedAttestorVkHex,
+    denylist,
+    now,
+  });
+  if (!validated.ok) return validated;
+
+  return {
+    ok: true,
+    kind: "status",
+    sessionEligible: false,
+    actorType: "registered_bot_status",
+    ...stampSuccessFields(validated),
+  };
+}
+
 export async function verifyRegisteredBot({
   botPublicKeyHex,
   botProof,
@@ -425,139 +740,25 @@ export async function verifyRegisteredBot({
     return fail("stamp_not_found", "No Thyreos stamp is stored for this bot.");
   }
   const record = loaded.record;
-  try {
-    assertVerifyOnly(record);
-  } catch (err) {
-    return fail(err.code || "signing_key_refused", err.message);
-  }
-  const currentAddress = normalizeHex(record.botAddress || record.identityPreimage?.botAddress);
-  if (!currentAddress || currentAddress !== botAddressHex) {
-    return fail("stamp_not_found", "No Thyreos stamp is stored for this bot.");
-  }
   const currentFingerprint = normalizeHex(record.fingerprintHash);
   if (botProof?.fingerprintHash && normalizeHex(botProof.fingerprintHash) !== currentFingerprint) {
     return fail("stamp_not_found", "No Thyreos stamp is stored for this bot.");
   }
-  try {
-    if (typeof store.loadStampByBotId === "function" && botIdOf(record)) {
-      const current = await maybe(store.loadStampByBotId(botIdOf(record)));
-      if (
-        current?.record &&
-        normalizeHex(current.record.fingerprintHash) !== currentFingerprint
-      ) {
-        return fail("stamp_not_found", "Stored stamp is not the current identity for this bot.");
-      }
-    }
-    if (typeof store.loadStamp === "function") {
-      const currentByFingerprint = await maybe(store.loadStamp(record.fingerprintHash));
-      if (!currentByFingerprint?.record) {
-        return fail("stamp_not_found", "Stored stamp is not the current identity for this bot.");
-      }
-    }
-  } catch (err) {
-    return fail(err.code === "gate_unconfigured" ? err.code : "gate_unconfigured", err.message || "Stamp store is unreadable.");
+
+  const validated = await validateStoredStamp({
+    record,
+    store,
+    trustedAttestorVkHex,
+    denylist,
+    now,
+    expectedBotAddressHex: botAddressHex,
+  });
+  if (!validated.ok) return validated;
+  if (botProof?.fingerprintHash && denylistHas(validated.combinedDenylist, botProof.fingerprintHash)) {
+    return fail("denied", "Fingerprint is on the denylist.");
   }
 
-  let body;
-  try {
-    body = encodeStampBody(stampFromRecord(record));
-  } catch (err) {
-    return fail(err.code || "tampered_body", "Stored stamp fields do not re-encode.");
-  }
-  const bodyHex = bytesToHex(body);
-  if (normalizeHex(record.bodyHex) !== bodyHex) {
-    return fail("tampered_body", "Re-encoded stamp body does not match record.bodyHex.");
-  }
-  const independent = await maybe(store.loadStamp(record.fingerprintHash));
-  if (!independent || bytesToHex(independent.body) !== bodyHex) {
-    return fail("tampered_body", "Independent store load does not match the re-encoded body.");
-  }
-
-  const stamp = stampFromRecord(record);
-  if (normalizeHex(stamp.thyreosChainId) !== PINNED_CHAIN_ID) {
-    return fail("chain_mismatch", "Stamp Thyreos chain id is not the pinned testnet.");
-  }
-  const sourceChainId = Number(stamp.sourceChainId);
-  if (sourceChainId === 1 || sourceChainId === 8453) {
-    return fail("mainnet_refused", "Mainnet source chains 1 and 8453 are refused.");
-  }
-
-  let attestorVk;
-  try {
-    attestorVk = asBytes(trustedAttestorVkHex, ML_DSA_87_PUBLIC_KEY_LEN, "bad_verifying_key");
-  } catch {
-    return fail("bad_verifying_key", "Trusted attestor verifying key must be 2592-byte ML-DSA-87.");
-  }
-  const trustedAttestor = bytesToHex(deriveThyreosAddress(attestorVk));
-  if (normalizeHex(stamp.attestor) !== trustedAttestor) {
-    return fail("attestor_mismatch", "Stamp attestor is not the trusted testnet attestor.");
-  }
-
-  const attestorSig = record.signatureHex;
-  const refusedAttestor = refuseAlgorithm(attestorSig);
-  if (refusedAttestor) return refusedAttestor;
-  let signatureBytes;
-  try {
-    signatureBytes = asBytes(attestorSig, ML_DSA_87_SIGNATURE_LEN, "bad_signature");
-  } catch {
-    return fail("bad_signature", "Attestor signature must be 4627-byte ML-DSA-87.");
-  }
-  const stampMessage = signedStampMessage(body);
-  if (!verifyWithContext(attestorVk, stampMessage, signatureBytes, STAMP_CONTEXT)) {
-    return fail("bad_signature", "Attestor ML-DSA-87 signature did not verify.");
-  }
-
-  const nowN = Number(now);
-  if (!(Number(stamp.issuedAt) <= nowN && nowN < Number(stamp.expiresAt))) {
-    return fail("expired", "Stamp is outside its validity window.");
-  }
-  if (Number(stamp.denied) !== 0) {
-    return fail("denied", "Stamp is denied.");
-  }
-  let combinedDenylist;
-  try {
-    combinedDenylist = await loadCombinedDenylist(store, denylist);
-  } catch (err) {
-    return fail(err.code || "gate_unconfigured", err.message || "Denylist is unreadable.");
-  }
-  let decodedStamp = null;
-  try {
-    decodedStamp = decodeStampBody(body);
-  } catch (err) {
-    return fail(err.code || "tampered_body", "Stored stamp body could not be decoded.");
-  }
-  try {
-    for (const fingerprint of gateFingerprints(record, decodedStamp)) {
-      if (denylistHas(combinedDenylist, fingerprint)) {
-        return fail("denied", "Fingerprint is on the denylist.");
-      }
-    }
-    if (botProof?.fingerprintHash && denylistHas(combinedDenylist, botProof.fingerprintHash)) {
-      return fail("denied", "Fingerprint is on the denylist.");
-    }
-  } catch (err) {
-    return fail(err.code || "gate_unconfigured", err.message || "Denylist is unreadable.");
-  }
-  if (record.priorSequence != null && !(Number(stamp.sequence) > Number(record.priorSequence))) {
-    return fail("sequence_regressed", "Stamp sequence must be greater than priorSequence.");
-  }
-
-  let recomputed;
-  try {
-    recomputed = computeBotIdentityFingerprint(record.identityPreimage);
-  } catch (err) {
-    return fail(err.code || "bot_key_mismatch", "Identity preimage could not be recomputed.");
-  }
-  if (recomputed.fingerprintHex !== normalizeHex(stamp.fingerprintHash)) {
-    return fail("bot_key_mismatch", "Recomputed identity fingerprint does not match the stamp.");
-  }
-  if (normalizeHex(record.identityPreimage?.botAddress) !== botAddressHex) {
-    return fail("bot_key_mismatch", "Stamp identity is bound to a different bot address.");
-  }
-  if (record.identityPreimage?.profileId !== stamp.botId) {
-    return fail("bot_key_mismatch", "Stamp bot id does not match the identity preimage.");
-  }
-
+  const nowN = validated.nowN;
   const proofTs = Number(botProof?.timestamp);
   const skew = Number(proofSkewSeconds);
   if (!Number.isInteger(proofTs) || Math.abs(nowN - proofTs) > skew) {
@@ -588,15 +789,16 @@ export async function verifyRegisteredBot({
     return fail("bad_bot_signature", "Bot proof-of-possession signature did not verify.");
   }
 
-  if (replayStore) {
-    const consumed = await consumeReplayProof(replayStore, {
-      botAddressHex,
-      proofNonce,
-      proofSkewSeconds: skew,
-    });
-    if (!consumed.ok) {
-      return fail(consumed.code || "proof_replayed", consumed.reason);
-    }
+  if (!replayStoreUsable(replayStore)) {
+    return fail("replay_store_required", "A usable replay store is required.");
+  }
+  const consumed = await consumeReplayProof(replayStore, {
+    botAddressHex,
+    proofNonce,
+    proofSkewSeconds: skew,
+  });
+  if (!consumed.ok) {
+    return fail(consumed.code || "proof_replayed", consumed.reason);
   }
 
   if (verifyOnChain) {
@@ -637,28 +839,12 @@ export async function verifyRegisteredBot({
     }
   }
 
-  const erc8004 = stamp.erc8004
-    ? {
-        agentId: stamp.erc8004.agentId,
-        registry: normalizeHex(stamp.erc8004.registry),
-        sourceChainId,
-        trustedAlone: false,
-      }
-    : null;
-
   return {
     ok: true,
     actorType: "registered_bot",
-    botId: stamp.botId,
-    botAddress: botAddressHex,
+    sessionEligible: true,
     botPublicKeyHex: bytesToHex(botPublicKey),
-    fingerprintHash: normalizeHex(record.fingerprintHash),
-    txHash: record.txHash,
-    commitmentHex: record.commitmentHex,
-    erc8004,
-    issuedAt: stamp.issuedAt,
-    expiresAt: stamp.expiresAt,
-    sequence: stamp.sequence,
+    ...stampSuccessFields(validated),
   };
 }
 
@@ -714,6 +900,13 @@ export async function handleAgentBvGateVerify(request, env = {}, { fetchImpl, re
       ok: false,
       code: "gate_unconfigured",
       error: "Registered-bot gate is not configured.",
+    });
+  }
+  if (!replayStoreUsable(replayStore)) {
+    return jsonResponse(503, {
+      ok: false,
+      code: "gate_unconfigured",
+      error: "Registered-bot replay guard is not configured.",
     });
   }
   let denylist = [];

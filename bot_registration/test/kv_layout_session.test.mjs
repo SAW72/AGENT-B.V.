@@ -20,10 +20,10 @@ import {
 import {
   KV_LAYOUT_KEY,
   KV_STORE_KEY,
-  createFileStampStore,
   createKvStampStore,
   createSnapshotStampStore,
 } from "../src/stampStore.mjs";
+import { createFileStampStore } from "../src/stampFileStore.mjs";
 import {
   exportStampStoreToKvBulkFile,
   populateKvFromBulk,

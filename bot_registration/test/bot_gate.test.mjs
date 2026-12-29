@@ -14,9 +14,48 @@ import {
   synthRegistration,
   wipeAll,
 } from "./bot_test_helpers.mjs";
-import { createBotRegistrationWorker } from "../worker.mjs";
+import {
+  AgentBvReplayGuard,
+  createBotRegistrationWorker,
+} from "../worker.mjs";
 
 const NOW = 1_800_000_000;
+
+function memoryStorage() {
+  const map = new Map();
+  return {
+    async get(key) {
+      return map.has(key) ? map.get(key) : undefined;
+    },
+    async put(key, value) {
+      map.set(key, value);
+    },
+  };
+}
+
+function replayGuard(env) {
+  const storage = memoryStorage();
+  let shared = null;
+  return {
+    newUniqueId() {
+      return crypto.randomUUID();
+    },
+    idFromName(name) {
+      return name;
+    },
+    get() {
+      const instance = shared || (shared = new AgentBvReplayGuard({ storage }, env));
+      return {
+        fetch: (request, init) =>
+          instance.fetch(request instanceof Request ? request : new Request(request, init)),
+      };
+    },
+  };
+}
+
+function withReplay(args) {
+  return { replayStore: createMemoryReplayStore(), ...args };
+}
 
 async function issueOne() {
   const bot = makeWallet();
@@ -47,25 +86,25 @@ describe("registered bot gate", () => {
   it("accepts a valid bot and rejects expiry, denial, theft, bad proofs, and algorithms", async () => {
     const ctx = await issueOne();
     try {
-      const ok = await verifyRegisteredBot({
+      const ok = await verifyRegisteredBot(withReplay({
         botPublicKeyHex: ctx.bot.publicKeyHex,
         botProof: ctx.proof,
         now: NOW,
         store: ctx.store,
         trustedAttestorVkHex: ctx.attestor.publicKeyHex,
-      });
+      }));
       assert.equal(ok.ok, true);
       assert.equal(ok.actorType, "registered_bot");
       assert.equal(ok.erc8004.trustedAlone, false);
       assert.equal(ok.erc8004.agentId, 31);
 
-      const expired = await verifyRegisteredBot({
+      const expired = await verifyRegisteredBot(withReplay({
         botPublicKeyHex: ctx.bot.publicKeyHex,
         botProof: ctx.proof,
         now: NOW + 30 * 24 * 3600,
         store: ctx.store,
         trustedAttestorVkHex: ctx.attestor.publicKeyHex,
-      });
+      }));
       assert.equal(expired.code, "expired");
 
       const loaded = await ctx.store.loadStampByBotId("synth-bot-gate");
@@ -80,33 +119,33 @@ describe("registered bot gate", () => {
         signatureHex: bytesToHex(deniedSig),
       };
       const deniedStore = createSnapshotStampStore({ version: 1, records: { [deniedRecord.fingerprintHash]: deniedRecord } });
-      const denied = await verifyRegisteredBot({
+      const denied = await verifyRegisteredBot(withReplay({
         botPublicKeyHex: ctx.bot.publicKeyHex,
         botProof: ctx.proof,
         now: NOW,
         store: deniedStore,
         trustedAttestorVkHex: ctx.attestor.publicKeyHex,
-      });
+      }));
       assert.equal(denied.code, "denied");
 
-      const denylisted = await verifyRegisteredBot({
+      const denylisted = await verifyRegisteredBot(withReplay({
         botPublicKeyHex: ctx.bot.publicKeyHex,
         botProof: ctx.proof,
         now: NOW,
         store: ctx.store,
         trustedAttestorVkHex: ctx.attestor.publicKeyHex,
         denylist: [loaded.record.fingerprintHash],
-      });
+      }));
       assert.equal(denylisted.code, "denied");
 
       const otherAttestor = makeWallet();
-      const untrusted = await verifyRegisteredBot({
+      const untrusted = await verifyRegisteredBot(withReplay({
         botPublicKeyHex: ctx.bot.publicKeyHex,
         botProof: ctx.proof,
         now: NOW,
         store: ctx.store,
         trustedAttestorVkHex: otherAttestor.publicKeyHex,
-      });
+      }));
       wipeAll(otherAttestor);
       assert.equal(untrusted.code, "attestor_mismatch");
 
@@ -118,17 +157,17 @@ describe("registered bot gate", () => {
         version: 1,
         records: { [tampered.fingerprintHash]: tampered },
       });
-      const tamperedResult = await verifyRegisteredBot({
+      const tamperedResult = await verifyRegisteredBot(withReplay({
         botPublicKeyHex: ctx.bot.publicKeyHex,
         botProof: ctx.proof,
         now: NOW,
         store: tamperedStore,
         trustedAttestorVkHex: ctx.attestor.publicKeyHex,
-      });
+      }));
       assert.equal(tamperedResult.ok, false);
 
       const thief = makeWallet();
-      const stolen = await verifyRegisteredBot({
+      const stolen = await verifyRegisteredBot(withReplay({
         botPublicKeyHex: ctx.bot.publicKeyHex,
         botProof: createBotAuthProof({
           botWallet: thief,
@@ -139,7 +178,7 @@ describe("registered bot gate", () => {
         now: NOW,
         store: ctx.store,
         trustedAttestorVkHex: ctx.attestor.publicKeyHex,
-      });
+      }));
       wipeAll(thief);
       assert.equal(stolen.code, "bad_bot_signature");
 
@@ -230,6 +269,7 @@ describe("worker gate route", () => {
         {
           TRUSTED_ATTESTOR_VK_HEX: ctx.attestor.publicKeyHex,
           AGENTBV_STAMP_STORE_JSON: JSON.stringify(liveSnapshot),
+          AGENTBV_REPLAY_GUARD: replayGuard({}),
         },
       );
       assert.equal(ok.status, 200);

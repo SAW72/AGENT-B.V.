@@ -23,21 +23,17 @@ import {
 } from "./shared/thyreos-client/wallet.mjs";
 import {
   handleAgentBvGateVerify,
+  isRegisteredBotSessionResult,
   resolveGateStore,
   verifyRegisteredBot,
 } from "./src/botGate.mjs";
-import {
-  createDurableObjectReplayHelper,
-  createMemoryReplayStore,
-} from "./src/replayStore.mjs";
+import { createDurableObjectReplayHelper } from "./src/replayStore.mjs";
 import { knownBotAddressInStore } from "./src/stampStore.mjs";
 
 export const BOT_SESSION_PATH = "/api/agentbv/bot/session";
 export const TURNSTILE_SITEVERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 export const SPLIT_ANCHOR_DISABLED_ERROR =
   "Split-connection submit endpoints are disabled while the Agent BV gate is enforced.";
-
-const memoryReplayStore = createMemoryReplayStore();
 
 function sessionIdleTimeoutMs(env) {
   const n = Number(env?.SESSION_IDLE_TIMEOUT_MS);
@@ -278,7 +274,7 @@ async function resolveReplayStore(env = {}) {
       : env.AGENTBV_REPLAY_GUARD.newUniqueId();
     return createDurableObjectReplayHelper(env.AGENTBV_REPLAY_GUARD.get(id));
   }
-  return memoryReplayStore;
+  return null;
 }
 
 function turnstileToken(request) {
@@ -537,6 +533,14 @@ export class AgentBvGatedSession extends DurableObject {
         });
         return;
       }
+      if (!this.env?.AGENTBV_REPLAY_GUARD) {
+        sendResultAndClose(ws, {
+          ok: false,
+          code: "gate_unconfigured",
+          error: "Registered-bot replay guard is not configured.",
+        });
+        return;
+      }
       const replayStore = await resolveReplayStore(this.env || {});
       const commitment = normalizeHex(first.commitment);
       const nonce = first.nonce;
@@ -552,11 +556,11 @@ export class AgentBvGatedSession extends DurableObject {
         denylist,
         now: Math.floor(Date.now() / 1000),
       });
-      if (!verified.ok) {
+      if (!isRegisteredBotSessionResult(verified)) {
         sendResultAndClose(ws, {
           ok: false,
-          code: verified.code,
-          error: verified.reason || verified.code,
+          code: verified.code || "bad_bot_proof",
+          error: verified.reason || verified.code || "Bot session requires a fresh bot proof.",
         });
         return;
       }
@@ -666,6 +670,13 @@ export function createBotRegistrationWorker({ connectTcp, fetchImpl } = {}) {
         if (limited) return limited;
         if (method !== "POST") {
           return jsonApi(405, { ok: false, error: "Method not allowed." });
+        }
+        if (!env.AGENTBV_REPLAY_GUARD) {
+          return jsonApi(503, {
+            ok: false,
+            code: "gate_unconfigured",
+            error: "Registered-bot replay guard is not configured.",
+          });
         }
         const replayStore = await resolveReplayStore(env);
         return withSecurityHeaders(

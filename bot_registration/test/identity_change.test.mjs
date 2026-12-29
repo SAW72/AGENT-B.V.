@@ -17,10 +17,10 @@ import {
 } from "../shared/thyreos-client/wallet.mjs";
 import {
   KV_LAYOUT_KEY,
-  createFileStampStore,
   createKvStampStore,
   createSnapshotStampStore,
 } from "../src/stampStore.mjs";
+import { createFileStampStore } from "../src/stampFileStore.mjs";
 import { exportStampStoreToKvBulkFile, populateKvFromBulk } from "../src/stampKvSync.mjs";
 import {
   issueBotStamps,
@@ -31,6 +31,7 @@ import {
 } from "../src/botBatchIssuer.mjs";
 import { encodeStampBody, stampCommitmentHex } from "../src/stampCodec.mjs";
 import { createBotAuthProof, verifyRegisteredBot } from "../src/botGate.mjs";
+import { createMemoryReplayStore } from "../src/replayStore.mjs";
 import { submitGatedBotAnchor } from "../src/botAnchorClient.mjs";
 import {
   AgentBvGatedSession,
@@ -332,6 +333,7 @@ async function gateResult({ bot, attestor, store, fingerprintHash, now = NOW }) 
     botProof: proof,
     now,
     store,
+    replayStore: createMemoryReplayStore(),
     trustedAttestorVkHex: attestor.publicKeyHex,
   });
 }

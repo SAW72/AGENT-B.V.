@@ -21,7 +21,7 @@ import {
   removeStoredDenylistEntry,
   STAMP_CONTEXT,
 } from "../src/botBatchIssuer.mjs";
-import { createFileStampStore } from "../src/stampStore.mjs";
+import { createFileStampStore } from "../src/stampFileStore.mjs";
 import { assertVerifyOnly } from "../src/botIdentity.mjs";
 
 function usage() {

@@ -115,7 +115,7 @@ def test_js_written_stamp_verifies_with_python(tmp_path):
         pytest.skip("bot_registration npm install is required for the cross-language check")
     store_path = tmp_path / "store.json"
     writer = r"""
-import { createFileStampStore } from "./src/stampStore.mjs";
+import { createFileStampStore } from "./src/stampFileStore.mjs";
 import { issueBotStamps } from "./src/botBatchIssuer.mjs";
 import { createThrowawayWallet, wipeWallet } from "./shared/thyreos-client/wallet.mjs";
 import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
@@ -255,6 +255,98 @@ def test_python_reader_refuses_superseded_fingerprint_and_resolves_duplicates(tm
     record = store.load_record(new_fp)
     history_fps = {entry.get("fingerprintHash") for entry in record.get("history") or []}
     assert old_fp in history_fps
+
+
+def test_python_load_stamp_applies_denylist_and_revocation(tmp_path):
+    fingerprint = "11" * 32
+    history_fp = "22" * 32
+    record = _legacy_record(
+        bot_id="synth-bot-deny-py",
+        fingerprint=fingerprint,
+        sequence=2,
+        body="aa" * 40,
+        address="33" * 32,
+        history=[{"fingerprintHash": history_fp, "denied": 1, "botAddress": "33" * 32}],
+    )
+
+    denied_path = tmp_path / "denied.json"
+    denied_record = dict(record)
+    denied_record["revoked"] = True
+    denied_path.write_text(
+        json.dumps({"version": 1, "records": {fingerprint: denied_record}, "denylist": []}),
+        encoding="utf-8",
+    )
+    denied_store = DurableStampStore(denied_path)
+    with pytest.raises(StampRejected) as denied_caught:
+        denied_store.load_stamp(fingerprint)
+    assert denied_caught.value.code == "denied"
+    assert denied_store.load_record(fingerprint)["revoked"] is True
+
+    stamp_revoked = dict(record)
+    stamp_revoked["stamp"] = dict(record["stamp"])
+    stamp_revoked["stamp"]["revoked"] = 1
+    stamp_revoked["denied"] = 0
+    stamp_revoked["stamp"]["denied"] = 0
+    revoked_path = tmp_path / "stamp-revoked.json"
+    revoked_path.write_text(
+        json.dumps({"version": 1, "records": {fingerprint: stamp_revoked}, "denylist": []}),
+        encoding="utf-8",
+    )
+    with pytest.raises(StampRejected) as stamp_caught:
+        DurableStampStore(revoked_path).load_stamp(fingerprint)
+    assert stamp_caught.value.code == "denied"
+
+    record_denied = dict(record)
+    record_denied["denied"] = 1
+    record_denied["stamp"] = dict(record["stamp"])
+    record_denied["stamp"]["denied"] = 0
+    record_denied_path = tmp_path / "record-denied.json"
+    record_denied_path.write_text(
+        json.dumps({"version": 1, "records": {fingerprint: record_denied}, "denylist": []}),
+        encoding="utf-8",
+    )
+    with pytest.raises(StampRejected) as record_caught:
+        DurableStampStore(record_denied_path).load_stamp(fingerprint)
+    assert record_caught.value.code == "denied"
+
+    listed_path = tmp_path / "denylist.json"
+    listed_path.write_text(
+        json.dumps({"version": 1, "records": {fingerprint: record}, "denylist": [fingerprint]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(StampRejected) as listed_caught:
+        DurableStampStore(listed_path).load_stamp(fingerprint)
+    assert listed_caught.value.code == "denied"
+
+    history_path = tmp_path / "history-denylist.json"
+    history_record = dict(record)
+    history_record["denied"] = 0
+    history_record["stamp"] = dict(record["stamp"])
+    history_record["stamp"]["denied"] = 0
+    history_path.write_text(
+        json.dumps({"version": 1, "records": {fingerprint: history_record}, "denylist": [history_fp]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(StampRejected) as history_caught:
+        DurableStampStore(history_path).load_stamp(fingerprint)
+    assert history_caught.value.code == "denied"
+
+    reinstated_path = tmp_path / "reinstated.json"
+    reinstated_path.write_text(
+        json.dumps({"version": 1, "records": {fingerprint: history_record}, "denylist": []}),
+        encoding="utf-8",
+    )
+    loaded = DurableStampStore(reinstated_path).load_stamp(fingerprint)
+    assert loaded is not None
+
+    corrupt = tmp_path / "corrupt-denylist-entry.json"
+    corrupt.write_text(
+        json.dumps({"version": 1, "records": {fingerprint: history_record}, "denylist": ["nope"]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(StampRejected) as corrupt_caught:
+        DurableStampStore(corrupt).load_stamp(fingerprint)
+    assert corrupt_caught.value.code == "bad_store"
 
 
 def test_python_reader_fails_closed_on_ambiguous_duplicates(tmp_path):

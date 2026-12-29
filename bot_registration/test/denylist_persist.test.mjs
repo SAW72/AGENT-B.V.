@@ -11,10 +11,10 @@ import {
   KV_LAYOUT_ID_V1,
   KV_LAYOUT_KEY,
   KV_LAYOUT_VERSION_V1,
-  createFileStampStore,
   createKvStampStore,
   createSnapshotStampStore,
 } from "../src/stampStore.mjs";
+import { createFileStampStore } from "../src/stampFileStore.mjs";
 import { exportStampStoreToKvBulkFile, populateKvFromBulk } from "../src/stampKvSync.mjs";
 import {
   issueBotStamps,
@@ -27,7 +27,8 @@ import {
 } from "../src/botBatchIssuer.mjs";
 import { encodeStampBody, stampCommitmentHex } from "../src/stampCodec.mjs";
 import { createBotAuthProof, verifyRegisteredBot } from "../src/botGate.mjs";
-import { createBotRegistrationWorker } from "../worker.mjs";
+import { createMemoryReplayStore } from "../src/replayStore.mjs";
+import { AgentBvReplayGuard, createBotRegistrationWorker } from "../worker.mjs";
 import {
   createMemoryAnchor,
   makeWallet,
@@ -39,6 +40,38 @@ import {
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const NOW = 1_800_000_000;
+
+function memoryStorage() {
+  const map = new Map();
+  return {
+    async get(key) {
+      return map.has(key) ? map.get(key) : undefined;
+    },
+    async put(key, value) {
+      map.set(key, value);
+    },
+  };
+}
+
+function replayGuard(env) {
+  const storage = memoryStorage();
+  let shared = null;
+  return {
+    newUniqueId() {
+      return crypto.randomUUID();
+    },
+    idFromName(name) {
+      return name;
+    },
+    get() {
+      const instance = shared || (shared = new AgentBvReplayGuard({ storage }, env));
+      return {
+        fetch: (request, init) =>
+          instance.fetch(request instanceof Request ? request : new Request(request, init)),
+      };
+    },
+  };
+}
 
 function makeKv(initial = new Map()) {
   const data = initial;
@@ -455,6 +488,7 @@ describe("denylist KV sync and gate", () => {
         {
           TRUSTED_ATTESTOR_VK_HEX: attestor.publicKeyHex,
           AGENTBV_STAMP_STORE_JSON: JSON.stringify(snapshot),
+          AGENTBV_REPLAY_GUARD: replayGuard({}),
         },
       );
       assert.equal(denied.status, 403);
@@ -476,6 +510,7 @@ describe("denylist KV sync and gate", () => {
           TRUSTED_ATTESTOR_VK_HEX: attestor.publicKeyHex,
           AGENTBV_STAMP_STORE_JSON: JSON.stringify(snapshot),
           AGENTBV_DENYLIST_JSON: JSON.stringify([envBot.record.fingerprintHash]),
+          AGENTBV_REPLAY_GUARD: replayGuard({}),
         },
       );
       assert.equal(unionDenied.status, 403);
@@ -491,6 +526,7 @@ describe("denylist KV sync and gate", () => {
           TRUSTED_ATTESTOR_VK_HEX: attestor.publicKeyHex,
           AGENTBV_STAMP_STORE_JSON: JSON.stringify(snapshot),
           AGENTBV_DENYLIST_JSON: JSON.stringify([]),
+          AGENTBV_REPLAY_GUARD: replayGuard({}),
         },
       );
       assert.equal(stillStored.status, 403);
@@ -505,6 +541,7 @@ describe("denylist KV sync and gate", () => {
         {
           TRUSTED_ATTESTOR_VK_HEX: attestor.publicKeyHex,
           AGENTBV_STAMP_STORE_JSON: JSON.stringify({ ...snapshot, denylist: "corrupt" }),
+          AGENTBV_REPLAY_GUARD: replayGuard({}),
         },
       );
       assert.equal(corrupt.status, 503);
@@ -542,6 +579,7 @@ describe("denylist KV sync and gate", () => {
         botProof: proof,
         now: NOW,
         store,
+        replayStore: createMemoryReplayStore(),
         trustedAttestorVkHex: attestor.publicKeyHex,
       });
       assert.equal(result.ok, false);
@@ -614,6 +652,7 @@ describe("historical fingerprint denylist", () => {
         botProof: proof,
         now: NOW,
         store: live.store,
+        replayStore: createMemoryReplayStore(),
         trustedAttestorVkHex: attestor.publicKeyHex,
       });
       assert.equal(gated.code, "denied");
