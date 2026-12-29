@@ -1,14 +1,18 @@
 /**
  * Shared Thyreos testnet relay for Cloudflare Workers.
- * Version 1.1.0. No application-specific logic.
+ * Version 1.2.0. No application-specific logic.
  * Fixed upstreams only. Never accepts a client-chosen host or URL.
  * Never logs or persists seeds or private keys.
  */
 
 import {
+  DEFAULT_RELAY_RATE_LIMIT,
+  DEFAULT_RELAY_RATE_PERIOD_MS,
+  DEFAULT_SESSION_IDLE_TIMEOUT_MS,
   FAUCET_DRIP_URL,
   PINNED_CHAIN_ID,
   PINNED_NETWORK_ID,
+  SESSION_PATH,
   TESTNET_HTTP_BASE,
   TESTNET_TCP_HOST,
   TESTNET_TCP_PORT,
@@ -18,9 +22,9 @@ const BODY_LIMIT = 64 * 1024;
 const LINE_LIMIT = 64 * 1024;
 const TCP_TIMEOUT_MS = 15000;
 const FORBIDDEN_BODY_FIELDS = ["host", "url", "target", "node"];
-const DEFAULT_FALLBACK_LIMIT = 30;
-const DEFAULT_FALLBACK_PERIOD_MS = 60_000;
-const USER_AGENT = "thyreos-shared-relay/1.1.0";
+const USER_AGENT = "thyreos-shared-relay/1.2.0";
+
+export { SESSION_PATH };
 
 export const SECURITY_HEADERS = {
   "Content-Security-Policy":
@@ -30,6 +34,30 @@ export const SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
   "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 };
+
+const NODE_REJECTION_MESSAGES = {
+  replay:
+    "The Thyreos node rejected this handshake as a replay. Retry the anchor so a fresh challenge can be issued on the same session.",
+  auth: "The Thyreos node rejected the handshake signature.",
+  collateral:
+    "This address needs test tokens before the node will admit a submit. Request a faucet drip and retry.",
+};
+
+export function describeNodeRejection(raw) {
+  const text = String(raw || "").trim();
+  const parts = text.split(/\s+/);
+  const code = parts[0] === "REJECT" && parts[1] ? parts[1].toLowerCase() : "";
+  const friendly =
+    NODE_REJECTION_MESSAGES[code] ||
+    (text.startsWith("REJECT")
+      ? "The Thyreos node rejected the submit."
+      : text || "The Thyreos node rejected the submit.");
+  return {
+    ok: false,
+    error: friendly,
+    code: text || "rejected",
+  };
+}
 
 export function withSecurityHeaders(response, { isApi } = {}) {
   const headers = new Headers(response.headers);
@@ -79,6 +107,23 @@ function clientIp(request) {
     if (first) return first;
   }
   return "local";
+}
+
+function positiveNumber(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+export function resolveRateLimitConfig(env = {}, fallbackRateLimit) {
+  const limit = positiveNumber(
+    fallbackRateLimit?.limit ?? env.RELAY_RATE_LIMIT,
+    DEFAULT_RELAY_RATE_LIMIT,
+  );
+  const periodMs = positiveNumber(
+    fallbackRateLimit?.periodMs ?? env.RELAY_RATE_PERIOD_MS,
+    DEFAULT_RELAY_RATE_PERIOD_MS,
+  );
+  return { limit, periodMs };
 }
 
 function createFallbackLimiter({ limit, periodMs }) {
@@ -251,7 +296,7 @@ async function openLineSession(socket, timeoutMs) {
   return { command, close };
 }
 
-async function withNode(connectTcp, fn, timeoutMs = TCP_TIMEOUT_MS) {
+async function connectPinnedNode(connectTcp, timeoutMs = TCP_TIMEOUT_MS) {
   if (typeof connectTcp !== "function") {
     const err = new Error("A TCP connector is required for Thyreos node routes.");
     err.status = 500;
@@ -268,19 +313,235 @@ async function withNode(connectTcp, fn, timeoutMs = TCP_TIMEOUT_MS) {
     "TCP connection to the Thyreos testnet node timed out.",
   );
   const session = await openLineSession(socket, timeoutMs);
+  const chainLine = await session.command("CHAIN");
+  const chainParts = String(chainLine).trim().split(/\s+/);
+  if (chainParts[0] !== "CHAIN" || chainParts[1] !== PINNED_CHAIN_ID) {
+    await session.close();
+    const err = new Error("Thyreos node chain id does not match the pinned testnet.");
+    err.code = "chain_mismatch";
+    err.status = 502;
+    throw err;
+  }
+  return { session, chainId: chainParts[1] };
+}
+
+async function withNode(connectTcp, fn, timeoutMs = TCP_TIMEOUT_MS) {
+  const { session, chainId } = await connectPinnedNode(connectTcp, timeoutMs);
   try {
-    const chainLine = await session.command("CHAIN");
-    const chainParts = String(chainLine).trim().split(/\s+/);
-    if (chainParts[0] !== "CHAIN" || chainParts[1] !== PINNED_CHAIN_ID) {
-      const err = new Error("Thyreos node chain id does not match the pinned testnet.");
-      err.code = "chain_mismatch";
-      err.status = 502;
-      throw err;
-    }
-    return await fn(session, chainParts[1]);
+    return await fn(session, chainId);
   } finally {
     await session.close();
   }
+}
+
+function validateAnchorFields(body) {
+  const publicKey = normalizeHex(body.publicKey);
+  const handshakeSignature = normalizeHex(body.handshakeSignature);
+  const challengeNonce = normalizeHex(body.challengeNonce);
+  const commitment = normalizeHex(body.commitment);
+  const anchorSignature = normalizeHex(body.anchorSignature);
+  const nonce = body.nonce;
+  if (!isHex(publicKey, 5184)) {
+    return { error: "publicKey must be 5184 hex characters." };
+  }
+  if (!isHex(handshakeSignature, 9254)) {
+    return { error: "handshakeSignature must be 9254 hex characters." };
+  }
+  if (!isHex(challengeNonce, 64)) {
+    return { error: "challengeNonce must be 64 hex characters." };
+  }
+  if (!isHex(commitment, 64)) {
+    return { error: "commitment must be 64 hex characters." };
+  }
+  if (!isHex(anchorSignature, 9254)) {
+    return { error: "anchorSignature must be 9254 hex characters." };
+  }
+  if (!Number.isSafeInteger(nonce) || nonce < 0) {
+    return { error: "nonce must be a non-negative safe integer." };
+  }
+  return {
+    publicKey,
+    handshakeSignature,
+    challengeNonce,
+    commitment,
+    anchorSignature,
+    nonce,
+  };
+}
+
+async function authAndSubmit(session, fields) {
+  const authLine = await session.command(
+    `AUTH ${fields.publicKey} ${fields.handshakeSignature} ${fields.challengeNonce}`,
+  );
+  const authParts = String(authLine).trim().split(/\s+/);
+  if (authParts[0] !== "ADMIT" || !authParts[1] || !authParts[2]) {
+    return describeNodeRejection(authLine || "AUTH was rejected.");
+  }
+  const sessionId = authParts[1];
+  const token = authParts[2];
+  const submitLine = await session.command(
+    `SUBMIT ${fields.commitment} 0 ${fields.nonce} ${fields.anchorSignature} ${fields.publicKey} ${sessionId} ${token}`,
+  );
+  const submitParts = String(submitLine).trim().split(/\s+/);
+  if (submitParts[0] !== "OK" || !isHex(submitParts[1] || "", 64)) {
+    return describeNodeRejection(submitLine || "SUBMIT was rejected.");
+  }
+  return { ok: true, tx: submitParts[1] };
+}
+
+/**
+ * Hold one node TCP connection for CHALLENGE, AUTH, and SUBMIT.
+ * The caller signs in its own memory after receiving the challenge.
+ */
+export async function runThyreosAnchorSession({
+  connectTcp,
+  sendJson,
+  waitForSubmit,
+  idleTimeoutMs = DEFAULT_SESSION_IDLE_TIMEOUT_MS,
+} = {}) {
+  if (typeof sendJson !== "function" || typeof waitForSubmit !== "function") {
+    throw new Error("Session send and receive handlers are required.");
+  }
+  const { session, chainId } = await connectPinnedNode(connectTcp);
+  try {
+    const line = await session.command("CHALLENGE");
+    const parts = String(line).trim().split(/\s+/);
+    if (parts[0] !== "CHALLENGE" || !isHex(parts[1] || "", 64)) {
+      throw new Error(`Unexpected challenge response: ${line}`);
+    }
+    const challenge = parts[1];
+    await sendJson({ type: "challenge", challenge, chainId });
+    const body = await withTimeout(
+      Promise.resolve(waitForSubmit()),
+      idleTimeoutMs,
+      "Thyreos session timed out waiting for the signed submit.",
+    );
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      const err = new Error("Session submit must be a JSON object.");
+      err.status = 400;
+      throw err;
+    }
+    for (const field of FORBIDDEN_BODY_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(body, field)) {
+        const err = new Error("Client-chosen hosts and URLs are not accepted.");
+        err.status = 400;
+        throw err;
+      }
+    }
+    const fields = validateAnchorFields(body);
+    if (fields.error) {
+      return { ok: false, error: fields.error, code: "bad_request" };
+    }
+    if (fields.challengeNonce !== challenge) {
+      return describeNodeRejection("REJECT replay");
+    }
+    return await authAndSubmit(session, fields);
+  } finally {
+    await session.close();
+  }
+}
+
+function decodeSocketMessage(data) {
+  if (typeof data === "string") return data;
+  if (data instanceof ArrayBuffer) return new TextDecoder().decode(data);
+  if (ArrayBuffer.isView(data)) {
+    return new TextDecoder().decode(data);
+  }
+  return String(data ?? "");
+}
+
+export function attachThyreosSessionWebSocket(ws, { connectTcp, idleTimeoutMs } = {}) {
+  if (!ws || typeof ws.accept !== "function") {
+    throw new Error("A WebSocket server endpoint is required.");
+  }
+  ws.accept();
+  const inbox = [];
+  let waiter = null;
+  let closed = false;
+
+  function deliver(value) {
+    if (waiter) {
+      const current = waiter;
+      waiter = null;
+      current.resolve(value);
+      return;
+    }
+    inbox.push(value);
+  }
+
+  ws.addEventListener("message", (event) => {
+    deliver({ ok: true, data: event.data });
+  });
+  ws.addEventListener("close", () => {
+    closed = true;
+    deliver({ ok: false, error: "Session closed." });
+  });
+  ws.addEventListener("error", () => {
+    closed = true;
+    deliver({ ok: false, error: "Session failed." });
+  });
+
+  async function waitForSubmit() {
+    for (;;) {
+      const item = inbox.length ? inbox.shift() : await new Promise((resolve) => {
+        waiter = { resolve };
+      });
+      if (!item.ok) {
+        throw new Error(item.error || "Session closed.");
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(decodeSocketMessage(item.data));
+      } catch {
+        throw new Error("Session submit must be JSON.");
+      }
+      if (parsed && parsed.type && parsed.type !== "submit") {
+        continue;
+      }
+      return parsed;
+    }
+  }
+
+  return runThyreosAnchorSession({
+    connectTcp,
+    idleTimeoutMs,
+    sendJson: async (payload) => {
+      if (!closed) ws.send(JSON.stringify(payload));
+    },
+    waitForSubmit,
+  })
+    .then(async (result) => {
+      if (!closed) {
+        ws.send(JSON.stringify({ type: "result", ...result }));
+        ws.close(1000, "done");
+      }
+      return result;
+    })
+    .catch(async (err) => {
+      const payload = {
+        type: "result",
+        ok: false,
+        error: err.message || "Session failed.",
+        code: err.code || "session_error",
+      };
+      try {
+        if (!closed) {
+          ws.send(JSON.stringify(payload));
+          ws.close(1011, "error");
+        }
+      } catch {
+        // Socket may already be closed.
+      }
+      return payload;
+    });
+}
+
+export function isThyreosSessionUpgrade(request) {
+  const url = new URL(request.url);
+  return (
+    url.pathname === SESSION_PATH &&
+    String(request.headers.get("Upgrade") || "").toLowerCase() === "websocket"
+  );
 }
 
 async function proxyHttp(fetchImpl, url) {
@@ -310,6 +571,7 @@ function routeBucket(pathname) {
   if (pathname.startsWith("/api/thyreos/finality/")) return "finality";
   if (pathname === "/api/thyreos/challenge") return "challenge";
   if (pathname === "/api/thyreos/anchor") return "anchor";
+  if (pathname === SESSION_PATH) return "session";
   return "other";
 }
 
@@ -325,13 +587,18 @@ export function createThyreosRelayHandler({
   fetchImpl = globalThis.fetch,
   fallbackRateLimit,
 } = {}) {
-  const fallback = createFallbackLimiter({
-    limit: Number(fallbackRateLimit?.limit) > 0 ? Number(fallbackRateLimit.limit) : DEFAULT_FALLBACK_LIMIT,
-    periodMs:
-      Number(fallbackRateLimit?.periodMs) > 0
-        ? Number(fallbackRateLimit.periodMs)
-        : DEFAULT_FALLBACK_PERIOD_MS,
-  });
+  let fallback = null;
+  let fallbackKey = "";
+
+  function fallbackLimiter(env) {
+    const config = resolveRateLimitConfig(env, fallbackRateLimit);
+    const key = `${config.limit}:${config.periodMs}`;
+    if (!fallback || fallbackKey !== key) {
+      fallback = createFallbackLimiter(config);
+      fallbackKey = key;
+    }
+    return { limiter: fallback, config };
+  }
 
   async function enforceRateLimit(request, env, bucket) {
     const ip = clientIp(request);
@@ -347,7 +614,8 @@ export function createThyreosRelayHandler({
       }
       return null;
     }
-    const result = fallback.check(key);
+    const { limiter } = fallbackLimiter(env || {});
+    const result = limiter.check(key);
     if (!result.success) {
       return jsonResponse(
         429,
@@ -358,7 +626,7 @@ export function createThyreosRelayHandler({
     return null;
   }
 
-  return async function handleApiRequest(request, env = {}) {
+  async function handleApiRequest(request, env = {}) {
     try {
       const url = new URL(request.url);
       const pathname = url.pathname;
@@ -470,63 +738,13 @@ export function createThyreosRelayHandler({
 
       if (method === "POST" && pathname === "/api/thyreos/anchor") {
         const body = await readJsonBody(request);
-        const publicKey = normalizeHex(body.publicKey);
-        const handshakeSignature = normalizeHex(body.handshakeSignature);
-        const challengeNonce = normalizeHex(body.challengeNonce);
-        const commitment = normalizeHex(body.commitment);
-        const anchorSignature = normalizeHex(body.anchorSignature);
-        const nonce = body.nonce;
-        if (!isHex(publicKey, 5184)) {
-          return jsonResponse(400, { ok: false, error: "publicKey must be 5184 hex characters." });
-        }
-        if (!isHex(handshakeSignature, 9254)) {
-          return jsonResponse(400, {
-            ok: false,
-            error: "handshakeSignature must be 9254 hex characters.",
-          });
-        }
-        if (!isHex(challengeNonce, 64)) {
-          return jsonResponse(400, {
-            ok: false,
-            error: "challengeNonce must be 64 hex characters.",
-          });
-        }
-        if (!isHex(commitment, 64)) {
-          return jsonResponse(400, { ok: false, error: "commitment must be 64 hex characters." });
-        }
-        if (!isHex(anchorSignature, 9254)) {
-          return jsonResponse(400, {
-            ok: false,
-            error: "anchorSignature must be 9254 hex characters.",
-          });
-        }
-        if (!Number.isSafeInteger(nonce) || nonce < 0) {
-          return jsonResponse(400, {
-            ok: false,
-            error: "nonce must be a non-negative safe integer.",
-          });
+        const fields = validateAnchorFields(body);
+        if (fields.error) {
+          return jsonResponse(400, { ok: false, error: fields.error });
         }
 
         try {
-          const result = await withNode(connectTcp, async (session) => {
-            const authLine = await session.command(
-              `AUTH ${publicKey} ${handshakeSignature} ${challengeNonce}`,
-            );
-            const authParts = String(authLine).trim().split(/\s+/);
-            if (authParts[0] !== "ADMIT" || !authParts[1] || !authParts[2]) {
-              return { ok: false, error: authLine || "AUTH was rejected." };
-            }
-            const sessionId = authParts[1];
-            const token = authParts[2];
-            const submitLine = await session.command(
-              `SUBMIT ${commitment} 0 ${nonce} ${anchorSignature} ${publicKey} ${sessionId} ${token}`,
-            );
-            const submitParts = String(submitLine).trim().split(/\s+/);
-            if (submitParts[0] !== "OK" || !isHex(submitParts[1] || "", 64)) {
-              return { ok: false, error: submitLine || "SUBMIT was rejected." };
-            }
-            return { ok: true, tx: submitParts[1] };
-          });
+          const result = await withNode(connectTcp, async (session) => authAndSubmit(session, fields));
           return jsonResponse(result.ok ? 200 : 400, result);
         } catch (err) {
           const status = err.status || 502;
@@ -542,5 +760,9 @@ export function createThyreosRelayHandler({
       const status = err.status || 500;
       return jsonResponse(status, { ok: false, error: err.message || "Relay error." });
     }
-  };
+  }
+
+  handleApiRequest.enforceRateLimit = enforceRateLimit;
+  handleApiRequest.connectTcp = connectTcp;
+  return handleApiRequest;
 }

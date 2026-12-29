@@ -16,12 +16,13 @@ Then open `http://127.0.0.1:4179`.
 
 ## Architecture
 
-- `shared/thyreos-client/`: reusable Thyreos browser client and Worker relay, version 1.1.0. No application-specific logic.
-- `src/agentBvStamp.mjs`: Agent BV stamp v1 codec. Byte layout matches `cross_chain/stamp_v1.py`. Reuses `claim-relayer/networkSeam.mjs`.
-- `worker.mjs`: Cloudflare Worker entrypoint. `/api/*` uses the shared relay. Other requests serve Static Assets from `public/`.
+- `shared/thyreos-client/`: reusable Thyreos browser client and Worker relay, version 1.2.0. No application-specific logic.
+- `src/agentBvStamp.mjs`: Agent BV stamp v1 codec. Byte layout matches the vendored `vendor/stamp_v1.py`. Reuses the vendored `vendor/networkSeam.mjs`.
+- `vendor/`: byte-identical copies of `claim-relayer/networkSeam.mjs` and `cross_chain/stamp_v1.py` so a scoped checkout of this folder can test and build.
+- `worker.mjs`: Cloudflare Worker entrypoint. `/api/*` uses the shared relay. `/api/thyreos/session` upgrades to a Durable Object WebSocket that holds one node TCP connection. Other requests serve Static Assets from `public/`.
 - `src/browserApp.mjs`: four-step UI bundled for the browser.
 
-The browser signs in memory. The Worker relay receives already-signed handshake and anchor payloads, then speaks the TCP line protocol through `cloudflare:sockets` to `5.222.133.241:19741`.
+The browser signs in memory. The Worker relay receives already-signed handshake and anchor payloads, then speaks the TCP line protocol through `cloudflare:sockets` to `5.222.133.241:19741`. The session keeps that TCP connection open for CHALLENGE, AUTH, and SUBMIT. Secret keys never leave the browser.
 
 ## Hosting and deploy requirements
 
@@ -31,7 +32,9 @@ This app is a Cloudflare Worker with Static Assets:
 - Output directory: `public`
 - Worker entry: `worker.mjs`
 - Binding: `ASSETS` for Static Assets
-- Binding: `RELAY_RATE_LIMITER` (Workers Rate Limiting, 30 requests per 60 seconds)
+- Binding: `RELAY_RATE_LIMITER` (Workers Rate Limiting, 1200 requests per 60 seconds)
+- Binding: `THYREOS_NODE_SESSION` Durable Object for anchor sessions
+- Vars: `RELAY_RATE_LIMIT=1200`, `RELAY_RATE_PERIOD_MS=60000`, `SESSION_IDLE_TIMEOUT_MS=30000`
 - TCP: `cloudflare:sockets` to `5.222.133.241:19741`
 - Planned custom domain: `agentbv.thyreos.dev`
 

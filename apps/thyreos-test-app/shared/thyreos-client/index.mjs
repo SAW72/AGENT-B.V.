@@ -18,6 +18,10 @@ export {
   ANCHOR_MESSAGE_LEN,
   HANDSHAKE_MESSAGE_LEN,
   TX_PAYLOAD_LEN,
+  SESSION_PATH,
+  DEFAULT_RELAY_RATE_LIMIT,
+  DEFAULT_RELAY_RATE_PERIOD_MS,
+  DEFAULT_SESSION_IDLE_TIMEOUT_MS,
 } from "./version.mjs";
 
 export {
@@ -53,4 +57,9 @@ export {
   SECURITY_HEADERS,
   withSecurityHeaders,
   createThyreosRelayHandler,
+  describeNodeRejection,
+  runThyreosAnchorSession,
+  attachThyreosSessionWebSocket,
+  isThyreosSessionUpgrade,
+  resolveRateLimitConfig,
 } from "./relay.mjs";

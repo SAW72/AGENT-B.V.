@@ -7,8 +7,10 @@ import {
   FAUCET_DRIP_URL,
   PINNED_CHAIN_ID,
   PINNED_NETWORK_ID,
+  SESSION_PATH,
   TESTNET_HTTP_BASE,
 } from "./version.mjs";
+import { describeNodeRejection } from "./relay.mjs";
 import {
   ChainMismatchError,
   WalletError,
@@ -99,11 +101,132 @@ async function readJson(response) {
   }
 }
 
+const FAUCET_FRIENDLY = {
+  rate: "This address already received a drip. One drip is allowed every 24 hours.",
+  address: "Enter a Thyreos testnet address as 64 hexadecimal characters.",
+};
+
+function faucetFriendlyMessage(body) {
+  if (body && typeof body.message === "string" && body.message.trim()) {
+    return body.message.trim();
+  }
+  const code = String(body?.error || "").trim();
+  if (FAUCET_FRIENDLY[code]) return FAUCET_FRIENDLY[code];
+  return code || "Faucet drip was rejected.";
+}
+
+function submitFriendlyMessage(body, status) {
+  const raw = String(body?.code || body?.error || "").trim();
+  if (raw.startsWith("REJECT") || body?.code) {
+    const described = describeNodeRejection(body.code || body.error);
+    return { message: described.error, code: described.code };
+  }
+  return {
+    message: body?.error || `Anchor submit failed with HTTP ${status}.`,
+    code: body?.code || "",
+  };
+}
+
+function resolveSessionUrl(relayBase) {
+  const relay = trimBase(relayBase);
+  if (relay) {
+    if (relay.startsWith("https://")) return `wss://${relay.slice("https://".length)}${SESSION_PATH}`;
+    if (relay.startsWith("http://")) return `ws://${relay.slice("http://".length)}${SESSION_PATH}`;
+    if (relay.startsWith("wss://") || relay.startsWith("ws://")) return `${relay}${SESSION_PATH}`;
+  }
+  const loc = globalThis.location;
+  if (loc && loc.host) {
+    const proto = loc.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${loc.host}${SESSION_PATH}`;
+  }
+  throw new NetworkError("A relay base URL is required to open a Thyreos session.");
+}
+
+function createSocketInbox(ws) {
+  const messages = [];
+  let waiter = null;
+  let closed = false;
+  let failed = false;
+
+  function wake(result) {
+    if (!waiter) return;
+    const current = waiter;
+    waiter = null;
+    current(result);
+  }
+
+  ws.addEventListener("message", (event) => {
+    if (waiter) {
+      wake({ ok: true, event });
+      return;
+    }
+    messages.push(event);
+  });
+  ws.addEventListener("error", () => {
+    failed = true;
+    wake({ ok: false, error: new NetworkError("The Thyreos testnet session failed.") });
+  });
+  ws.addEventListener("close", () => {
+    closed = true;
+    wake({ ok: false, error: new NetworkError("The Thyreos testnet session closed.") });
+  });
+
+  async function waitOpen(timeoutMs) {
+    if (ws.readyState === 1) return;
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new NetworkError("Timed out waiting for the Thyreos session."));
+      }, timeoutMs);
+      ws.addEventListener("open", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      ws.addEventListener("error", () => {
+        clearTimeout(timer);
+        reject(new NetworkError("The Thyreos testnet session failed."));
+      });
+    });
+  }
+
+  async function readJson(timeoutMs) {
+    if (messages.length) {
+      return parseMessage(messages.shift());
+    }
+    if (failed) throw new NetworkError("The Thyreos testnet session failed.");
+    if (closed) throw new NetworkError("The Thyreos testnet session closed.");
+    const result = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        waiter = null;
+        reject(new NetworkError("Timed out waiting for the Thyreos session."));
+      }, timeoutMs);
+      waiter = (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      };
+    });
+    if (!result.ok) throw result.error;
+    return parseMessage(result.event);
+  }
+
+  function parseMessage(event) {
+    const raw = typeof event.data === "string" ? event.data : String(event.data ?? "");
+    try {
+      return JSON.parse(raw);
+    } catch {
+      throw new BadResponseError("The Thyreos session returned a response that was not JSON.");
+    }
+  }
+
+  return { waitOpen, readJson };
+}
+
 export function createThyreosClient({
   apiBase = TESTNET_HTTP_BASE,
   relayBase = "",
   faucetUrl = FAUCET_DRIP_URL,
   fetchImpl = globalThis.fetch,
+  webSocketImpl = globalThis.WebSocket,
+  sessionTimeoutMs = 30000,
 } = {}) {
   if (typeof fetchImpl !== "function") {
     throw new NetworkError("A fetch implementation is required.");
@@ -195,9 +318,10 @@ export function createThyreosClient({
     });
     const body = await readJson(response);
     if (!response.ok || body.ok === false) {
-      throw new SubmitRejectedError(body.error || body.message || "Faucet drip was rejected.", {
+      throw new SubmitRejectedError(faucetFriendlyMessage(body), {
         status: response.status,
         body,
+        code: body.error || "",
       });
     }
     return body;
@@ -253,32 +377,71 @@ export function createThyreosClient({
     });
     const localTxId = bytesToHex(computeAnchorTxId(anchorMessage));
 
-    const challenge = await fetchChallenge();
-    const signedHandshake = signHandshake({
-      wallet,
-      chainIdHex: challenge.chainId,
-      challengeNonce: challenge.challenge,
-    });
+    if (typeof webSocketImpl !== "function") {
+      throw new NetworkError("A WebSocket implementation is required to submit an anchor.");
+    }
 
-    const payload = {
-      publicKey: wallet.publicKeyHex || bytesToHex(wallet.publicKey),
-      handshakeSignature: signedHandshake.signatureHex,
-      challengeNonce: challenge.challenge,
-      commitment: commit,
-      nonce: Number(useNonce),
-      anchorSignature: signedAnchor.signatureHex,
-    };
+    const sessionUrl = resolveSessionUrl(relay);
+    let ws;
+    let inbox;
+    try {
+      ws = new webSocketImpl(sessionUrl);
+      inbox = createSocketInbox(ws);
+    } catch (cause) {
+      throw new NetworkError("The Thyreos testnet session could not be opened.", cause);
+    }
 
-    const response = await request(`${relay}/api/thyreos/anchor`, {
-      method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const body = await readJson(response);
-    if (!response.ok || body.ok === false) {
-      throw new SubmitRejectedError(body.error || `Anchor submit failed with HTTP ${response.status}.`, {
-        status: response.status,
+    let body;
+    try {
+      await inbox.waitOpen(sessionTimeoutMs);
+      const challengeMsg = await inbox.readJson(sessionTimeoutMs);
+      const chainId = String(challengeMsg.chainId || "").toLowerCase();
+      const challengeNonce = String(challengeMsg.challenge || "")
+        .trim()
+        .toLowerCase()
+        .replace(/^0x/, "");
+      if (challengeMsg.type && challengeMsg.type !== "challenge") {
+        throw new BadResponseError("Session did not start with a challenge.", { body: challengeMsg });
+      }
+      if (chainId !== PINNED_CHAIN_ID) {
+        throw new ChainMismatchError("Challenge response chain id does not match the pinned testnet.");
+      }
+      if (challengeNonce.length !== 64 || /[^0-9a-f]/.test(challengeNonce)) {
+        throw new BadResponseError("Challenge response is missing a 32-byte nonce.", {
+          body: challengeMsg,
+        });
+      }
+
+      const signedHandshake = signHandshake({
+        wallet,
+        chainIdHex: chainId,
+        challengeNonce,
+      });
+      const payload = {
+        type: "submit",
+        publicKey: wallet.publicKeyHex || bytesToHex(wallet.publicKey),
+        handshakeSignature: signedHandshake.signatureHex,
+        challengeNonce,
+        commitment: commit,
+        nonce: Number(useNonce),
+        anchorSignature: signedAnchor.signatureHex,
+      };
+      ws.send(JSON.stringify(payload));
+      body = await inbox.readJson(sessionTimeoutMs);
+    } finally {
+      try {
+        ws.close();
+      } catch {
+        // Ignore close errors after the session result.
+      }
+    }
+
+    if (!body || body.ok === false) {
+      const friendly = submitFriendlyMessage(body || {}, 400);
+      throw new SubmitRejectedError(friendly.message, {
+        status: 400,
         body,
+        code: friendly.code,
       });
     }
     const returnedTx = String(body.tx || "")

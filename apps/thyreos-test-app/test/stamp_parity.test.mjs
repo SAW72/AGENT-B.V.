@@ -13,14 +13,15 @@ import {
 } from "../src/agentBvStamp.mjs";
 import { bytesToHex, hexToBytes } from "../shared/thyreos-client/wallet.mjs";
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const vendorRoot = path.join(appRoot, "vendor");
 
 function python(script, payload) {
   const result = spawnSync("python3", ["-c", script], {
-    cwd: repoRoot,
+    cwd: vendorRoot,
     encoding: "utf8",
     input: payload ? JSON.stringify(payload) : "",
-    env: { ...process.env, PYTHONPATH: repoRoot },
+    env: { ...process.env, PYTHONPATH: vendorRoot },
   });
   if (result.status !== 0) {
     throw new Error(`python3 failed: ${result.stderr || result.stdout}`);
@@ -30,7 +31,7 @@ function python(script, payload) {
 
 const PY_ENCODE = `
 import json, sys
-from cross_chain.stamp_v1 import Stamp, Erc8004Link, encode_stamp_body, thyreos_address, StampRejected, normalize_fingerprint
+from stamp_v1 import Stamp, Erc8004Link, encode_stamp_body, thyreos_address, StampRejected, normalize_fingerprint
 
 data = json.load(sys.stdin)
 vk = bytes.fromhex(data["vk"]) if data.get("vk") else None

@@ -347,6 +347,29 @@ describe("shared Thyreos relay", () => {
     assert.equal(fail.status, 400);
     const failBody = await fail.json();
     assert.equal(failBody.ok, false);
-    assert.match(failBody.error, /REJECT auth/);
+    assert.equal(failBody.code, "REJECT auth");
+    assert.match(failBody.error, /handshake signature/);
+  });
+
+  it("uses the configured fallback limit from env and defaults to 1200 per 60 seconds", async () => {
+    const configured = createThyreosRelayHandler({});
+    const headers = { "CF-Connecting-IP": "203.0.113.44" };
+    const env = { RELAY_RATE_LIMIT: "2", RELAY_RATE_PERIOD_MS: "60000" };
+    const first = await configured(request("/api/health", { headers }), env);
+    const second = await configured(request("/api/health", { headers }), env);
+    const third = await configured(request("/api/health", { headers }), env);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.equal(third.status, 429);
+
+    const defaults = createThyreosRelayHandler({});
+    const ok = await defaults(request("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.45" } }), {});
+    assert.equal(ok.status, 200);
+    const { resolveRateLimitConfig } = await import("../shared/thyreos-client/relay.mjs");
+    assert.deepEqual(resolveRateLimitConfig({}, undefined), { limit: 1200, periodMs: 60000 });
+    assert.deepEqual(resolveRateLimitConfig({ RELAY_RATE_LIMIT: "1200", RELAY_RATE_PERIOD_MS: "60000" }), {
+      limit: 1200,
+      periodMs: 60000,
+    });
   });
 });

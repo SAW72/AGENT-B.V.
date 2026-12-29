@@ -8,7 +8,7 @@ import {
   thyreosAddress,
   createKillSwitches,
   createSubmitTransport,
-} from "../../../claim-relayer/networkSeam.mjs";
+} from "../vendor/networkSeam.mjs";
 import { PINNED_CHAIN_ID } from "../shared/thyreos-client/version.mjs";
 import {
   bytesToHex,

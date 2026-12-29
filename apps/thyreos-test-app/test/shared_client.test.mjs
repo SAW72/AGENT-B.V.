@@ -139,11 +139,47 @@ describe("shared Thyreos client", () => {
     const wallet = createThrowawayWallet();
     const commitmentHex = "ab".repeat(32);
 
-    function makeClient(anchorResponse) {
+    function makeSocket(resultFactory) {
+      const listeners = { open: [], message: [], error: [], close: [] };
+      const ws = {
+        readyState: 0,
+        addEventListener(type, fn) {
+          listeners[type].push(fn);
+        },
+        removeEventListener(type, fn) {
+          listeners[type] = listeners[type].filter((item) => item !== fn);
+        },
+        send() {
+          const result = resultFactory();
+          queueMicrotask(() => {
+            for (const fn of listeners.message) fn({ data: JSON.stringify(result) });
+          });
+        },
+        close() {
+          ws.readyState = 3;
+        },
+      };
+      queueMicrotask(() => {
+        ws.readyState = 1;
+        for (const fn of listeners.open) fn({});
+        for (const fn of listeners.message) {
+          fn({
+            data: JSON.stringify({
+              type: "challenge",
+              chainId: PINNED_CHAIN_ID,
+              challenge: "ee".repeat(32),
+            }),
+          });
+        }
+      });
+      return ws;
+    }
+
+    function makeClient(resultFactory) {
       return createThyreosClient({
         apiBase: "https://example.test",
         relayBase: "https://relay.test",
-        fetchImpl: async (url, init) => {
+        fetchImpl: async (url) => {
           const href = String(url);
           if (href.endsWith("/v1/height")) {
             return jsonResponse({
@@ -152,33 +188,56 @@ describe("shared Thyreos client", () => {
               height: 99,
             });
           }
-          if (href.includes("/api/thyreos/challenge")) {
-            return jsonResponse({ chainId: PINNED_CHAIN_ID, challenge: "ee".repeat(32) });
-          }
-          if (href.includes("/api/thyreos/anchor")) {
-            return anchorResponse(init);
-          }
           return jsonResponse({ error: "unexpected" }, 500);
+        },
+        webSocketImpl: function WebSocketMock() {
+          return makeSocket(resultFactory);
         },
       });
     }
 
-    const rejected = makeClient(async () => jsonResponse({ ok: false, error: "REJECT auth" }, 400));
+    const rejected = makeClient(() => ({
+      type: "result",
+      ok: false,
+      error: "The Thyreos node rejected the handshake signature.",
+      code: "REJECT auth",
+    }));
     await assert.rejects(
       () => rejected.submitZeroAmountAnchor({ wallet, commitmentHex, nonce: 0 }),
       SubmitRejectedError,
     );
 
-    const httpErr = makeClient(async () => jsonResponse({ error: "bad gateway" }, 502));
+    const httpErr = makeClient(() => ({ type: "result", ok: false, error: "bad gateway" }));
     await assert.rejects(
       () => httpErr.submitZeroAmountAnchor({ wallet, commitmentHex, nonce: 0 }),
       SubmitRejectedError,
     );
 
-    const mismatch = makeClient(async () => jsonResponse({ ok: true, tx: "ff".repeat(32) }));
+    const mismatch = makeClient(() => ({ type: "result", ok: true, tx: "ff".repeat(32) }));
     await assert.rejects(
       () => mismatch.submitZeroAmountAnchor({ wallet, commitmentHex, nonce: 0 }),
       TxMismatchError,
+    );
+  });
+
+  it("maps a faucet rate code to the friendly drip message", async () => {
+    const client = createThyreosClient({
+      faucetUrl: "https://faucet.test/api/drip",
+      fetchImpl: async () =>
+        jsonResponse(
+          {
+            ok: false,
+            error: "rate",
+            message: "This address already received a drip. One drip is allowed every 24 hours.",
+          },
+          429,
+        ),
+    });
+    await assert.rejects(
+      () => client.requestFaucetDrip("ab".repeat(32)),
+      (err) =>
+        err instanceof SubmitRejectedError &&
+        err.message === "This address already received a drip. One drip is allowed every 24 hours.",
     );
   });
 

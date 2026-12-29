@@ -13,9 +13,28 @@
       "name": "RELAY_RATE_LIMITER",
       "namespace_id": "1001",
       "simple": {
-        "limit": 30,
+        "limit": 1200,
         "period": 60
       }
+    }
+  ],
+  "vars": {
+    "RELAY_RATE_LIMIT": "1200",
+    "RELAY_RATE_PERIOD_MS": "60000",
+    "SESSION_IDLE_TIMEOUT_MS": "30000"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "THYREOS_NODE_SESSION",
+        "class_name": "ThyreosNodeSession"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ThyreosNodeSession"]
     }
   ]
   // Planned custom domain: agentbv.thyreos.dev

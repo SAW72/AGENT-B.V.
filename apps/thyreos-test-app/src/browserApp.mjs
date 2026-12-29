@@ -23,6 +23,9 @@ const state = {
   wallet: null,
   busy: false,
   lastReceipt: null,
+  funded: false,
+  anchored: false,
+  lookedUp: false,
 };
 
 const els = {
@@ -119,22 +122,44 @@ function friendlyError(err) {
     return "The network chain id did not match the pinned Thyreos testnet.";
   }
   if (err.code === "network_failure") {
-    return "The testnet helper could not be reached. Is the local server running?";
+    return "The Thyreos testnet could not be reached. Check the network and retry.";
+  }
+  if (typeof err.message === "string" && /JSON|Unexpected token|Expected property name/i.test(err.message)) {
+    return "Stamp preimage is not valid JSON.";
   }
   return err.message || String(err);
 }
 
-function setNextStep(step) {
+function currentProgressStep() {
+  if (!state.wallet) return 1;
+  if (!state.funded) return 1;
+  if (!state.anchored) return 2;
+  if (!state.lookedUp) return 3;
+  return 4;
+}
+
+function setNextStep() {
+  const step = currentProgressStep();
+  const done = {
+    1: Boolean(state.wallet && state.funded),
+    2: Boolean(state.anchored),
+    3: Boolean(state.lookedUp),
+    4: Boolean(state.lookedUp),
+  };
   for (const item of els.progress.querySelectorAll("li")) {
     const n = Number(item.dataset.step);
     item.classList.toggle("current", n === step);
-    item.classList.toggle("done", n < step);
+    item.classList.toggle("done", Boolean(done[n]) && n !== step);
   }
   for (const card of [els.step1, els.step2, els.step3, els.step4]) {
     card.classList.remove("next");
   }
   const current = document.getElementById(`step-${step}`);
   if (current) current.classList.add("next");
+}
+
+function failStatus(message) {
+  setStatus(message);
 }
 
 function loadHistory() {
@@ -214,14 +239,22 @@ async function onCreateWallet() {
   els.walletAddress.textContent = state.wallet.addressHex;
   els.walletBox.hidden = false;
   els.balance.textContent = "checking...";
+  state.funded = false;
+  state.anchored = false;
+  state.lookedUp = false;
   setStatus("Wallet created in memory. Next: get free test tokens.");
-  setNextStep(1);
+  setNextStep();
   updateAnchorEnabled();
   try {
-    await refreshBalance();
+    const balance = await refreshBalance();
+    if (balance && Number(balance.amount) > 0) {
+      state.funded = true;
+      setNextStep();
+    }
   } catch (err) {
     els.balance.textContent = "unavailable";
     setError(friendlyError(err));
+    failStatus("Wallet created, but the balance could not be checked. Retry when the network is available.");
   }
 }
 
@@ -235,13 +268,15 @@ async function onFaucet() {
     await new Promise((resolve) => setTimeout(resolve, 1500));
     const balance = await refreshBalance();
     if (Number(balance.amount) > 0) {
+      state.funded = true;
       setStatus("Test tokens arrived. Next: fill in the stamp and anchor it.");
-      setNextStep(2);
+      setNextStep();
     } else {
       setStatus("Faucet accepted the request. Wait a moment, then check the balance again.");
     }
   } catch (err) {
     setError(friendlyError(err));
+    failStatus("The faucet request did not finish. Retry after reading the error.");
   } finally {
     els.faucet.disabled = false;
   }
@@ -331,11 +366,13 @@ async function onAnchor() {
         thyreosChainId: PINNED_CHAIN_ID,
       },
     });
-    setNextStep(3);
+    state.anchored = true;
+    setNextStep();
     setStatus("Stamp anchored. Next: review the receipt, then look the stamp up.");
     els.anchorProgress.textContent = "Anchor included.";
   } catch (err) {
     setError(friendlyError(err));
+    failStatus("Anchor did not finish. Fix the error and retry.");
     els.anchorProgress.textContent = "Anchor did not finish.";
   } finally {
     state.busy = false;
@@ -346,7 +383,13 @@ async function onAnchor() {
 function preimageFromLookup() {
   const jsonText = els.lookupJson.value.trim();
   if (jsonText) {
-    return JSON.parse(jsonText);
+    try {
+      return JSON.parse(jsonText);
+    } catch {
+      throw Object.assign(new Error("Stamp preimage is not valid JSON."), {
+        friendly: "Stamp preimage is not valid JSON.",
+      });
+    }
   }
   const botId = els.lookupBot.value.trim();
   const fingerprint = els.lookupFingerprint.value.trim();
@@ -399,11 +442,15 @@ async function onLookup() {
       els.lookupResult.className = "lookup-result bad";
       els.lookupResult.textContent = "Mismatch: the recomputed commitment does not equal the on-chain value.";
     }
-    setNextStep(4);
+    if (recomputed === onChain) {
+      state.lookedUp = true;
+      setNextStep();
+    }
   } catch (err) {
     els.lookupResult.hidden = false;
     els.lookupResult.className = "lookup-result bad";
     els.lookupResult.textContent = friendlyError(err);
+    failStatus("Lookup did not finish. Fix the error and retry.");
   }
 }
 
@@ -422,4 +469,4 @@ for (const button of document.querySelectorAll("button.copy")) {
 
 renderHistory();
 updateAnchorEnabled();
-setNextStep(1);
+setNextStep();

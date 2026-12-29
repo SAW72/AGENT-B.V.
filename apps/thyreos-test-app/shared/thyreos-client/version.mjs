@@ -1,9 +1,9 @@
 /**
  * Shared Thyreos browser client constants.
- * Version 1.1.0. Testnet only. No application-specific logic.
+ * Version 1.2.0. Testnet only. No application-specific logic.
  */
 
-export const THYREOS_SHARED_LAYER_VERSION = "1.1.0";
+export const THYREOS_SHARED_LAYER_VERSION = "1.2.0";
 
 export const PINNED_NETWORK_ID = 19741;
 export const PINNED_CHAIN_ID =
@@ -27,3 +27,8 @@ export const THYREOS_ADDRESS_LEN = 32;
 export const ANCHOR_MESSAGE_LEN = 104;
 export const HANDSHAKE_MESSAGE_LEN = 73;
 export const TX_PAYLOAD_LEN = 120;
+
+export const SESSION_PATH = "/api/thyreos/session";
+export const DEFAULT_RELAY_RATE_LIMIT = 1200;
+export const DEFAULT_RELAY_RATE_PERIOD_MS = 60_000;
+export const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30_000;
