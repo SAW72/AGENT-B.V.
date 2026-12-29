@@ -28,7 +28,13 @@ import {
   assertVerifyOnly,
   computeBotIdentityFingerprint,
 } from "./botIdentity.mjs";
-import { recordIsDenied } from "./stampStore.mjs";
+import {
+  normalizeDenylist,
+  recordFingerprints,
+  recordHasFingerprint,
+  recordIsDenied,
+  unionDenylist,
+} from "./stampStore.mjs";
 
 export const STAMP_CONTEXT = "abv/stamp/v1";
 const REGISTRY_WITH_PREFIX = `0x${BASE_SEPOLIA_ERC8004_REGISTRY}`;
@@ -133,7 +139,11 @@ function requireDenylist(denylist) {
   if (!Array.isArray(denylist)) {
     throw fail("bad_denylist", "denylist must be an array of fingerprints.");
   }
-  return denylist;
+  try {
+    return normalizeDenylist(denylist, { required: true });
+  } catch (err) {
+    throw fail(err.code || "bad_denylist", err.message || "denylist must be an array of fingerprints.");
+  }
 }
 
 function denylistHas(denylist, fingerprintHex) {
@@ -145,6 +155,68 @@ function denylistHas(denylist, fingerprintHex) {
 
 export function reinstateConfirmToken(profileId) {
   return `reinstating-${profileId}`;
+}
+
+export function removeDenylistConfirmToken(fingerprintHex) {
+  return `removing-${normalizeHex(fingerprintHex)}`;
+}
+
+async function loadStoredDenylist(store) {
+  if (!store || typeof store.loadDenylist !== "function") {
+    throw fail("bad_store", "A durable stamp store with a denylist is required.");
+  }
+  try {
+    return requireDenylist(await store.loadDenylist());
+  } catch (err) {
+    throw fail(err.code || "bad_denylist", err.message || "Stored denylist is unreadable.");
+  }
+}
+
+async function effectiveDenylist(store, supplied, { dryRun }) {
+  const stored = await loadStoredDenylist(store);
+  const incoming = requireDenylist(supplied);
+  const combined = unionDenylist(stored, incoming);
+  if (!dryRun && incoming.length > 0) {
+    if (typeof store.addDenylistEntries !== "function") {
+      throw fail("bad_store", "Stamp store cannot persist denylist entries.");
+    }
+    await store.addDenylistEntries(incoming);
+  }
+  return combined;
+}
+
+export async function removeStoredDenylistEntry({
+  store,
+  fingerprintHash,
+  operatorConfirm,
+  dryRun = false,
+} = {}) {
+  if (!store || typeof store.removeDenylistEntry !== "function") {
+    throw fail("bad_store", "A durable stamp store is required.");
+  }
+  let fingerprint;
+  try {
+    fingerprint = normalizeDenylist([fingerprintHash], { required: true })[0];
+  } catch (err) {
+    throw fail(err.code || "bad_denylist", "Denylist removal needs a 64-hex fingerprint.");
+  }
+  if (operatorConfirm !== removeDenylistConfirmToken(fingerprint)) {
+    throw fail(
+      "operator_confirm_required",
+      `Denylist removal requires --operator-confirm ${removeDenylistConfirmToken(fingerprint)}.`,
+    );
+  }
+  const before = await loadStoredDenylist(store);
+  if (!dryRun) {
+    await store.removeDenylistEntry(fingerprint);
+  }
+  return {
+    ok: true,
+    status: dryRun ? "denylist_remove_dry_run" : "denylist_removed",
+    fingerprintHash: fingerprint,
+    removed: before.includes(fingerprint),
+    denylist: dryRun ? before.filter((item) => item !== fingerprint) : await loadStoredDenylist(store),
+  };
 }
 
 function historyEntryFromRecord(record) {
@@ -180,8 +252,17 @@ async function collectIdentityRecords(store, { profileId, botAddress, fingerprin
     for (const record of records) {
       const address = record?.botAddress || record?.identityPreimage?.botAddress;
       const id = record?.botId || record?.identityPreimage?.profileId;
-      if (id === profileId || address === botAddress || record?.fingerprintHash === fingerprintHex) {
+      if (
+        id === profileId ||
+        address === botAddress ||
+        record?.fingerprintHash === fingerprintHex ||
+        (fingerprintHex && recordHasFingerprint(record, fingerprintHex))
+      ) {
         add(record);
+      }
+      for (const entry of Array.isArray(record?.history) ? record.history : []) {
+        const historyAddress = entry?.botAddress || entry?.identityPreimage?.botAddress;
+        if (historyAddress && historyAddress === botAddress) add(record);
       }
     }
   }
@@ -203,7 +284,16 @@ async function collectIdentityRecords(store, { profileId, botAddress, fingerprin
 
 function identityIsDenied(records, { fingerprintHex, denylist }) {
   if (denylistHas(denylist, fingerprintHex)) return true;
-  if (records.some((record) => denylistHas(denylist, record.fingerprintHash))) return true;
+  if (
+    records.some((record) => {
+      for (const fingerprint of recordFingerprints(record)) {
+        if (denylistHas(denylist, fingerprint)) return true;
+      }
+      return false;
+    })
+  ) {
+    return true;
+  }
   return recordIsDenied(latestRecord(records));
 }
 
@@ -282,6 +372,7 @@ export async function issueBotStamps({
   if (typeof signStamp !== "function") {
     throw fail("sign_stamp_required", "signStamp callback is required.");
   }
+  const activeDenylist = await effectiveDenylist(store, denylist, { dryRun });
   const submitter = await resolveSubmitter(anchorSubmitter);
   const issuedAt = Number(now);
   const results = [];
@@ -322,7 +413,7 @@ export async function issueBotStamps({
         botAddress: botAddressHex,
         fingerprintHex: identity.fingerprintHex,
       });
-      if (identityIsDenied(identityRecords, { fingerprintHex: identity.fingerprintHex, denylist })) {
+      if (identityIsDenied(identityRecords, { fingerprintHex: identity.fingerprintHex, denylist: activeDenylist })) {
         const deniedRecord =
           latestRecord(identityRecords.filter((record) => recordIsDenied(record))) ||
           latestRecord(identityRecords);
@@ -584,6 +675,7 @@ export async function reinstateBotStamp({
   if (typeof signStamp !== "function") {
     throw fail("sign_stamp_required", "signStamp callback is required.");
   }
+  const activeDenylist = await effectiveDenylist(store, denylist, { dryRun });
 
   const chainId = Number(registration.chainId);
   if (chainId === 1 || chainId === 8453) {
@@ -617,8 +709,13 @@ export async function reinstateBotStamp({
     throw fail("not_denied", "Reinstatement is only available for a denied bot.");
   }
   if (
-    denylistHas(denylist, identity.fingerprintHex) ||
-    identityRecords.some((record) => denylistHas(denylist, record.fingerprintHash))
+    denylistHas(activeDenylist, identity.fingerprintHex) ||
+    identityRecords.some((record) => {
+      for (const fingerprint of recordFingerprints(record)) {
+        if (denylistHas(activeDenylist, fingerprint)) return true;
+      }
+      return false;
+    })
   ) {
     throw fail("denylist_refused", "Remove the fingerprint from the denylist before reinstating.");
   }

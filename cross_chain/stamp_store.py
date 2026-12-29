@@ -51,6 +51,10 @@ class DurableStampStore:
             raise StampRejected("bad_store")
         if "records" not in data:
             raise StampRejected("bad_store")
+        # Extra top-level fields such as denylist are ignored for load_stamp.
+        # A present denylist must still be a list so a corrupt value is refused.
+        if "denylist" in data and not isinstance(data["denylist"], list):
+            raise StampRejected("bad_store")
         records = data["records"]
         if isinstance(records, list):
             mapped = {}

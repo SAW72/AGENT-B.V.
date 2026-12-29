@@ -57,22 +57,27 @@ A deployed Worker reaches the durable stamp store in one of two ways:
 
 Keys:
 
-- `layout:agentbv-stamp-kv`: versioned marker. Fields are `version` (`1`), `layout` (`agentbv-stamp-kv/v1`), `generation`, `recordCount`, `addressCount`, `fingerprints`, `botIds`, and `addresses`. The marker is written last.
+- `layout:agentbv-stamp-kv`: versioned marker. New writes use `version` (`2`) and `layout` (`agentbv-stamp-kv/v2`). Fields are `generation`, `recordCount`, `addressCount`, `denylistCount`, `fingerprints`, `botIds`, `addresses`, and `denylist`. The marker is written last.
+- `denylist:agentbv-stamp-kv`: stored denylist envelope with the same `generation` as the marker.
 - `fp:<fingerprint>`: current stamp record for that fingerprint.
 - `bot:<botId>`: current stamp record for that bot id.
 - `addr:<normalized 64-hex address>`: one entry for every current bot address and every historical `botAddress` in that bot's history.
+
+Existing v1 file stores written as `{ version, records }` without a `denylist` field stay readable. A missing `denylist` is treated as an empty stored denylist, and no records are dropped. After the next write, the file store always includes `denylist`. If `denylist` is present but is not an array of 64-hex fingerprints, the store fails closed.
+
+Existing KV layouts written as `agentbv-stamp-kv/v1` stay readable. A v1 marker has no denylist, so the stored denylist is empty. A leftover `denylist:agentbv-stamp-kv` key beside a v1 marker fails closed. New writes upgrade the namespace to `agentbv-stamp-kv/v2`. A v2 layout must include a valid denylist on both the marker and the denylist key. A missing or corrupt v2 denylist fails closed. Per-request Worker reads load the layout marker and the denylist key. They do not call KV `list()`.
 
 Each `fp:`, `bot:`, and `addr:` value is a JSON envelope with `version`, `layout`, `generation`, `fingerprintHash`, `botId`, and the full `record`. An `addr:` envelope also stores `address` and `addressRole` (`current` or `history`). The Worker rejects an entry whose generation, key, or embedded address does not match.
 
 Human-route lookup reads the layout marker and the single `addr:<address>` key. It does not call KV `list()` and does not read a whole-store blob. A missing marker, unknown version, count mismatch, missing listed key, unlisted extra key, or address mismatch fails closed with `bot_key_lookup_failed`. An absent marker is not treated as an empty store. A valid empty roster still has a marker with `recordCount` 0.
 
-`createKvStampStore.putRecord` refuses to write when the layout is missing, inconsistent, or unreadable. It initializes a namespace only when the marker is absent and KV `list()` shows no `fp:`, `bot:`, `addr:`, or legacy `agentbv-stamp-store` keys. If `list()` is unavailable, the write is refused unless `allowInitialize` is set. A corrupt marker is refused. Per-request Worker reads still do not call `list()`.
+`createKvStampStore.putRecord` refuses to write when the layout is missing, inconsistent, or unreadable. It initializes a namespace only when the marker is absent and KV `list()` shows no `fp:`, `bot:`, `addr:`, `denylist:`, or legacy `agentbv-stamp-store` keys. If `list()` is unavailable, the write is refused unless `allowInitialize` is set. A corrupt marker is refused. Per-request Worker reads still do not call `list()`.
 
 The file store treats a nonexistent path as a new store for the library API used by tests. An existing empty file, truncated JSON, or unrecognized structure is refused and left unchanged. `scripts/issue-bot-stamps.mjs` refuses a missing `--store` file unless `--init-store` is set, so deleting the issuer store cannot silently reissue denied bots.
 
 Cloudflare KV is eventually consistent. A bulk put is not atomic, and a Worker PoP may briefly see a new marker without every `addr:` key, or the reverse. The Worker fails closed on that inconsistency rather than treating a missing address as a human. After upload, wait for KV propagation before serving traffic. Two different bots that share one address cause sync to refuse.
 
-`/api/agentbv/bot/session` and `POST /api/agentbv/gate/verify` use the same KV layout. `loadStampByBotAddress` returns a record only for a current `addr:` entry. Historical addresses stay known on the human route and do not authenticate as the current bot key.
+`/api/agentbv/bot/session` and `POST /api/agentbv/gate/verify` use the same KV layout. `loadStampByBotAddress` returns a record only for a current `addr:` entry. Historical addresses stay known on the human route and do not authenticate as the current bot key. Both gate routes union the stored denylist with optional `AGENTBV_DENYLIST_JSON`. An entry on either list denies the bot. Neither list can cancel the other.
 
 `AgentBvReplayGuard` Durable Object provides global single-use `(botAddressHex, proofNonce)` consumption with TTL at least `2 * proofSkewSeconds` across PoPs. Unit tests fall back to an in-memory replay store when the Durable Object binding is absent.
 
@@ -99,8 +104,12 @@ This binds the bot profile id, the ML-DSA-87 Thyreos address, and the Base Sepol
 - Renewal writes `sequence = priorSequence + 1` and stores the previous sequence as `priorSequence`.
 - The gate fails closed when `issuedAt <= now < expiresAt` is false (`expired`).
 - Revocation is `denied = 1` on the stamp, a record-level revoked or denied marker, or a fingerprint on the denylist. Both return `denied`.
-- A denied bot stays denied. A batch rerun, `--renew`, the renewal window, and expiry do not issue, renew, sign, or anchor a denied bot. The issuer looks up the bot by `profileId`, Thyreos address, and fingerprint, so a changed Base agent id cannot bypass denial. The per-bot status is `skipped_denied`, counted separately as `skippedDenied`. The stored `bodyHex`, `commitmentHex`, `txHash`, and `denied = 1` stay unchanged.
-- Reinstatement is a separate operator action: `reinstateBotStamp` or CLI `--reinstate <profileId> --operator-confirm reinstating-<profileId>`. Without that confirmation the issuer refuses. Reinstatement writes a new stamp with `denied = 0`, `sequence = priorSequence + 1`, keeps history, records the reinstatement in history, and anchors or dry-runs. A later rerun then skips as already anchored.
+- The issuer denylist is stored in the stamp store. Passing `--denylist` unions those fingerprints into the stored list. It never replaces or removes stored entries. Every supplied fingerprint is persisted, even when no current bot matches it. Later reruns and `--renew` apply the stored denylist even when `--denylist` is omitted. A dry run does not write denylist entries or stamp records.
+- `putRecord`, renewal, reinstatement, and denylist add or remove all preserve the stored denylist. Those writes are atomic for the file store. KV writes keep the denylist key and write the layout marker last.
+- Removing a denylist entry is a separate operator action: CLI `--remove-denylist <fingerprint> --operator-confirm removing-<fingerprint>`. Without that confirmation the issuer refuses. Removal does not need attestor secrets. Removal deletes only that denylist entry. It does not by itself turn a denied stamp into a valid stamp.
+- A denied bot stays denied. A batch rerun, `--renew`, the renewal window, and expiry do not issue, renew, sign, or anchor a denied bot. The issuer looks up the bot by `profileId`, Thyreos address, current fingerprint, and historical `fingerprintHash` values, so a changed Base agent id cannot bypass denial. The per-bot status is `skipped_denied`, counted separately as `skippedDenied`. The stored `bodyHex`, `commitmentHex`, `txHash`, and `denied = 1` stay unchanged.
+- `identityIsDenied`, reinstatement, and `verifyRegisteredBot` check the current fingerprint, the decoded stamp fingerprint when it differs, and every `fingerprintHash` in record history. A historical fingerprint on the denylist blocks rerun, renewal, reinstatement, and the gate.
+- Reinstatement is a separate operator action: `reinstateBotStamp` or CLI `--reinstate <profileId> --operator-confirm reinstating-<profileId>`. Without that confirmation the issuer refuses. Reinstatement writes a new stamp with `denied = 0`, `sequence = priorSequence + 1`, keeps history, records the reinstatement in history, and anchors or dry-runs. A later rerun then skips as already anchored. A fingerprint that is still on the stored denylist cannot be reinstated.
 
 ## Key custody
 
@@ -161,7 +170,7 @@ First frame:
 }
 ```
 
-The bot signs `buildBotAuthMessage(...)` with context `abv/bot-auth/v1`. The Worker reads `env.TRUSTED_ATTESTOR_VK_HEX` and the store from `env.AGENTBV_STAMP_STORE` or `env.AGENTBV_STAMP_STORE_JSON`. Optional `env.AGENTBV_DENYLIST_JSON` is a JSON array of fingerprints. If the attestor verifying key or store is missing, the gate fails closed and opens zero node TCP connections.
+The bot signs `buildBotAuthMessage(...)` with context `abv/bot-auth/v1`. The Worker reads `env.TRUSTED_ATTESTOR_VK_HEX` and the store from `env.AGENTBV_STAMP_STORE` or `env.AGENTBV_STAMP_STORE_JSON`. The gate loads the stored denylist from that store and unions it with optional `env.AGENTBV_DENYLIST_JSON`, a JSON array of fingerprints. If the attestor verifying key or store is missing, or if a present denylist is corrupt, the gate fails closed and opens zero node TCP connections.
 
 After `verifyRegisteredBot` succeeds, the Worker calls unmodified shared 1.3.0 `runThyreosAnchorSession`. The submit frame must match the verified public key, commitment, and nonce, or the session fails with `bot_submit_mismatch` before AUTH or SUBMIT reaches the node.
 
@@ -194,7 +203,7 @@ Error codes include: `stamp_not_found`, `expired`, `denied`, `sequence_regressed
 
 When `verifyOnChain` is true, the gate reads only `https://testnet.thyreos.dev/v1/tx/<txHash>` and checks `included === true` plus the 32-byte commitment.
 
-Python independent source: `cross_chain/stamp_store.py` `DurableStampStore(path).load_stamp(fingerprint)` reads the same JSON file written by `bot_registration/src/stampStore.mjs` and can be passed as `source=` to `cross_chain.stamp_v1.verify_stamp`. A missing, empty, truncated, or shapeless store file is refused with `bad_store` rather than treated as an empty roster.
+Python independent source: `cross_chain/stamp_store.py` `DurableStampStore(path).load_stamp(fingerprint)` reads the same JSON file written by `bot_registration/src/stampStore.mjs` and can be passed as `source=` to `cross_chain.stamp_v1.verify_stamp`. A missing, empty, truncated, or shapeless store file is refused with `bad_store` rather than treated as an empty roster. A store that also carries a `denylist` array remains readable. A present denylist that is not a list is refused with `bad_store`.
 
 ## Batch issuer CLI
 
@@ -210,12 +219,12 @@ node scripts/issue-bot-stamps.mjs \
   --dry-run
 ```
 
-Default is dry-run. `--anchor` submits zero-amount Thyreos testnet anchors through the shared client session path. `--broadcast` is refused. `--renew` does not reinstate a denied bot. Reinstate with `--reinstate <profileId> --operator-confirm reinstating-<profileId>`. Pass `--init-store` only when creating a new store file. A missing store without that flag is refused.
+Default is dry-run. `--anchor` submits zero-amount Thyreos testnet anchors through the shared client session path. `--broadcast` is refused. `--renew` does not reinstate a denied bot. `--denylist <file>` unions fingerprints into the stored denylist. Reinstate with `--reinstate <profileId> --operator-confirm reinstating-<profileId>`. Remove one denylist entry with `--remove-denylist <fingerprint> --operator-confirm removing-<fingerprint>`. Pass `--init-store` only when creating a new store file. A missing store without that flag is refused.
 
 The issuer is idempotent:
 
 - An unexpired, non-denied stamp whose Thyreos tx is included with a matching commitment is skipped as `skipped_already_anchored`.
-- A denied or denylisted bot is skipped as `skipped_denied` and is not signed or anchored.
+- A denied or denylisted bot is skipped as `skipped_denied` and is not signed or anchored. The stored denylist still applies on a later rerun that omits `--denylist`.
 - A stored tx that is not yet included is reported as `pending_on_chain` and is not submitted again.
 - Each successful anchor is written to the durable store immediately, so a partial batch can resume without duplicate anchors.
 - Missing minted agent ids are refused. `dryRun.call.provisionalAgentId` is refused unless `--allow-provisional-for-test` is set.

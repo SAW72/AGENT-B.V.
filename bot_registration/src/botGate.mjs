@@ -19,10 +19,11 @@ import {
   verifyWithContext,
 } from "../shared/thyreos-client/wallet.mjs";
 import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
-import { encodeStampBody } from "./stampCodec.mjs";
+import { decodeStampBody, encodeStampBody } from "./stampCodec.mjs";
 import { assertVerifyOnly, computeBotIdentityFingerprint } from "./botIdentity.mjs";
 import { signedStampMessage, STAMP_CONTEXT } from "./botBatchIssuer.mjs";
 import { consumeReplayProof, DEFAULT_PROOF_SKEW_SECONDS } from "./replayStore.mjs";
+import { recordFingerprints, unionDenylist } from "./stampStore.mjs";
 
 export const BOT_AUTH_DOMAIN = "abv/bot-auth/v1";
 export { DEFAULT_PROOF_SKEW_SECONDS };
@@ -281,7 +282,64 @@ function denylistHas(denylist, fingerprintHex) {
     throw err;
   }
   const target = normalizeHex(fingerprintHex);
+  if (!target) return false;
   return denylist.some((item) => normalizeHex(item) === target);
+}
+
+async function loadCombinedDenylist(store, denylist) {
+  let stored = [];
+  if (store && typeof store.loadDenylist === "function") {
+    try {
+      stored = await store.loadDenylist();
+    } catch (err) {
+      const wrapped = new Error(err?.message || "Stored denylist is unreadable.");
+      wrapped.code = "gate_unconfigured";
+      throw wrapped;
+    }
+  } else if (store && typeof store.snapshot === "function") {
+    try {
+      const snapshot = await store.snapshot();
+      if (snapshot && Object.prototype.hasOwnProperty.call(snapshot, "denylist")) {
+        stored = snapshot.denylist;
+      }
+    } catch (err) {
+      const wrapped = new Error(err?.message || "Stored denylist is unreadable.");
+      wrapped.code = "gate_unconfigured";
+      throw wrapped;
+    }
+  }
+  if (stored != null && !Array.isArray(stored)) {
+    const err = new Error("Stored denylist is corrupt.");
+    err.code = "gate_unconfigured";
+    throw err;
+  }
+  if (!Array.isArray(denylist)) {
+    const err = new Error("Denylist must be an array of fingerprints.");
+    err.code = "gate_unconfigured";
+    throw err;
+  }
+  try {
+    return unionDenylist(stored || [], denylist);
+  } catch (err) {
+    const wrapped = new Error(err?.message || "Denylist is unreadable.");
+    wrapped.code = "gate_unconfigured";
+    throw wrapped;
+  }
+}
+
+function gateFingerprints(record, decodedStamp) {
+  const fingerprints = recordFingerprints(record);
+  if (decodedStamp?.fingerprintHash) {
+    fingerprints.add(bytesToHex(decodedStamp.fingerprintHash));
+  }
+  if (decodedStamp?.fingerprint) {
+    fingerprints.add(
+      decodedStamp.fingerprint instanceof Uint8Array
+        ? bytesToHex(decodedStamp.fingerprint)
+        : normalizeHex(decodedStamp.fingerprint),
+    );
+  }
+  return fingerprints;
 }
 
 async function maybe(value) {
@@ -353,11 +411,15 @@ export async function verifyRegisteredBot({
   }
 
   let loaded = null;
-  if (typeof store.loadStampByBotAddress === "function") {
-    loaded = await maybe(store.loadStampByBotAddress(botAddressHex));
-  }
-  if (!loaded && botProof?.fingerprintHash && typeof store.loadStamp === "function") {
-    loaded = await maybe(store.loadStamp(botProof.fingerprintHash));
+  try {
+    if (typeof store.loadStampByBotAddress === "function") {
+      loaded = await maybe(store.loadStampByBotAddress(botAddressHex));
+    }
+    if (!loaded && botProof?.fingerprintHash && typeof store.loadStamp === "function") {
+      loaded = await maybe(store.loadStamp(botProof.fingerprintHash));
+    }
+  } catch (err) {
+    return fail(err.code === "gate_unconfigured" ? err.code : "gate_unconfigured", err.message || "Stamp store is unreadable.");
   }
   if (!loaded || !loaded.record) {
     return fail("stamp_not_found", "No Thyreos stamp is stored for this bot.");
@@ -425,8 +487,25 @@ export async function verifyRegisteredBot({
   if (Number(stamp.denied) !== 0) {
     return fail("denied", "Stamp is denied.");
   }
+  let combinedDenylist;
   try {
-    if (denylistHas(denylist, record.fingerprintHash)) {
+    combinedDenylist = await loadCombinedDenylist(store, denylist);
+  } catch (err) {
+    return fail(err.code || "gate_unconfigured", err.message || "Denylist is unreadable.");
+  }
+  let decodedStamp = null;
+  try {
+    decodedStamp = decodeStampBody(body);
+  } catch (err) {
+    return fail(err.code || "tampered_body", "Stored stamp body could not be decoded.");
+  }
+  try {
+    for (const fingerprint of gateFingerprints(record, decodedStamp)) {
+      if (denylistHas(combinedDenylist, fingerprint)) {
+        return fail("denied", "Fingerprint is on the denylist.");
+      }
+    }
+    if (botProof?.fingerprintHash && denylistHas(combinedDenylist, botProof.fingerprintHash)) {
       return fail("denied", "Fingerprint is on the denylist.");
     }
   } catch (err) {

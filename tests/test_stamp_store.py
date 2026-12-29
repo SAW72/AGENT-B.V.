@@ -51,6 +51,25 @@ def test_durable_store_refuses_missing_empty_or_corrupt_files(tmp_path):
     assert shapeless_caught.value.code == "bad_store"
 
 
+def test_durable_store_reads_denylist_field(tmp_path):
+    path = tmp_path / "store.json"
+    path.write_text(
+        json.dumps({"version": 1, "records": {}, "denylist": ["11" * 32]}),
+        encoding="utf-8",
+    )
+    store = DurableStampStore(path)
+    assert store.load_stamp(bytes([0x11]) * 32) is None
+
+    corrupt = tmp_path / "corrupt-denylist.json"
+    corrupt.write_text(
+        json.dumps({"version": 1, "records": {}, "denylist": "nope"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(StampRejected) as caught:
+        DurableStampStore(corrupt).load_stamp(bytes([0x11]) * 32)
+    assert caught.value.code == "bad_store"
+
+
 def test_refuses_secret_fields(tmp_path):
     path = tmp_path / "store.json"
     path.write_text(

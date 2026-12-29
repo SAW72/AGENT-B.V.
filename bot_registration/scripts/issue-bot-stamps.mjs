@@ -14,7 +14,13 @@ import {
   hexToBytes,
   wipeWallet,
 } from "../shared/thyreos-client/wallet.mjs";
-import { issueBotStamps, reinstateBotStamp, reinstateConfirmToken, STAMP_CONTEXT } from "../src/botBatchIssuer.mjs";
+import {
+  issueBotStamps,
+  reinstateBotStamp,
+  reinstateConfirmToken,
+  removeStoredDenylistEntry,
+  STAMP_CONTEXT,
+} from "../src/botBatchIssuer.mjs";
 import { createFileStampStore } from "../src/stampStore.mjs";
 import { assertVerifyOnly } from "../src/botIdentity.mjs";
 
@@ -27,14 +33,20 @@ function usage() {
   --store <file> \\
   [--dry-run] [--anchor] [--renew] [--allow-provisional-for-test] \\
   [--denylist <file>] [--init-store] \\
-  [--reinstate <profileId> --operator-confirm reinstating-<profileId>]
+  [--reinstate <profileId> --operator-confirm reinstating-<profileId>] \\
+  [--remove-denylist <fingerprint> --operator-confirm removing-<fingerprint>]
 
 Default is --dry-run. --anchor submits zero-amount Thyreos testnet anchors.
 Denied bots stay denied on rerun, --renew, expiry, and the renewal window.
 A missing --store file is refused unless --init-store is set, so a lost
 store cannot silently reissue denied bots. An existing empty, truncated, or
 unreadable store file is refused and left unchanged.
+--denylist unions fingerprints into the stored denylist. Later reruns and
+--renew apply the stored denylist even when --denylist is omitted. A dry run
+does not write denylist entries.
 Reinstatement is a separate operator action and never happens implicitly.
+--remove-denylist removes one stored denylist entry and does not need
+attestor secrets. It does not by itself turn a denied stamp into a valid stamp.
 Attestor signing uses ATTESTOR_SECRET_KEY_HEX in process memory only.
 Anchor submit uses THYREOS_ANCHOR_SECRET_KEY_HEX in process memory only.
 Never pass secret keys on the command line. Never use --broadcast.`;
@@ -43,16 +55,21 @@ Never pass secret keys on the command line. Never use --broadcast.`;
 function parseArgs(argv) {
   const out = {
     dryRun: true,
+    explicitDryRun: false,
     renew: false,
     allowProvisionalForTest: false,
     initStore: false,
     reinstate: null,
+    removeDenylist: null,
     operatorConfirm: null,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") out.help = true;
-    else if (arg === "--dry-run") out.dryRun = true;
+    else if (arg === "--dry-run") {
+      out.dryRun = true;
+      out.explicitDryRun = true;
+    }
     else if (arg === "--anchor") {
       out.anchor = true;
       out.dryRun = false;
@@ -65,6 +82,13 @@ function parseArgs(argv) {
         throw Object.assign(new Error("Missing value for --reinstate"), { code: "bad_args" });
       }
       out.reinstate = value;
+      i += 1;
+    } else if (arg === "--remove-denylist") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) {
+        throw Object.assign(new Error("Missing value for --remove-denylist"), { code: "bad_args" });
+      }
+      out.removeDenylist = value;
       i += 1;
     } else if (arg === "--operator-confirm") {
       const value = argv[i + 1];
@@ -117,6 +141,37 @@ async function main() {
     process.stdout.write(`${usage()}\n`);
     return;
   }
+  if (args.removeDenylist && args.reinstate) {
+    throw Object.assign(new Error("Use --remove-denylist separately from --reinstate."), {
+      code: "bad_args",
+    });
+  }
+
+  if (args.removeDenylist) {
+    if (!args.store) {
+      throw Object.assign(new Error(`Missing --store\n${usage()}`), { code: "bad_args" });
+    }
+    let storeExists = true;
+    try {
+      await access(args.store);
+    } catch (err) {
+      if (err && err.code === "ENOENT") storeExists = false;
+      else throw err;
+    }
+    if (!storeExists) {
+      throw Object.assign(new Error("Stamp store file is missing."), { code: "stamp_store_missing" });
+    }
+    const store = createFileStampStore(args.store);
+    const summary = await removeStoredDenylistEntry({
+      store,
+      fingerprintHash: args.removeDenylist,
+      operatorConfirm: args.operatorConfirm,
+      dryRun: args.explicitDryRun,
+    });
+    process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+    return;
+  }
+
   const required = ["registrations", "base-agent-ids", "bot-verifying-keys", "attestor-vk-hex", "store"];
   for (const key of required) {
     if (!args[key]) {

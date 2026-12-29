@@ -23,7 +23,15 @@ export async function buildStampKvBulkFromStore(store) {
   }
   const records = await store.listRecords();
   assertVerifyOnly(records);
-  return buildKvLayoutFromRecords(records);
+  let denylist = [];
+  if (typeof store.loadDenylist === "function") {
+    denylist = await store.loadDenylist();
+  } else if (typeof store.snapshot === "function") {
+    const snapshot = await store.snapshot();
+    denylist = snapshot?.denylist;
+  }
+  assertVerifyOnly(denylist);
+  return buildKvLayoutFromRecords(records, denylist);
 }
 
 async function requireExistingStoreFile(storePath) {

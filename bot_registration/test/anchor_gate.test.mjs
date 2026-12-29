@@ -495,6 +495,67 @@ describe("gated bot anchor path", () => {
     }
   });
 
+  it("refuses a stored denylist entry on the bot session and unions AGENTBV_DENYLIST_JSON", async () => {
+    const ctx = await issueLiveBot({ profileId: "synth-bot-stored-deny" });
+    const before = tcp.count;
+    try {
+      await ctx.store.addDenylistEntries([ctx.loaded.record.fingerprintHash]);
+      const storedEnv = await snapshotEnv(ctx, connectTcp);
+      await assert.rejects(
+        () =>
+          submitGatedBotAnchor({
+            wallet: ctx.bot,
+            commitmentHex: ctx.loaded.commitmentHex,
+            nonce: 0,
+            relayBase: "https://agentbv.test",
+            webSocketImpl: workerSocketImpl(worker, storedEnv),
+          }),
+        (err) => err.code === "denied",
+      );
+      assert.equal(tcp.count, before);
+
+      const other = await issueLiveBot({ profileId: "synth-bot-env-deny" });
+      try {
+        const unionEnv = await snapshotEnv(other, connectTcp, {
+          AGENTBV_DENYLIST_JSON: JSON.stringify([other.loaded.record.fingerprintHash]),
+        });
+        await assert.rejects(
+          () =>
+            submitGatedBotAnchor({
+              wallet: other.bot,
+              commitmentHex: other.loaded.commitmentHex,
+              nonce: 0,
+              relayBase: "https://agentbv.test",
+              webSocketImpl: workerSocketImpl(worker, unionEnv),
+            }),
+          (err) => err.code === "denied",
+        );
+        assert.equal(tcp.count, before);
+
+        await ctx.store.addDenylistEntries([ctx.loaded.record.fingerprintHash]);
+        const storedPlusEmptyEnv = await snapshotEnv(ctx, connectTcp, {
+          AGENTBV_DENYLIST_JSON: JSON.stringify([]),
+        });
+        await assert.rejects(
+          () =>
+            submitGatedBotAnchor({
+              wallet: ctx.bot,
+              commitmentHex: ctx.loaded.commitmentHex,
+              nonce: 0,
+              relayBase: "https://agentbv.test",
+              webSocketImpl: workerSocketImpl(worker, storedPlusEmptyEnv),
+            }),
+          (err) => err.code === "denied",
+        );
+        assert.equal(tcp.count, before);
+      } finally {
+        wipeAll(other.bot, other.attestor);
+      }
+    } finally {
+      wipeAll(ctx.bot, ctx.attestor);
+    }
+  });
+
   it("refuses a wrong attestor before any TCP connection", async () => {
     const ctx = await issueLiveBot({ profileId: "synth-bot-attestor" });
     const other = makeWallet();

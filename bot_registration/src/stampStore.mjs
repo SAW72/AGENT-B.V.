@@ -12,14 +12,77 @@ import { assertVerifyOnly } from "./botIdentity.mjs";
 export const STAMP_STORE_VERSION = 1;
 export const KV_STORE_KEY = "agentbv-stamp-store";
 export const KV_LAYOUT_KEY = "layout:agentbv-stamp-kv";
-export const KV_LAYOUT_VERSION = 1;
-export const KV_LAYOUT_ID = "agentbv-stamp-kv/v1";
+export const KV_DENYLIST_KEY = "denylist:agentbv-stamp-kv";
+export const KV_LAYOUT_VERSION_V1 = 1;
+export const KV_LAYOUT_ID_V1 = "agentbv-stamp-kv/v1";
+export const KV_LAYOUT_VERSION = 2;
+export const KV_LAYOUT_ID = "agentbv-stamp-kv/v2";
 export const KV_FP_PREFIX = "fp:";
 export const KV_BOT_PREFIX = "bot:";
 export const KV_ADDR_PREFIX = "addr:";
 
 function emptyState() {
-  return { version: STAMP_STORE_VERSION, records: {} };
+  return { version: STAMP_STORE_VERSION, records: {}, denylist: [] };
+}
+
+function badDenylist(message) {
+  return Object.assign(new Error(message), { code: "bad_denylist" });
+}
+
+export function normalizeDenylist(denylist, { required = false } = {}) {
+  if (denylist == null) {
+    if (required) throw badDenylist("Stamp store denylist is missing.");
+    return [];
+  }
+  if (!Array.isArray(denylist)) {
+    throw badDenylist("Stamp store denylist is corrupt.");
+  }
+  const seen = new Set();
+  for (const item of denylist) {
+    let hex;
+    try {
+      hex = normalizeFingerprintHex(item);
+    } catch {
+      throw badDenylist("Stamp store denylist is corrupt.");
+    }
+    seen.add(hex);
+  }
+  return [...seen].sort();
+}
+
+export function unionDenylist(left, right) {
+  return normalizeDenylist([...(left || []), ...(right || [])]);
+}
+
+function addFingerprintValue(target, value) {
+  if (value == null || value === "") return;
+  try {
+    target.add(normalizeFingerprintHex(value));
+  } catch {
+    // Ignore malformed historical fingerprints; valid ones still match.
+  }
+}
+
+export function recordFingerprints(record) {
+  const fingerprints = new Set();
+  if (!record || typeof record !== "object") return fingerprints;
+  addFingerprintValue(fingerprints, record.fingerprintHash);
+  addFingerprintValue(fingerprints, record.fingerprint);
+  addFingerprintValue(fingerprints, record.stamp?.fingerprintHash);
+  addFingerprintValue(fingerprints, record.stamp?.fingerprint);
+  for (const entry of Array.isArray(record.history) ? record.history : []) {
+    if (!entry || typeof entry !== "object") continue;
+    addFingerprintValue(fingerprints, entry.fingerprintHash);
+    addFingerprintValue(fingerprints, entry.fingerprint);
+    addFingerprintValue(fingerprints, entry.stamp?.fingerprintHash);
+    addFingerprintValue(fingerprints, entry.stamp?.fingerprint);
+  }
+  return fingerprints;
+}
+
+export function recordHasFingerprint(record, fingerprintHex) {
+  const key = normalizeFingerprintHex(fingerprintHex);
+  return recordFingerprints(record).has(key);
 }
 
 function normalizeFingerprintHex(value) {
@@ -92,6 +155,9 @@ function parseState(raw) {
     for (const [, record] of entries) {
       const normalized = normalizeRecord(record);
       state.records[normalized.fingerprintHash] = normalized;
+    }
+    if (Object.prototype.hasOwnProperty.call(parsed, "denylist")) {
+      state.denylist = normalizeDenylist(parsed.denylist, { required: true });
     }
     return state;
   }
@@ -232,10 +298,11 @@ function sortedUnique(values) {
   return [...new Set(values)].sort();
 }
 
-function layoutGeneration(records, addressIndex) {
+function layoutGeneration(records, addressIndex, denylist = []) {
   const payload = JSON.stringify({
     fingerprints: records.map((record) => record.fingerprintHash).sort(),
     addresses: [...addressIndex.keys()].sort(),
+    denylist: sortedUnique(denylist),
     records: records
       .slice()
       .sort((left, right) => left.fingerprintHash.localeCompare(right.fingerprintHash))
@@ -246,7 +313,7 @@ function layoutGeneration(records, addressIndex) {
         history: Array.isArray(record.history) ? record.history : [],
       })),
   });
-  return bytesToHex(taggedSha3("abv/stamp-kv-layout/v1", new TextEncoder().encode(payload)));
+  return bytesToHex(taggedSha3("abv/stamp-kv-layout/v2", new TextEncoder().encode(payload)));
 }
 
 function indexAddresses(records) {
@@ -290,8 +357,20 @@ function kvEnvelope({ generation, kind, record, address = null, addressRole = nu
   };
 }
 
-export function buildKvLayoutFromRecords(rawRecords) {
+function denylistEnvelope({ generation, denylist }) {
+  return {
+    version: KV_LAYOUT_VERSION,
+    layout: KV_LAYOUT_ID,
+    generation,
+    kind: "denylist",
+    denylist,
+    denylistCount: denylist.length,
+  };
+}
+
+export function buildKvLayoutFromRecords(rawRecords, rawDenylist = []) {
   const records = (Array.isArray(rawRecords) ? rawRecords : []).map((record) => normalizeRecord(record));
+  const denylist = normalizeDenylist(rawDenylist);
   const fingerprints = new Set();
   const botIds = new Set();
   for (const record of records) {
@@ -307,16 +386,18 @@ export function buildKvLayoutFromRecords(rawRecords) {
     }
   }
   const addressIndex = indexAddresses(records);
-  const generation = layoutGeneration(records, addressIndex);
+  const generation = layoutGeneration(records, addressIndex, denylist);
   const layout = {
     version: KV_LAYOUT_VERSION,
     layout: KV_LAYOUT_ID,
     generation,
     recordCount: records.length,
     addressCount: addressIndex.size,
+    denylistCount: denylist.length,
     fingerprints: sortedUnique(records.map((record) => record.fingerprintHash)),
     botIds: sortedUnique(records.map((record) => record.botId).filter(Boolean)),
     addresses: sortedUnique([...addressIndex.keys()]),
+    denylist,
   };
   const entries = [];
   for (const record of records) {
@@ -340,8 +421,12 @@ export function buildKvLayoutFromRecords(rawRecords) {
       ),
     });
   }
+  entries.push({
+    key: KV_DENYLIST_KEY,
+    value: JSON.stringify(denylistEnvelope({ generation, denylist })),
+  });
   entries.push({ key: KV_LAYOUT_KEY, value: JSON.stringify(layout) });
-  return { layout, entries, records };
+  return { layout, entries, records, denylist };
 }
 
 function parseLayoutMarker(raw) {
@@ -358,7 +443,9 @@ function parseLayoutMarker(raw) {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw layoutError("Stamp KV layout marker is invalid.");
   }
-  if (parsed.version !== KV_LAYOUT_VERSION || parsed.layout !== KV_LAYOUT_ID) {
+  const isV1 = parsed.version === KV_LAYOUT_VERSION_V1 && parsed.layout === KV_LAYOUT_ID_V1;
+  const isV2 = parsed.version === KV_LAYOUT_VERSION && parsed.layout === KV_LAYOUT_ID;
+  if (!isV1 && !isV2) {
     throw layoutError("Stamp KV layout version is unknown.");
   }
   if (typeof parsed.generation !== "string" || parsed.generation.length !== 64) {
@@ -372,6 +459,25 @@ function parseLayoutMarker(raw) {
   }
   if (Number(parsed.addressCount) !== parsed.addresses.length) {
     throw layoutError("Stamp KV layout address count is inconsistent.");
+  }
+  if (isV2) {
+    if (!Object.prototype.hasOwnProperty.call(parsed, "denylist")) {
+      throw layoutError("Stamp KV layout denylist is missing.");
+    }
+    try {
+      parsed.denylist = normalizeDenylist(parsed.denylist, { required: true });
+    } catch (err) {
+      throw layoutError(err?.message || "Stamp KV layout denylist is corrupt.");
+    }
+    if (Number(parsed.denylistCount) !== parsed.denylist.length) {
+      throw layoutError("Stamp KV layout denylist count is inconsistent.");
+    }
+  } else if (Object.prototype.hasOwnProperty.call(parsed, "denylist")) {
+    try {
+      parsed.denylist = normalizeDenylist(parsed.denylist, { required: true });
+    } catch (err) {
+      throw layoutError(err?.message || "Stamp KV layout denylist is corrupt.");
+    }
   }
   return parsed;
 }
@@ -391,8 +497,16 @@ function parseKvEnvelope(raw, expected) {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw layoutError("Stamp KV entry is invalid.");
   }
-  if (parsed.version !== KV_LAYOUT_VERSION || parsed.layout !== KV_LAYOUT_ID) {
+  const isV1 = parsed.version === KV_LAYOUT_VERSION_V1 && parsed.layout === KV_LAYOUT_ID_V1;
+  const isV2 = parsed.version === KV_LAYOUT_VERSION && parsed.layout === KV_LAYOUT_ID;
+  if (!isV1 && !isV2) {
     throw layoutError("Stamp KV entry layout version is unknown.");
+  }
+  if (expected.layoutVersion != null && parsed.version !== expected.layoutVersion) {
+    throw layoutError("Stamp KV entry layout version does not match the layout marker.");
+  }
+  if (expected.layoutId && parsed.layout !== expected.layoutId) {
+    throw layoutError("Stamp KV entry layout id does not match the layout marker.");
   }
   if (parsed.generation !== expected.generation) {
     throw layoutError("Stamp KV entry generation does not match the layout marker.");
@@ -559,6 +673,24 @@ function wrapStore(backend) {
     async snapshot() {
       return readState();
     },
+    async loadDenylist() {
+      const state = await readState();
+      return clone(state.denylist || []);
+    },
+    async addDenylistEntries(entries) {
+      const added = normalizeDenylist(entries, { required: true });
+      const state = await readState();
+      state.denylist = unionDenylist(state.denylist, added);
+      await writeState(state);
+      return clone(state.denylist);
+    },
+    async removeDenylistEntry(fingerprintHex) {
+      const key = normalizeFingerprintHex(fingerprintHex);
+      const state = await readState();
+      state.denylist = (state.denylist || []).filter((item) => item !== key);
+      await writeState(state);
+      return clone(state.denylist);
+    },
   };
 }
 
@@ -571,6 +703,7 @@ function isRelevantStampKvKey(key) {
   return (
     key === KV_LAYOUT_KEY ||
     key === KV_STORE_KEY ||
+    key === KV_DENYLIST_KEY ||
     key.startsWith(KV_FP_PREFIX) ||
     key.startsWith(KV_BOT_PREFIX) ||
     key.startsWith(KV_ADDR_PREFIX)
@@ -626,10 +759,71 @@ export function createKvStampStore(kvNamespace, options = {}) {
     return parseLayoutMarker(await kvGet(kvNamespace, KV_LAYOUT_KEY));
   }
 
-  async function loadRecordsForWrite(writeOptions = {}) {
+  async function loadDenylistFromLayout(layout) {
+    if (layout.version === KV_LAYOUT_VERSION_V1) {
+      const leftover = await kvGet(kvNamespace, KV_DENYLIST_KEY);
+      if (leftover != null && leftover !== "") {
+        throw layoutError("Stamp KV denylist key is present without a v2 layout marker.");
+      }
+      if (Object.prototype.hasOwnProperty.call(layout, "denylist")) {
+        return normalizeDenylist(layout.denylist, { required: true });
+      }
+      return [];
+    }
+    const raw = await kvGet(kvNamespace, KV_DENYLIST_KEY);
+    if (raw == null || raw === "") {
+      throw layoutError("Stamp KV denylist is missing.");
+    }
+    let parsed;
+    try {
+      parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    } catch {
+      throw layoutError("Stamp KV denylist is unreadable.");
+    }
+    assertVerifyOnly(parsed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw layoutError("Stamp KV denylist is invalid.");
+    }
+    if (parsed.version !== KV_LAYOUT_VERSION || parsed.layout !== KV_LAYOUT_ID) {
+      throw layoutError("Stamp KV denylist layout version is unknown.");
+    }
+    if (parsed.generation !== layout.generation) {
+      throw layoutError("Stamp KV denylist generation does not match the layout marker.");
+    }
+    let denylist;
+    try {
+      denylist = normalizeDenylist(parsed.denylist, { required: true });
+    } catch (err) {
+      throw layoutError(err?.message || "Stamp KV denylist is corrupt.");
+    }
+    if (Number(parsed.denylistCount) !== denylist.length) {
+      throw layoutError("Stamp KV denylist count is inconsistent.");
+    }
+    const markerDenylist = normalizeDenylist(layout.denylist, { required: true });
+    if (JSON.stringify(denylist) !== JSON.stringify(markerDenylist)) {
+      throw layoutError("Stamp KV denylist does not match the layout marker.");
+    }
+    return denylist;
+  }
+
+  async function writeRecordsAndDenylist(records, denylist) {
+    const built = buildKvLayoutFromRecords(records, denylist);
+    for (const entry of built.entries) {
+      if (entry.key === KV_LAYOUT_KEY) continue;
+      await kvNamespace.put(entry.key, entry.value);
+    }
+    await kvNamespace.put(KV_LAYOUT_KEY, JSON.stringify(built.layout));
+    return built;
+  }
+
+  async function loadWriteState(writeOptions = {}) {
     const markerRaw = await kvGet(kvNamespace, KV_LAYOUT_KEY);
     if (markerRaw != null && markerRaw !== "") {
-      return listRecordsFromLayout();
+      const layout = parseLayoutMarker(markerRaw);
+      return {
+        records: await listRecordsFromLayout(),
+        denylist: await loadDenylistFromLayout(layout),
+      };
     }
     if (markerRaw === "") {
       throw layoutError("Stamp KV layout marker is unreadable.");
@@ -640,17 +834,22 @@ export function createKvStampStore(kvNamespace, options = {}) {
       if (!initialize) {
         throw layoutError("Cannot confirm the stamp KV namespace is a new empty store.");
       }
-      return [];
+      return { records: [], denylist: [] };
     }
     if (names.some((name) => isRelevantStampKvKey(name))) {
       throw layoutError("Stamp KV namespace has stamp keys but no layout marker.");
     }
-    return [];
+    return { records: [], denylist: [] };
   }
 
   async function readEnvelope(key, expected) {
     const layout = expected.layout || (await readLayout());
-    const parsed = parseKvEnvelope(await kvGet(kvNamespace, key), { ...expected, generation: layout.generation });
+    const parsed = parseKvEnvelope(await kvGet(kvNamespace, key), {
+      ...expected,
+      generation: layout.generation,
+      layoutVersion: layout.version,
+      layoutId: layout.layout,
+    });
     return parsed;
   }
 
@@ -715,29 +914,53 @@ export function createKvStampStore(kvNamespace, options = {}) {
     async putRecord(record, writeOptions = {}) {
       assertVerifyOnly(record);
       const normalized = normalizeRecord(record);
-      const existing = await loadRecordsForWrite(writeOptions);
+      const existingState = await loadWriteState(writeOptions);
+      const existing = existingState.records;
       const previous = existing.find((item) => item.fingerprintHash === normalized.fingerprintHash);
       if (previous && (!normalized.history || normalized.history.length === 0) && previous.history) {
         normalized.history = previous.history;
       }
       const next = existing.filter((item) => item.fingerprintHash !== normalized.fingerprintHash);
       next.push(normalized);
-      const built = buildKvLayoutFromRecords(next);
-      for (const entry of built.entries) {
-        if (entry.key === KV_LAYOUT_KEY) continue;
-        await kvNamespace.put(entry.key, entry.value);
-      }
-      await kvNamespace.put(KV_LAYOUT_KEY, JSON.stringify(built.layout));
+      await writeRecordsAndDenylist(next, existingState.denylist);
       return clone(normalized);
     },
     async listRecords() {
       return listRecordsFromLayout();
     },
     async snapshot() {
+      const layout = await readLayout();
       const records = await listRecordsFromLayout();
       const state = emptyState();
       for (const record of records) state.records[record.fingerprintHash] = record;
+      state.denylist = await loadDenylistFromLayout(layout);
       return state;
+    },
+    async loadDenylist() {
+      const markerRaw = await kvGet(kvNamespace, KV_LAYOUT_KEY);
+      if (markerRaw == null) {
+        const names = await listKvKeyNames(kvNamespace);
+        if (names && !names.some((name) => isRelevantStampKvKey(name))) {
+          return [];
+        }
+        throw layoutError("Stamp KV layout marker is missing.");
+      }
+      const layout = parseLayoutMarker(markerRaw);
+      return clone(await loadDenylistFromLayout(layout));
+    },
+    async addDenylistEntries(entries, writeOptions = {}) {
+      const added = normalizeDenylist(entries, { required: true });
+      const existingState = await loadWriteState(writeOptions);
+      const denylist = unionDenylist(existingState.denylist, added);
+      await writeRecordsAndDenylist(existingState.records, denylist);
+      return clone(denylist);
+    },
+    async removeDenylistEntry(fingerprintHex, writeOptions = {}) {
+      const key = normalizeFingerprintHex(fingerprintHex);
+      const existingState = await loadWriteState(writeOptions);
+      const denylist = existingState.denylist.filter((item) => item !== key);
+      await writeRecordsAndDenylist(existingState.records, denylist);
+      return clone(denylist);
     },
   };
 }
