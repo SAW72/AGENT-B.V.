@@ -12,7 +12,7 @@ from cross_chain.stamp_store import DurableStampStore
 from cross_chain.stamp_v1 import StampRejected, decode_stamp_body, verify_stamp
 
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / "apps" / "thyreos-test-app"
+APP = ROOT / "bot_registration"
 
 
 def test_durable_store_is_independent_source(tmp_path):
@@ -66,7 +66,7 @@ class NodeBackend:
 def test_js_written_stamp_verifies_with_python(tmp_path):
     node_modules = APP / "node_modules" / "@noble" / "post-quantum"
     if not node_modules.exists():
-        pytest.skip("thyreos-test-app npm install is required for the cross-language check")
+        pytest.skip("bot_registration npm install is required for the cross-language check")
     store_path = tmp_path / "store.json"
     writer = r"""
 import { createFileStampStore } from "./src/stampStore.mjs";

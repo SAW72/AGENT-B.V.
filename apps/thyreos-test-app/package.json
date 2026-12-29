@@ -8,7 +8,7 @@
     "build": "esbuild src/browserApp.mjs --bundle --outfile=public/app.bundle.js --format=esm --platform=browser --alias:@noble/hashes/sha3=./node_modules/@noble/hashes/sha3.js --alias:@noble/hashes/sha3.js=./node_modules/@noble/hashes/sha3.js",
     "prestart": "npm run build",
     "start": "wrangler dev --ip 127.0.0.1 --port 4179",
-    "test": "node --import ./test/register-noble.mjs --test test/stamp_parity.test.mjs test/vendor_parity.test.mjs test/erc8004_link.test.mjs test/shared_client.test.mjs test/relay.test.mjs test/replay_session.test.mjs test/two_connection_replay.test.mjs test/bot_registration.test.mjs test/bot_gate.test.mjs"
+    "test": "node --import ./test/register-noble.mjs --test test/stamp_parity.test.mjs test/vendor_parity.test.mjs test/erc8004_link.test.mjs test/shared_client.test.mjs test/relay.test.mjs test/replay_session.test.mjs test/two_connection_replay.test.mjs"
   },
   "engines": {
     "node": ">=20"

@@ -1,6 +1,6 @@
 """Durable Agent BV stamp store.
 
-Reads the JSON file written by apps/thyreos-test-app/src/stampStore.mjs.
+Reads the JSON file written by bot_registration/src/stampStore.mjs.
 This class is an independent load_stamp source for stamp_v1.verify_stamp.
 It is not a dict, not a demo memory store, and not defined in api.stamp_api.
 """

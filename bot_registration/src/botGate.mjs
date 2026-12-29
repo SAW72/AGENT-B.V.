@@ -2,6 +2,7 @@
  * Agent BV registered-bot gate.
  * The Thyreos ML-DSA-87 stamp is authoritative. A Base Sepolia ERC-8004
  * entry is returned only as linked metadata from a verified stamp.
+ * Anchor proofs bind action, commitment, submit nonce, and a single-use proof nonce.
  */
 
 import {
@@ -18,21 +19,23 @@ import {
   verifyWithContext,
 } from "../shared/thyreos-client/wallet.mjs";
 import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
-import { encodeStampBody } from "./agentBvStamp.mjs";
+import { encodeStampBody } from "./stampCodec.mjs";
 import { assertVerifyOnly, computeBotIdentityFingerprint } from "./botIdentity.mjs";
 import { signedStampMessage, STAMP_CONTEXT } from "./botBatchIssuer.mjs";
+import { consumeReplayProof, DEFAULT_PROOF_SKEW_SECONDS } from "./replayStore.mjs";
 
 export const BOT_AUTH_DOMAIN = "abv/bot-auth/v1";
-export const DEFAULT_PROOF_SKEW_SECONDS = 300;
+export { DEFAULT_PROOF_SKEW_SECONDS };
 export const ECDSA_SIG_LEN = 65;
 export const SPHINCS_SIG_LEN = 49856;
 export const HUMAN_TESTER_POLICY =
-  "Unauthenticated human testers may use /, /api/thyreos/*, and /api/faucet/* with throwaway wallets. Those routes do not grant registered-bot status.";
+  "Human testers use /api/thyreos/session. When REQUIRE_HUMAN_CHECK is true, that route requires Cloudflare Turnstile. Those routes do not grant registered-bot status.";
 export const REGISTERED_BOT_POLICY =
-  "Registered bots must pass POST /api/agentbv/gate/verify with an ML-DSA-87 proof and a live Thyreos stamp. Base Sepolia ERC-8004 is a linked test copy only.";
+  "Registered bots must pass /api/agentbv/bot/session or POST /api/agentbv/gate/verify with an ML-DSA-87 proof and a live Thyreos stamp. Base Sepolia ERC-8004 is a linked test copy only.";
 
 const PINNED_TX_PREFIX = `${TESTNET_HTTP_BASE}/v1/tx/`;
 const textEncoder = new TextEncoder();
+const ZERO_COMMITMENT = "00".repeat(32);
 
 function fail(code, reason) {
   return { ok: false, code, reason: reason || code };
@@ -86,6 +89,18 @@ function refuseAlgorithm(signature) {
   return null;
 }
 
+function proofNonceOf(botProof) {
+  if (botProof?.proofNonce != null && botProof.proofNonce !== "") return botProof.proofNonce;
+  if (botProof?.action === "anchor") return null;
+  return botProof?.nonce;
+}
+
+function submitNonceOf(botProof) {
+  if (botProof?.submitNonce != null && botProof.submitNonce !== "") return botProof.submitNonce;
+  if (botProof?.action === "anchor") return botProof?.nonce;
+  return 0;
+}
+
 export function describeActorPolicy() {
   return {
     humanTesters: HUMAN_TESTER_POLICY,
@@ -96,9 +111,12 @@ export function describeActorPolicy() {
 export function buildBotAuthMessage({
   action,
   nonce,
+  proofNonce,
   timestamp,
   botAddressHex,
   thyreosChainId = PINNED_CHAIN_ID,
+  commitment,
+  submitNonce,
 } = {}) {
   if (typeof action !== "string" || !action) {
     throw Object.assign(new Error("Bot auth action is required."), { code: "bad_bot_proof" });
@@ -116,22 +134,36 @@ export function buildBotAuthMessage({
   if (address.length !== 32) {
     throw Object.assign(new Error("Bot address must be 32 bytes."), { code: "bad_bot_address" });
   }
+  const nonceValue = proofNonce ?? nonce;
   const nonceBytes =
-    nonce instanceof Uint8Array
-      ? nonce
-      : typeof nonce === "string"
-        ? hexToBytes(nonce)
+    nonceValue instanceof Uint8Array
+      ? nonceValue
+      : typeof nonceValue === "string"
+        ? hexToBytes(nonceValue)
         : null;
   if (!nonceBytes || nonceBytes.length < 8 || nonceBytes.length > 64) {
-    throw Object.assign(new Error("Bot auth nonce must be 8 to 64 bytes."), { code: "bad_bot_proof" });
+    throw Object.assign(new Error("Bot auth proof nonce must be 8 to 64 bytes."), { code: "bad_bot_proof" });
   }
   const ts = Number(timestamp);
   if (!Number.isInteger(ts) || ts < 0) {
     throw Object.assign(new Error("Bot auth timestamp must be an integer."), { code: "bad_bot_proof" });
   }
+  const commitHex = commitment == null || commitment === "" ? ZERO_COMMITMENT : normalizeHex(commitment);
+  const commitBytes = hexToBytes(commitHex);
+  if (commitBytes.length !== 32) {
+    throw Object.assign(new Error("Bot auth commitment must be 32 bytes."), { code: "bad_bot_proof" });
+  }
+  const submit = submitNonce == null || submitNonce === "" ? 0 : Number(submitNonce);
+  if (!Number.isSafeInteger(submit) || submit < 0) {
+    throw Object.assign(new Error("Bot auth submit nonce must be a non-negative integer."), {
+      code: "bad_bot_proof",
+    });
+  }
   const actionBytes = textEncoder.encode(action);
   const domain = textEncoder.encode(BOT_AUTH_DOMAIN);
-  const out = new Uint8Array(domain.length + 1 + actionBytes.length + 1 + nonceBytes.length + 8 + 32 + 32);
+  const out = new Uint8Array(
+    domain.length + 1 + actionBytes.length + 1 + nonceBytes.length + 8 + 32 + 32 + 32 + 8,
+  );
   let offset = 0;
   out.set(domain, offset);
   offset += domain.length;
@@ -152,20 +184,46 @@ export function buildBotAuthMessage({
   out.set(address, offset);
   offset += 32;
   out.set(chain, offset);
+  offset += 32;
+  out.set(commitBytes, offset);
+  offset += 32;
+  let submitN = BigInt(submit);
+  for (let i = 0; i < 8; i += 1) {
+    out[offset + i] = Number(submitN & 0xffn);
+    submitN >>= 8n;
+  }
   return out;
 }
 
-export function createBotAuthProof({ botWallet, action, nonce, timestamp } = {}) {
+export function createBotAuthProof({
+  botWallet,
+  action,
+  nonce,
+  proofNonce,
+  commitment,
+  submitNonce,
+  timestamp,
+} = {}) {
   if (!botWallet?.secretKey || !botWallet?.publicKey) {
     throw Object.assign(new Error("botWallet must hold in-memory ML-DSA-87 keys."), { code: "bad_wallet" });
   }
   const botAddressHex = botWallet.addressHex || bytesToHex(deriveThyreosAddress(botWallet.publicKey));
   const ts = timestamp ?? Math.floor(Date.now() / 1000);
+  const resolvedProofNonce = proofNonce ?? (action === "anchor" ? null : nonce);
+  const resolvedSubmitNonce = submitNonce ?? (action === "anchor" ? nonce : 0);
+  const resolvedCommitment = commitment ?? (action === "anchor" ? null : ZERO_COMMITMENT);
+  if (action === "anchor" && (!resolvedCommitment || resolvedProofNonce == null)) {
+    throw Object.assign(new Error("Anchor proofs require commitment and proofNonce."), {
+      code: "bad_bot_proof",
+    });
+  }
   const message = buildBotAuthMessage({
     action,
-    nonce,
+    proofNonce: resolvedProofNonce,
     timestamp: ts,
     botAddressHex,
+    commitment: resolvedCommitment,
+    submitNonce: resolvedSubmitNonce,
   });
   const signature = ml_dsa87.sign(message, botWallet.secretKey, {
     context: textEncoder.encode(BOT_AUTH_DOMAIN),
@@ -174,13 +232,26 @@ export function createBotAuthProof({ botWallet, action, nonce, timestamp } = {})
   if (!ok) {
     throw Object.assign(new Error("Bot auth signature failed self-verify."), { code: "self_verify_failed" });
   }
-  return {
+  const proof = {
     action,
-    nonce: nonce instanceof Uint8Array ? bytesToHex(nonce) : normalizeHex(nonce),
+    nonce:
+      action === "anchor"
+        ? Number(resolvedSubmitNonce)
+        : resolvedProofNonce instanceof Uint8Array
+          ? bytesToHex(resolvedProofNonce)
+          : normalizeHex(resolvedProofNonce),
     timestamp: ts,
     botAddressHex,
     signatureHex: bytesToHex(signature),
   };
+  if (action === "anchor") {
+    proof.commitment = normalizeHex(resolvedCommitment);
+    proof.proofNonce =
+      resolvedProofNonce instanceof Uint8Array
+        ? bytesToHex(resolvedProofNonce)
+        : normalizeHex(resolvedProofNonce);
+  }
+  return proof;
 }
 
 function stampFromRecord(record) {
@@ -218,11 +289,15 @@ export async function verifyRegisteredBot({
   botProof,
   now = Math.floor(Date.now() / 1000),
   store,
+  replayStore,
   trustedAttestorVkHex,
   denylist = [],
   verifyOnChain = false,
   fetchImpl = globalThis.fetch,
   proofSkewSeconds = DEFAULT_PROOF_SKEW_SECONDS,
+  expectedAction,
+  expectedCommitment,
+  expectedNonce,
 } = {}) {
   try {
     assertVerifyOnly({
@@ -234,6 +309,20 @@ export async function verifyRegisteredBot({
     });
   } catch (err) {
     return fail(err.code || "signing_key_refused", err.message);
+  }
+
+  if (expectedAction && botProof?.action !== expectedAction) {
+    return fail("bad_bot_proof", "Bot proof action does not match the expected action.");
+  }
+  if (expectedCommitment != null && expectedCommitment !== "") {
+    if (normalizeHex(botProof?.commitment) !== normalizeHex(expectedCommitment)) {
+      return fail("bad_bot_proof", "Bot proof commitment does not match the bound commitment.");
+    }
+  }
+  if (expectedNonce != null && expectedNonce !== "") {
+    if (Number(botProof?.nonce) !== Number(expectedNonce)) {
+      return fail("bad_bot_proof", "Bot proof nonce does not match the bound submit nonce.");
+    }
   }
 
   const botSig = botProof?.signatureHex ?? botProof?.signature;
@@ -360,14 +449,17 @@ export async function verifyRegisteredBot({
   if (!Number.isInteger(proofTs) || Math.abs(nowN - proofTs) > skew) {
     return fail("proof_expired", "Bot proof timestamp is outside the allowed skew.");
   }
+  const proofNonce = proofNonceOf(botProof);
   let proofMessage;
   try {
     proofMessage = buildBotAuthMessage({
       action: botProof.action,
-      nonce: botProof.nonce,
+      proofNonce,
       timestamp: proofTs,
       botAddressHex,
       thyreosChainId: PINNED_CHAIN_ID,
+      commitment: botProof.commitment,
+      submitNonce: submitNonceOf(botProof),
     });
   } catch (err) {
     return fail(err.code || "bad_bot_proof", err.message);
@@ -380,6 +472,17 @@ export async function verifyRegisteredBot({
   }
   if (!verifyWithContext(botPublicKey, proofMessage, botSignature, BOT_AUTH_DOMAIN)) {
     return fail("bad_bot_signature", "Bot proof-of-possession signature did not verify.");
+  }
+
+  if (replayStore) {
+    const consumed = await consumeReplayProof(replayStore, {
+      botAddressHex,
+      proofNonce,
+      proofSkewSeconds: skew,
+    });
+    if (!consumed.ok) {
+      return fail(consumed.code || "proof_replayed", consumed.reason);
+    }
   }
 
   if (verifyOnChain) {
@@ -434,6 +537,7 @@ export async function verifyRegisteredBot({
     actorType: "registered_bot",
     botId: stamp.botId,
     botAddress: botAddressHex,
+    botPublicKeyHex: bytesToHex(botPublicKey),
     fingerprintHash: normalizeHex(record.fingerprintHash),
     txHash: record.txHash,
     commitmentHex: record.commitmentHex,
@@ -479,7 +583,7 @@ export async function resolveGateStore(env = {}) {
   return null;
 }
 
-export async function handleAgentBvGateVerify(request, env = {}, { fetchImpl } = {}) {
+export async function handleAgentBvGateVerify(request, env = {}, { fetchImpl, replayStore } = {}) {
   const trusted = String(env.TRUSTED_ATTESTOR_VK_HEX || "").trim();
   const store = await resolveGateStore(env);
   if (!trusted || !store) {
@@ -521,10 +625,14 @@ export async function handleAgentBvGateVerify(request, env = {}, { fetchImpl } =
     botProof: body.botProof,
     now: Math.floor(Date.now() / 1000),
     store,
+    replayStore,
     trustedAttestorVkHex: trusted,
     denylist,
     verifyOnChain: body.verifyOnChain === true,
     fetchImpl: fetchImpl || globalThis.fetch,
+    expectedAction: body.botProof?.action,
+    expectedCommitment: body.botProof?.commitment,
+    expectedNonce: body.botProof?.action === "anchor" ? body.botProof?.nonce : undefined,
   });
   if (result.ok) {
     return jsonResponse(200, result);

@@ -20,7 +20,7 @@ import {
   buildAgentBvStamp,
   encodeStampBody,
   stampCommitmentHex,
-} from "./agentBvStamp.mjs";
+} from "./stampCodec.mjs";
 import {
   BASE_SEPOLIA_ERC8004_REGISTRY,
   STAMP_RENEWAL_WINDOW_SECONDS,

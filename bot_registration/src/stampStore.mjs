@@ -11,6 +11,9 @@ import { assertVerifyOnly } from "./botIdentity.mjs";
 
 export const STAMP_STORE_VERSION = 1;
 export const KV_STORE_KEY = "agentbv-stamp-store";
+export const KV_FP_PREFIX = "fp:";
+export const KV_BOT_PREFIX = "bot:";
+export const KV_ADDR_PREFIX = "addr:";
 
 function emptyState() {
   return { version: STAMP_STORE_VERSION, records: {} };
@@ -257,6 +260,14 @@ export function createSnapshotStampStore(recordsOrJson) {
   return wrapStore(createMemoryBackend(recordsOrJson ?? emptyState()));
 }
 
+async function readKvJson(kvNamespace, key) {
+  const raw = await kvNamespace.get(key);
+  if (raw == null || raw === "") return null;
+  const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  assertVerifyOnly(parsed);
+  return parsed;
+}
+
 export function createKvStampStore(kvNamespace) {
   if (!kvNamespace || typeof kvNamespace.get !== "function" || typeof kvNamespace.put !== "function") {
     throw Object.assign(new Error("A Cloudflare KV namespace with get and put is required."), {
@@ -273,7 +284,45 @@ export function createKvStampStore(kvNamespace) {
       await kvNamespace.put(KV_STORE_KEY, JSON.stringify(state));
     },
   };
-  return wrapStore(backend);
+  const snapshot = wrapStore(backend);
+
+  async function loadFromKey(key) {
+    const parsed = await readKvJson(kvNamespace, key);
+    if (!parsed) return null;
+    const record = parsed.record && parsed.bodyHex == null ? parsed.record : parsed;
+    if (!record || typeof record !== "object") return null;
+    const normalized = normalizeRecord(record);
+    return loadResult(normalized);
+  }
+
+  return {
+    ...snapshot,
+    async loadStamp(fingerprintHex) {
+      const key = normalizeFingerprintHex(fingerprintHex);
+      const direct = await loadFromKey(`${KV_FP_PREFIX}${key}`);
+      if (direct) return direct;
+      return snapshot.loadStamp(key);
+    },
+    async loadStampByBotId(botId) {
+      const direct = await loadFromKey(`${KV_BOT_PREFIX}${botId}`);
+      if (direct) return direct;
+      return snapshot.loadStampByBotId(botId);
+    },
+    async loadStampByBotAddress(botAddressHex) {
+      const address = normalizeAddressHex(botAddressHex);
+      const direct = await loadFromKey(`${KV_ADDR_PREFIX}${address}`);
+      if (direct) return direct;
+      return snapshot.loadStampByBotAddress(address);
+    },
+    async putRecord(record) {
+      const stored = await snapshot.putRecord(record);
+      const json = JSON.stringify(stored);
+      await kvNamespace.put(`${KV_FP_PREFIX}${stored.fingerprintHash}`, json);
+      if (stored.botId) await kvNamespace.put(`${KV_BOT_PREFIX}${stored.botId}`, json);
+      if (stored.botAddress) await kvNamespace.put(`${KV_ADDR_PREFIX}${stored.botAddress}`, json);
+      return stored;
+    },
+  };
 }
 
 export function createFileStampStore(filePath) {

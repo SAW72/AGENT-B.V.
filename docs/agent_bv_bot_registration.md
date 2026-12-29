@@ -2,17 +2,46 @@
 
 Test-only. This document describes how Agent BV registers bots with a Thyreos ML-DSA-87 stamp. Test tokens have no value. There is no mainnet path, no Base Sepolia transaction, and no deploy step in this change.
 
+All registration code lives in `bot_registration/`. That folder has zero dependency on `apps/thyreos-test-app/`.
+
 ## Architecture
 
 Thyreos testnet (network 19741, chain id `c3ff89762ecd12ba98d671d70ba0972139f4d56d1d2de29e43618d6b6689aee6`) holds the authoritative bot record. Each record is a stamp v1 body signed with ML-DSA-87 under context `abv/stamp/v1`, then anchored as a 32-byte `abv/stamp/v1` commitment.
 
 Each stamp carries an `Erc8004Link` to that bot's Base Sepolia ERC-8004 agent id on registry `0x8004A818BFB912233c491871b3d84c89A494BD9e` (`sourceChainId` 84532). The Base entry is a linked test copy only. Relayers and the gate must never trust Base Sepolia ERC-8004 on its own.
 
-The shared Thyreos client in `apps/thyreos-test-app/shared/thyreos-client/` stays neutral. Application modules live in `apps/thyreos-test-app/src/`.
+The shared Thyreos client in `bot_registration/shared/thyreos-client/` is the unmodified 1.3.0 copy. Manifest `d611d1ae3f0d591508dfe8d4471aa977d6f5fc7a4f80af7da0f8c9b8278abdae`. Application modules live in `bot_registration/src/`. Stamp bytes are encoded by `bot_registration/src/stampCodec.mjs`.
+
+## Honest identification model
+
+A relay cannot tell a bot from a human on an unauthenticated route. Identification uses three separate controls:
+
+1. Registered bots use the dedicated cryptographic route `/api/agentbv/bot/session`. The first WebSocket frame is `bot_auth`. `verifyRegisteredBot` runs before any Thyreos node TCP connection.
+2. Human testers use `/api/thyreos/session`. When `REQUIRE_HUMAN_CHECK` is `true`, that route requires Cloudflare Turnstile.
+3. Split-connection submit endpoints `GET /api/thyreos/challenge`, `POST /api/thyreos/anchor`, and `POST /api/thyreos/transfer` are disabled while `ENFORCE_BOT_GATE` is `true`.
+
+Human testers never obtain registered-bot status.
+
+## What remains bypassable
+
+These paths still exist:
+
+- Direct TCP to `5.222.133.241:19741`, until a node firewall or a Phase 2 native chain check.
+- Turnstile solver bypasses on the human route. Those callers still never obtain registered-bot status or agent rewards.
+- Disabling `ENFORCE_BOT_GATE` or `REQUIRE_HUMAN_CHECK`.
+
+## Durable stamp store for a deployed Worker
+
+A deployed Worker reaches the durable stamp store in one of two ways:
+
+- Cloudflare KV binding `AGENTBV_STAMP_STORE`, synced from the batch issuer's atomic JSON store with `wrangler kv bulk put` or the Cloudflare API under `fp:`, `bot:`, and `addr:` keys. The Worker is verify-only and stores no secrets.
+- `AGENTBV_STAMP_STORE_JSON` static snapshot for small rosters such as 65 bots.
+
+`AgentBvReplayGuard` Durable Object provides global single-use `(botAddressHex, proofNonce)` consumption with TTL at least `2 * proofSkewSeconds` across PoPs. Unit tests fall back to an in-memory replay store when the Durable Object binding is absent.
 
 ## Fingerprint
 
-`computeBotIdentityFingerprint` in `apps/thyreos-test-app/src/botIdentity.mjs` computes:
+`computeBotIdentityFingerprint` in `bot_registration/src/botIdentity.mjs` computes:
 
 `taggedSha3("abv/bot-identity/v1", utf8(canonicalJson))`
 
@@ -42,22 +71,20 @@ This binds the bot profile id, the ML-DSA-87 Thyreos address, and the Base Sepol
 - Tests use ephemeral in-memory keys. This repository does not create persistent keys or wallets.
 - Live issuance needs, before any anchor: each bot's 2592-byte verifying key, each minted Base Sepolia agent id, the trusted attestor verifying key, an offline attestor signer, and a funded Thyreos testnet anchor wallet held in memory.
 
-## Human testers and registered bots
-
-Public routes `/`, `/api/thyreos/*`, and `/api/faucet/*` stay available to unauthenticated human testers who use throwaway wallets. Those routes do not grant registered-bot status.
-
-Registered bots must pass `verifyRegisteredBot` or `POST /api/agentbv/gate/verify`. Worker responses carry `X-AgentBV-Actor-Policy` so callers can tell the two paths apart.
-
 ## Relayer backend gate interface
 
-JavaScript module: `apps/thyreos-test-app/src/botGate.mjs`
+JavaScript module: `bot_registration/src/botGate.mjs`
 
 ```js
 verifyRegisteredBot({
   botPublicKeyHex,
   botProof,
+  expectedAction,
+  expectedCommitment,
+  expectedNonce,
   now,
   store,
+  replayStore,
   trustedAttestorVkHex,
   denylist,
   verifyOnChain,
@@ -66,28 +93,40 @@ verifyRegisteredBot({
 })
 ```
 
+Anchor proofs bind `action`, `commitment`, submit `nonce`, and single-use `proofNonce`. A reused proof returns `proof_replayed`.
+
 HTTP:
 
 `POST /api/agentbv/gate/verify`
 
-Request JSON:
+Dedicated bot anchor:
+
+WebSocket `/api/agentbv/bot/session`
+
+First frame:
 
 ```json
 {
+  "type": "bot_auth",
   "botPublicKeyHex": "<2592-byte ML-DSA-87 verifying key hex>",
+  "commitment": "<64 hex>",
+  "nonce": 0,
   "botProof": {
-    "action": "gate",
-    "nonce": "<8 to 64 byte hex>",
+    "action": "anchor",
+    "commitment": "<64 hex>",
+    "nonce": 0,
+    "proofNonce": "<8 to 64 byte hex>",
     "timestamp": 1700000000,
     "signatureHex": "<4627-byte ML-DSA-87 signature hex>"
-  },
-  "verifyOnChain": false
+  }
 }
 ```
 
-The bot signs `buildBotAuthMessage(...)` with context `abv/bot-auth/v1`. The Worker reads `env.TRUSTED_ATTESTOR_VK_HEX` and the store from `env.AGENTBV_STAMP_STORE` or `env.AGENTBV_STAMP_STORE_JSON`. Optional `env.AGENTBV_DENYLIST_JSON` is a JSON array of fingerprints. If the attestor verifying key or store is missing, the Worker returns 503.
+The bot signs `buildBotAuthMessage(...)` with context `abv/bot-auth/v1`. The Worker reads `env.TRUSTED_ATTESTOR_VK_HEX` and the store from `env.AGENTBV_STAMP_STORE` or `env.AGENTBV_STAMP_STORE_JSON`. Optional `env.AGENTBV_DENYLIST_JSON` is a JSON array of fingerprints. If the attestor verifying key or store is missing, the gate fails closed and opens zero node TCP connections.
 
-Success (`200`):
+After `verifyRegisteredBot` succeeds, the Worker calls unmodified shared 1.3.0 `runThyreosAnchorSession`. The submit frame must match the verified public key, commitment, and nonce, or the session fails with `bot_submit_mismatch` before AUTH or SUBMIT reaches the node.
+
+Success (`200`) for the HTTP gate:
 
 ```json
 {
@@ -112,16 +151,16 @@ Success (`200`):
 
 Failure returns `{ "ok": false, "code": "...", "reason": "..." }` with HTTP 403, or 400 for a malformed body or a secret-key field.
 
-Error codes include: `stamp_not_found`, `expired`, `denied`, `sequence_regressed`, `bot_key_mismatch`, `proof_expired`, `bad_bot_signature`, `algorithm_refused`, `attestor_mismatch`, `tampered_body`, `tx_not_anchored`, `commitment_mismatch`, `mainnet_refused`, `signing_key_refused`, `gate_unconfigured`.
+Error codes include: `stamp_not_found`, `expired`, `denied`, `sequence_regressed`, `bot_key_mismatch`, `proof_expired`, `proof_replayed`, `bad_bot_signature`, `algorithm_refused`, `attestor_mismatch`, `tampered_body`, `tx_not_anchored`, `commitment_mismatch`, `mainnet_refused`, `signing_key_refused`, `gate_unconfigured`, `bot_submit_mismatch`, `split_anchor_disabled`, `human_check_required`, `human_check_failed`, `human_check_unconfigured`.
 
 When `verifyOnChain` is true, the gate reads only `https://testnet.thyreos.dev/v1/tx/<txHash>` and checks `included === true` plus the 32-byte commitment.
 
-Python independent source: `cross_chain/stamp_store.py` `DurableStampStore(path).load_stamp(fingerprint)` reads the same JSON file written by `stampStore.mjs` and can be passed as `source=` to `cross_chain.stamp_v1.verify_stamp`.
+Python independent source: `cross_chain/stamp_store.py` `DurableStampStore(path).load_stamp(fingerprint)` reads the same JSON file written by `bot_registration/src/stampStore.mjs` and can be passed as `source=` to `cross_chain.stamp_v1.verify_stamp`.
 
 ## Batch issuer CLI
 
 ```bash
-cd apps/thyreos-test-app
+cd bot_registration
 node scripts/issue-bot-stamps.mjs \
   --registrations /path/to/synthetic-registrations.json \
   --base-agent-ids /path/to/agent-ids.json \

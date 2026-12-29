@@ -1,0 +1,17 @@
+{
+  "name": "agentbv-bot-registration",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Standalone Agent BV bot registration, stamp gate, and gated Thyreos testnet relay.",
+  "scripts": {
+    "test": "node --import ./test/register-noble.mjs --test test/stamp_codec.test.mjs test/shared_manifest.test.mjs test/bot_registration.test.mjs test/bot_gate.test.mjs test/anchor_gate.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.5.1",
+    "@noble/post-quantum": "0.8.1"
+  }
+}

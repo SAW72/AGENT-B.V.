@@ -18,7 +18,6 @@ Then open `http://127.0.0.1:4179`.
 
 - `shared/thyreos-client/`: reusable Thyreos browser client and Worker relay, version 1.2.0. No application-specific logic.
 - `src/agentBvStamp.mjs`: Agent BV stamp v1 codec. Byte layout matches the vendored `vendor/stamp_v1.py`. Reuses the vendored `vendor/networkSeam.mjs`.
-- `src/botIdentity.mjs`, `src/stampStore.mjs`, `src/botBatchIssuer.mjs`, and `src/botGate.mjs`: registered-bot identity, durable stamp store, idempotent batch issuer, and verify-only gate. See `docs/agent_bv_bot_registration.md`.
 - `vendor/`: byte-identical copies of `claim-relayer/networkSeam.mjs` and `cross_chain/stamp_v1.py` so a scoped checkout of this folder can test and build.
 - `worker.mjs`: Cloudflare Worker entrypoint. `/api/*` uses the shared relay. `/api/thyreos/session` upgrades to a Durable Object WebSocket that holds one node TCP connection. Other requests serve Static Assets from `public/`.
 - `src/browserApp.mjs`: four-step UI bundled for the browser.

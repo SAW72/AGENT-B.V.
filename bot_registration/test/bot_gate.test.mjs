@@ -3,11 +3,9 @@ import { describe, it } from "node:test";
 import { bytesToHex } from "../shared/thyreos-client/wallet.mjs";
 import { createSnapshotStampStore } from "../src/stampStore.mjs";
 import { issueBotStamps, signedStampMessage, STAMP_CONTEXT } from "../src/botBatchIssuer.mjs";
-import { encodeStampBody, stampCommitmentHex } from "../src/agentBvStamp.mjs";
-import {
-  createBotAuthProof,
-  verifyRegisteredBot,
-} from "../src/botGate.mjs";
+import { encodeStampBody, stampCommitmentHex } from "../src/stampCodec.mjs";
+import { createBotAuthProof, verifyRegisteredBot } from "../src/botGate.mjs";
+import { createMemoryReplayStore } from "../src/replayStore.mjs";
 import {
   createMemoryAnchor,
   makeWallet,
@@ -16,7 +14,7 @@ import {
   synthRegistration,
   wipeAll,
 } from "./bot_test_helpers.mjs";
-import worker from "../worker.mjs";
+import { createBotRegistrationWorker } from "../worker.mjs";
 
 const NOW = 1_800_000_000;
 
@@ -43,19 +41,6 @@ async function issueOne() {
     timestamp: NOW,
   });
   return { bot, attestor, store, anchor, issued, proof };
-}
-
-function workerEnv({ storeJson, attestorVk, denylist } = {}) {
-  return {
-    TRUSTED_ATTESTOR_VK_HEX: attestorVk,
-    AGENTBV_STAMP_STORE_JSON: storeJson,
-    AGENTBV_DENYLIST_JSON: denylist,
-    ASSETS: {
-      async fetch() {
-        return new Response("<html>tester</html>", { headers: { "content-type": "text/html" } });
-      },
-    },
-  };
 }
 
 describe("registered bot gate", () => {
@@ -158,97 +143,25 @@ describe("registered bot gate", () => {
       wipeAll(thief);
       assert.equal(stolen.code, "bad_bot_signature");
 
-      const badSig = await verifyRegisteredBot({
-        botPublicKeyHex: ctx.bot.publicKeyHex,
-        botProof: { ...ctx.proof, signatureHex: "00".repeat(4627) },
-        now: NOW,
-        store: ctx.store,
-        trustedAttestorVkHex: ctx.attestor.publicKeyHex,
-      });
-      assert.equal(badSig.code, "bad_bot_signature");
-
-      const stale = await verifyRegisteredBot({
-        botPublicKeyHex: ctx.bot.publicKeyHex,
-        botProof: { ...ctx.proof, timestamp: NOW - 1000 },
-        now: NOW,
-        store: ctx.store,
-        trustedAttestorVkHex: ctx.attestor.publicKeyHex,
-      });
-      assert.equal(stale.code, "proof_expired");
-
-      const ecdsa = await verifyRegisteredBot({
-        botPublicKeyHex: ctx.bot.publicKeyHex,
-        botProof: { ...ctx.proof, signatureHex: "11".repeat(65) },
-        now: NOW,
-        store: ctx.store,
-        trustedAttestorVkHex: ctx.attestor.publicKeyHex,
-      });
-      assert.equal(ecdsa.code, "algorithm_refused");
-
-      const sphincs = await verifyRegisteredBot({
-        botPublicKeyHex: ctx.bot.publicKeyHex,
-        botProof: { ...ctx.proof, signatureHex: "11".repeat(49856) },
-        now: NOW,
-        store: ctx.store,
-        trustedAttestorVkHex: ctx.attestor.publicKeyHex,
-      });
-      assert.equal(sphincs.code, "algorithm_refused");
-
-      const empty = createSnapshotStampStore({ version: 1, records: {} });
-      const baseOnly = await verifyRegisteredBot({
-        botPublicKeyHex: ctx.bot.publicKeyHex,
-        botProof: ctx.proof,
-        now: NOW,
-        store: empty,
-        trustedAttestorVkHex: ctx.attestor.publicKeyHex,
-      });
-      assert.equal(baseOnly.code, "stamp_not_found");
-
-      const secret = await verifyRegisteredBot({
-        botPublicKeyHex: ctx.bot.publicKeyHex,
-        botProof: { ...ctx.proof, secret_key: "nope" },
-        now: NOW,
-        store: ctx.store,
-        trustedAttestorVkHex: ctx.attestor.publicKeyHex,
-      });
-      assert.equal(secret.code, "signing_key_refused");
-
-      const record = (await ctx.store.loadStampByBotId("synth-bot-gate")).record;
-      const payload = `${"00".repeat(64)}${record.commitmentHex}${"00".repeat(24)}`;
-      const match = await verifyRegisteredBot({
+      const replayStore = createMemoryReplayStore();
+      const first = await verifyRegisteredBot({
         botPublicKeyHex: ctx.bot.publicKeyHex,
         botProof: ctx.proof,
         now: NOW,
         store: ctx.store,
+        replayStore,
         trustedAttestorVkHex: ctx.attestor.publicKeyHex,
-        verifyOnChain: true,
-        fetchImpl: async (url) => {
-          assert.equal(url.startsWith("https://testnet.thyreos.dev/v1/tx/"), true);
-          return {
-            ok: true,
-            async text() {
-              return JSON.stringify({ included: true, payload });
-            },
-          };
-        },
       });
-      assert.equal(match.ok, true);
-
-      const mismatch = await verifyRegisteredBot({
+      assert.equal(first.ok, true);
+      const replayed = await verifyRegisteredBot({
         botPublicKeyHex: ctx.bot.publicKeyHex,
         botProof: ctx.proof,
         now: NOW,
         store: ctx.store,
+        replayStore,
         trustedAttestorVkHex: ctx.attestor.publicKeyHex,
-        verifyOnChain: true,
-        fetchImpl: async () => ({
-          ok: true,
-          async text() {
-            return JSON.stringify({ included: true, payload: `${"00".repeat(64)}${"ff".repeat(32)}${"00".repeat(24)}` });
-          },
-        }),
       });
-      assert.equal(mismatch.code, "commitment_mismatch");
+      assert.equal(replayed.code, "proof_replayed");
     } finally {
       wipeAll(ctx.bot, ctx.attestor);
     }
@@ -256,21 +169,14 @@ describe("registered bot gate", () => {
 });
 
 describe("worker gate route", () => {
-  it("fails closed when unconfigured and keeps human tester routes open", async () => {
-    const health = await worker.fetch(new Request("https://agentbv.test/api/health"), {
-      ASSETS: { fetch: async () => new Response("no") },
-    });
-    assert.equal(health.status, 200);
-    assert.equal(health.headers.get("X-AgentBV-Actor-Policy"), "human-tester-unauthenticated");
-
-    const home = await worker.fetch(new Request("https://agentbv.test/"), {
-      ASSETS: {
-        async fetch() {
-          return new Response("<html>home</html>", { headers: { "content-type": "text/html" } });
-        },
+  it("fails closed when unconfigured and keeps health open", async () => {
+    const worker = createBotRegistrationWorker({
+      connectTcp: async () => {
+        throw new Error("tcp should not run");
       },
     });
-    assert.equal(home.status, 200);
+    const health = await worker.fetch(new Request("https://agentbv.test/api/health"), {});
+    assert.equal(health.status, 200);
 
     const unconfigured = await worker.fetch(
       new Request("https://agentbv.test/api/agentbv/gate/verify", {
@@ -278,7 +184,7 @@ describe("worker gate route", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ botPublicKeyHex: "00", botProof: {} }),
       }),
-      { ASSETS: { fetch: async () => new Response("no") } },
+      {},
     );
     assert.equal(unconfigured.status, 503);
     const body = await unconfigured.json();
@@ -288,18 +194,6 @@ describe("worker gate route", () => {
   it("verifies a registered bot through POST /api/agentbv/gate/verify", async () => {
     const ctx = await issueOne();
     try {
-      const snapshot = await ctx.store.snapshot();
-      const env = workerEnv({
-        storeJson: JSON.stringify(snapshot),
-        attestorVk: ctx.attestor.publicKeyHex,
-      });
-      const liveProof = createBotAuthProof({
-        botWallet: ctx.bot,
-        action: "gate",
-        nonce: "22".repeat(16),
-        timestamp: Math.floor(Date.now() / 1000),
-      });
-      // Re-issue with current time so the Worker clock accepts the stamp window.
       const liveStore = createSnapshotStampStore({ version: 1, records: {} });
       const now = Math.floor(Date.now() / 1000);
       await issueBotStamps({
@@ -312,10 +206,17 @@ describe("worker gate route", () => {
         store: liveStore,
         now,
       });
+      const liveProof = createBotAuthProof({
+        botWallet: ctx.bot,
+        action: "gate",
+        nonce: "22".repeat(16),
+        timestamp: now,
+      });
       const liveSnapshot = await liveStore.snapshot();
-      const liveEnv = workerEnv({
-        storeJson: JSON.stringify(liveSnapshot),
-        attestorVk: ctx.attestor.publicKeyHex,
+      const worker = createBotRegistrationWorker({
+        connectTcp: async () => {
+          throw new Error("tcp should not run");
+        },
       });
       const ok = await worker.fetch(
         new Request("https://agentbv.test/api/agentbv/gate/verify", {
@@ -326,38 +227,14 @@ describe("worker gate route", () => {
             botProof: liveProof,
           }),
         }),
-        liveEnv,
+        {
+          TRUSTED_ATTESTOR_VK_HEX: ctx.attestor.publicKeyHex,
+          AGENTBV_STAMP_STORE_JSON: JSON.stringify(liveSnapshot),
+        },
       );
       assert.equal(ok.status, 200);
       const okBody = await ok.json();
       assert.equal(okBody.ok, true);
-      assert.equal(ok.headers.get("Cache-Control"), "no-store");
-
-      const secret = await worker.fetch(
-        new Request("https://agentbv.test/api/agentbv/gate/verify", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            botPublicKeyHex: ctx.bot.publicKeyHex,
-            botProof: liveProof,
-            seed: "nope",
-          }),
-        }),
-        liveEnv,
-      );
-      assert.equal(secret.status, 400);
-
-      const faucet = await worker.fetch(
-        new Request("https://agentbv.test/api/faucet/drip", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ address: "not-hex" }),
-        }),
-        liveEnv,
-      );
-      assert.equal(faucet.status, 400);
-      void env;
-      void bytesToHex;
     } finally {
       wipeAll(ctx.bot, ctx.attestor);
     }

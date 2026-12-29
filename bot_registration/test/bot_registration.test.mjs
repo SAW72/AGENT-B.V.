@@ -20,6 +20,7 @@ import {
   createSnapshotStampStore,
 } from "../src/stampStore.mjs";
 import { issueBotStamps } from "../src/botBatchIssuer.mjs";
+import { createMemoryReplayStore } from "../src/replayStore.mjs";
 import {
   createMemoryAnchor,
   makeWallet,
@@ -30,7 +31,7 @@ import {
 } from "./bot_test_helpers.mjs";
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const repoRoot = path.resolve(appRoot, "../..");
+const repoRoot = path.resolve(appRoot, "..");
 
 function expectedFingerprint(preimage) {
   const canonical = JSON.stringify({
@@ -125,8 +126,6 @@ describe("durable stamp store", () => {
       assert.equal((await store.listRecords()).length, 1);
       const raw = await readFile(filePath, "utf8");
       assert.equal(raw.includes("secret_key"), false);
-      const leftovers = (await readFile(filePath, "utf8")).length > 0;
-      assert.equal(leftovers, true);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -201,7 +200,27 @@ describe("durable stamp store", () => {
       history: [],
     });
     assert.equal((await kvStore.loadStamp("23".repeat(32))).commitmentHex, "52".repeat(32));
+    assert.equal(kvData.has("fp:" + "23".repeat(32)), true);
+    assert.equal(kvData.has("bot:synth-bot-3"), true);
+    assert.equal(kvData.has("addr:" + "32".repeat(32)), true);
     await assert.rejects(() => kvStore.putRecord({ botId: "x", fingerprintHash: "23".repeat(32), sk: "nope" }), (err) => err.code === "signing_key_refused");
+  });
+});
+
+describe("replay store", () => {
+  it("refuses a reused proof nonce", async () => {
+    const store = createMemoryReplayStore();
+    const first = await store.consume({
+      botAddressHex: "11".repeat(32),
+      proofNonce: "22".repeat(16),
+    });
+    assert.equal(first.ok, true);
+    const second = await store.consume({
+      botAddressHex: "11".repeat(32),
+      proofNonce: "22".repeat(16),
+    });
+    assert.equal(second.ok, false);
+    assert.equal(second.code, "proof_replayed");
   });
 });
 
@@ -383,7 +402,7 @@ import json, sys
 from pathlib import Path
 sys.path.insert(0, ${JSON.stringify(repoRoot)})
 from cross_chain.stamp_store import DurableStampStore
-from cross_chain.stamp_v1 import decode_stamp_body, verify_stamp, signed_message, STAMP_DOMAIN
+from cross_chain.stamp_v1 import decode_stamp_body, verify_stamp
 
 class NodeBackend:
     algorithm = "ML-DSA-87"

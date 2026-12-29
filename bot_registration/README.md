@@ -1,0 +1,35 @@
+# Agent BV bot registration
+
+Test-only. This folder registers bots with a Thyreos ML-DSA-87 stamp and runs a gated testnet relay. Test tokens have no value. There is no mainnet path, no Base Sepolia transaction, and no deploy step.
+
+This folder has zero dependency on `apps/thyreos-test-app/`.
+
+## Layout
+
+- `shared/thyreos-client/`: unmodified shared Thyreos client 1.3.0. Manifest `d611d1ae3f0d591508dfe8d4471aa977d6f5fc7a4f80af7da0f8c9b8278abdae`.
+- `src/stampCodec.mjs`: stamp v1 encoder and decoder. Byte layout matches `cross_chain/stamp_v1.py`.
+- `src/botIdentity.mjs`: identity fingerprint.
+- `src/stampStore.mjs`: atomic file store, snapshot store, and KV adapter. Verify-only.
+- `src/replayStore.mjs`: single-use proof replay store.
+- `src/botGate.mjs`: `verifyRegisteredBot`.
+- `src/botBatchIssuer.mjs` and `scripts/issue-bot-stamps.mjs`: idempotent batch issuer.
+- `src/botAnchorClient.mjs`: `submitGatedBotAnchor`. Keys stay in caller memory.
+- `worker.mjs`: gated Cloudflare Worker wrapping unmodified shared 1.3.0.
+
+## Tests
+
+```bash
+cd bot_registration
+npm install
+npm test
+```
+
+Tests use synthetic bots and ephemeral in-memory keys only.
+
+## Gate
+
+Registered bots open `/api/agentbv/bot/session`. The first WebSocket frame must be `bot_auth`. The Worker calls `verifyRegisteredBot` before any Thyreos node TCP connection.
+
+Human testers use `/api/thyreos/session`. Set `REQUIRE_HUMAN_CHECK` to `true` to require Cloudflare Turnstile on that route.
+
+See `docs/agent_bv_bot_registration.md`.
