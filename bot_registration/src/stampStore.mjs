@@ -6,11 +6,14 @@
 
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { bytesToHex, hexToBytes } from "../shared/thyreos-client/wallet.mjs";
+import { bytesToHex, hexToBytes, taggedSha3 } from "../shared/thyreos-client/wallet.mjs";
 import { assertVerifyOnly } from "./botIdentity.mjs";
 
 export const STAMP_STORE_VERSION = 1;
 export const KV_STORE_KEY = "agentbv-stamp-store";
+export const KV_LAYOUT_KEY = "layout:agentbv-stamp-kv";
+export const KV_LAYOUT_VERSION = 1;
+export const KV_LAYOUT_ID = "agentbv-stamp-kv/v1";
 export const KV_FP_PREFIX = "fp:";
 export const KV_BOT_PREFIX = "bot:";
 export const KV_ADDR_PREFIX = "addr:";
@@ -176,13 +179,14 @@ export function recordIsDenied(record) {
   return false;
 }
 
-function recordBotAddresses(record) {
+function recordBotAddresses(record, { strict = false } = {}) {
   const addresses = new Set();
   const add = (value) => {
     if (!value) return;
     try {
       addresses.add(normalizeAddressHex(value));
-    } catch {
+    } catch (err) {
+      if (strict) throw err;
       // Ignore malformed historical addresses; current lookup still uses valid ones.
     }
   };
@@ -196,6 +200,210 @@ function recordBotAddresses(record) {
   return addresses;
 }
 
+function currentBotAddress(record) {
+  if (record?.botAddress) return normalizeAddressHex(record.botAddress);
+  if (record?.identityPreimage?.botAddress) return normalizeAddressHex(record.identityPreimage.botAddress);
+  return null;
+}
+
+function layoutError(message, code = "bot_key_lookup_failed") {
+  return Object.assign(new Error(message), { code });
+}
+
+function sortedUnique(values) {
+  return [...new Set(values)].sort();
+}
+
+function layoutGeneration(records, addressIndex) {
+  const payload = JSON.stringify({
+    fingerprints: records.map((record) => record.fingerprintHash).sort(),
+    addresses: [...addressIndex.keys()].sort(),
+    records: records
+      .slice()
+      .sort((left, right) => left.fingerprintHash.localeCompare(right.fingerprintHash))
+      .map((record) => ({
+        fingerprintHash: record.fingerprintHash,
+        botId: record.botId ?? null,
+        botAddress: currentBotAddress(record),
+        history: Array.isArray(record.history) ? record.history : [],
+      })),
+  });
+  return bytesToHex(taggedSha3("abv/stamp-kv-layout/v1", new TextEncoder().encode(payload)));
+}
+
+function indexAddresses(records) {
+  const addressIndex = new Map();
+  for (const record of records) {
+    const fingerprintHash = normalizeFingerprintHex(record.fingerprintHash);
+    const botId = record.botId ?? record.identityPreimage?.profileId ?? null;
+    const current = currentBotAddress(record);
+    const addresses = recordBotAddresses(record, { strict: true });
+    if (current) addresses.add(current);
+    for (const address of addresses) {
+      const existing = addressIndex.get(address);
+      if (existing && (existing.fingerprintHash !== fingerprintHash || existing.botId !== botId)) {
+        throw layoutError(
+          "Two different bots share the same Thyreos address.",
+          "bot_address_conflict",
+        );
+      }
+      addressIndex.set(address, {
+        fingerprintHash,
+        botId,
+        addressRole: current === address ? "current" : "history",
+        record,
+      });
+    }
+  }
+  return addressIndex;
+}
+
+function kvEnvelope({ generation, kind, record, address = null, addressRole = null }) {
+  return {
+    version: KV_LAYOUT_VERSION,
+    layout: KV_LAYOUT_ID,
+    generation,
+    kind,
+    fingerprintHash: record.fingerprintHash,
+    botId: record.botId ?? null,
+    address,
+    addressRole,
+    record,
+  };
+}
+
+export function buildKvLayoutFromRecords(rawRecords) {
+  const records = (Array.isArray(rawRecords) ? rawRecords : []).map((record) => normalizeRecord(record));
+  const fingerprints = new Set();
+  const botIds = new Set();
+  for (const record of records) {
+    if (fingerprints.has(record.fingerprintHash)) {
+      throw layoutError("Duplicate fingerprint in stamp store.", "bot_address_conflict");
+    }
+    fingerprints.add(record.fingerprintHash);
+    if (record.botId) {
+      if (botIds.has(record.botId)) {
+        throw layoutError("Duplicate bot id in stamp store.", "bot_address_conflict");
+      }
+      botIds.add(record.botId);
+    }
+  }
+  const addressIndex = indexAddresses(records);
+  const generation = layoutGeneration(records, addressIndex);
+  const layout = {
+    version: KV_LAYOUT_VERSION,
+    layout: KV_LAYOUT_ID,
+    generation,
+    recordCount: records.length,
+    addressCount: addressIndex.size,
+    fingerprints: sortedUnique(records.map((record) => record.fingerprintHash)),
+    botIds: sortedUnique(records.map((record) => record.botId).filter(Boolean)),
+    addresses: sortedUnique([...addressIndex.keys()]),
+  };
+  const entries = [];
+  for (const record of records) {
+    const json = JSON.stringify(
+      kvEnvelope({ generation, kind: "record", record, address: currentBotAddress(record) }),
+    );
+    entries.push({ key: `${KV_FP_PREFIX}${record.fingerprintHash}`, value: json });
+    if (record.botId) entries.push({ key: `${KV_BOT_PREFIX}${record.botId}`, value: json });
+  }
+  for (const [address, info] of addressIndex.entries()) {
+    entries.push({
+      key: `${KV_ADDR_PREFIX}${address}`,
+      value: JSON.stringify(
+        kvEnvelope({
+          generation,
+          kind: "address",
+          record: info.record,
+          address,
+          addressRole: info.addressRole,
+        }),
+      ),
+    });
+  }
+  entries.push({ key: KV_LAYOUT_KEY, value: JSON.stringify(layout) });
+  return { layout, entries, records };
+}
+
+function parseLayoutMarker(raw) {
+  if (raw == null || raw === "") {
+    throw layoutError("Stamp KV layout marker is missing.");
+  }
+  let parsed;
+  try {
+    parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  } catch {
+    throw layoutError("Stamp KV layout marker is unreadable.");
+  }
+  assertVerifyOnly(parsed);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw layoutError("Stamp KV layout marker is invalid.");
+  }
+  if (parsed.version !== KV_LAYOUT_VERSION || parsed.layout !== KV_LAYOUT_ID) {
+    throw layoutError("Stamp KV layout version is unknown.");
+  }
+  if (typeof parsed.generation !== "string" || parsed.generation.length !== 64) {
+    throw layoutError("Stamp KV layout generation is missing.");
+  }
+  if (!Array.isArray(parsed.fingerprints) || !Array.isArray(parsed.addresses) || !Array.isArray(parsed.botIds)) {
+    throw layoutError("Stamp KV layout lists are missing.");
+  }
+  if (Number(parsed.recordCount) !== parsed.fingerprints.length) {
+    throw layoutError("Stamp KV layout record count is inconsistent.");
+  }
+  if (Number(parsed.addressCount) !== parsed.addresses.length) {
+    throw layoutError("Stamp KV layout address count is inconsistent.");
+  }
+  return parsed;
+}
+
+function parseKvEnvelope(raw, expected) {
+  if (raw == null || raw === "") return null;
+  let parsed;
+  try {
+    parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  } catch {
+    throw layoutError("Stamp KV entry is unreadable.");
+  }
+  assertVerifyOnly(parsed);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw layoutError("Stamp KV entry is invalid.");
+  }
+  if (parsed.version !== KV_LAYOUT_VERSION || parsed.layout !== KV_LAYOUT_ID) {
+    throw layoutError("Stamp KV entry layout version is unknown.");
+  }
+  if (parsed.generation !== expected.generation) {
+    throw layoutError("Stamp KV entry generation does not match the layout marker.");
+  }
+  const record = parsed.record && typeof parsed.record === "object" ? normalizeRecord(parsed.record) : null;
+  if (!record) throw layoutError("Stamp KV entry record is missing.");
+  if (parsed.fingerprintHash && normalizeFingerprintHex(parsed.fingerprintHash) !== record.fingerprintHash) {
+    throw layoutError("Stamp KV entry fingerprint does not match the record.");
+  }
+  if (expected.fingerprintHash && record.fingerprintHash !== expected.fingerprintHash) {
+    throw layoutError("Stamp KV entry does not match the fingerprint key.");
+  }
+  if (expected.botId && record.botId !== expected.botId) {
+    throw layoutError("Stamp KV entry does not match the bot key.");
+  }
+  if (expected.address) {
+    const address = normalizeAddressHex(expected.address);
+    if (!parsed.address || normalizeAddressHex(parsed.address) !== address) {
+      throw layoutError("Stamp KV address entry does not match the address key.");
+    }
+    if (!recordHasBotAddress(record, address)) {
+      throw layoutError("Stamp KV address entry record does not contain the keyed address.");
+    }
+    const current = currentBotAddress(record);
+    const role = current === address ? "current" : "history";
+    if (parsed.addressRole && parsed.addressRole !== role) {
+      throw layoutError("Stamp KV address entry role is inconsistent.");
+    }
+  }
+  return { envelope: parsed, record };
+}
+
 export function recordHasBotAddress(record, botAddressHex) {
   const address = normalizeAddressHex(botAddressHex);
   return recordBotAddresses(record).has(address);
@@ -206,6 +414,9 @@ export async function knownBotAddressInStore(store, botAddressHex) {
     throw Object.assign(new Error("Stamp store is missing."), { code: "stamp_store_unconfigured" });
   }
   const address = normalizeAddressHex(botAddressHex);
+  if (typeof store.lookupKnownBotAddress === "function") {
+    return store.lookupKnownBotAddress(address);
+  }
   let scanned = false;
   if (typeof store.listRecords === "function") {
     const records = await store.listRecords();
@@ -334,12 +545,12 @@ export function createSnapshotStampStore(recordsOrJson) {
   return wrapStore(createMemoryBackend(recordsOrJson ?? emptyState()));
 }
 
-async function readKvJson(kvNamespace, key) {
-  const raw = await kvNamespace.get(key);
-  if (raw == null || raw === "") return null;
-  const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-  assertVerifyOnly(parsed);
-  return parsed;
+async function kvGet(kvNamespace, key) {
+  try {
+    return await kvNamespace.get(key);
+  } catch (err) {
+    throw layoutError(err?.message || "Stamp KV read failed.");
+  }
 }
 
 export function createKvStampStore(kvNamespace) {
@@ -348,53 +559,107 @@ export function createKvStampStore(kvNamespace) {
       code: "bad_kv",
     });
   }
-  const backend = {
-    async read() {
-      const raw = await kvNamespace.get(KV_STORE_KEY);
-      return parseState(raw);
-    },
-    async write(state) {
-      assertVerifyOnly(state);
-      await kvNamespace.put(KV_STORE_KEY, JSON.stringify(state));
-    },
-  };
-  const snapshot = wrapStore(backend);
 
-  async function loadFromKey(key) {
-    const parsed = await readKvJson(kvNamespace, key);
-    if (!parsed) return null;
-    const record = parsed.record && parsed.bodyHex == null ? parsed.record : parsed;
-    if (!record || typeof record !== "object") return null;
-    const normalized = normalizeRecord(record);
-    return loadResult(normalized);
+  async function readLayout() {
+    return parseLayoutMarker(await kvGet(kvNamespace, KV_LAYOUT_KEY));
+  }
+
+  async function readEnvelope(key, expected) {
+    const layout = expected.layout || (await readLayout());
+    const parsed = parseKvEnvelope(await kvGet(kvNamespace, key), { ...expected, generation: layout.generation });
+    return parsed;
+  }
+
+  async function listRecordsFromLayout() {
+    const layout = await readLayout();
+    const records = [];
+    for (const fingerprintHash of layout.fingerprints) {
+      const key = normalizeFingerprintHex(fingerprintHash);
+      const loaded = await readEnvelope(`${KV_FP_PREFIX}${key}`, { layout, fingerprintHash: key });
+      if (!loaded) throw layoutError("Stamp KV layout lists a fingerprint with no record.");
+      records.push(clone(loaded.record));
+    }
+    return records;
   }
 
   return {
-    ...snapshot,
+    async lookupKnownBotAddress(botAddressHex) {
+      const address = normalizeAddressHex(botAddressHex);
+      const layout = await readLayout();
+      const listed = layout.addresses.includes(address);
+      const loaded = await readEnvelope(`${KV_ADDR_PREFIX}${address}`, { layout, address });
+      if (listed && !loaded) {
+        throw layoutError("Stamp KV layout lists an address with no addr entry.");
+      }
+      if (!listed && loaded) {
+        throw layoutError("Stamp KV addr entry is not listed in the layout marker.");
+      }
+      return Boolean(loaded);
+    },
     async loadStamp(fingerprintHex) {
       const key = normalizeFingerprintHex(fingerprintHex);
-      const direct = await loadFromKey(`${KV_FP_PREFIX}${key}`);
-      if (direct) return direct;
-      return snapshot.loadStamp(key);
+      const layout = await readLayout();
+      const loaded = await readEnvelope(`${KV_FP_PREFIX}${key}`, { layout, fingerprintHash: key });
+      if (!loaded) return null;
+      if (!layout.fingerprints.includes(key)) {
+        throw layoutError("Stamp KV fingerprint entry is not listed in the layout marker.");
+      }
+      return loadResult(loaded.record);
     },
     async loadStampByBotId(botId) {
-      const direct = await loadFromKey(`${KV_BOT_PREFIX}${botId}`);
-      if (direct) return direct;
-      return snapshot.loadStampByBotId(botId);
+      const layout = await readLayout();
+      const loaded = await readEnvelope(`${KV_BOT_PREFIX}${botId}`, { layout, botId });
+      if (!loaded) return null;
+      if (!layout.botIds.includes(botId)) {
+        throw layoutError("Stamp KV bot entry is not listed in the layout marker.");
+      }
+      return loadResult(loaded.record);
     },
     async loadStampByBotAddress(botAddressHex) {
       const address = normalizeAddressHex(botAddressHex);
-      const direct = await loadFromKey(`${KV_ADDR_PREFIX}${address}`);
-      if (direct) return direct;
-      return snapshot.loadStampByBotAddress(address);
+      const layout = await readLayout();
+      const loaded = await readEnvelope(`${KV_ADDR_PREFIX}${address}`, { layout, address });
+      if (!loaded) return null;
+      if (!layout.addresses.includes(address)) {
+        throw layoutError("Stamp KV addr entry is not listed in the layout marker.");
+      }
+      if (loaded.envelope.addressRole === "history" || currentBotAddress(loaded.record) !== address) {
+        return null;
+      }
+      return loadResult(loaded.record);
     },
     async putRecord(record) {
-      const stored = await snapshot.putRecord(record);
-      const json = JSON.stringify(stored);
-      await kvNamespace.put(`${KV_FP_PREFIX}${stored.fingerprintHash}`, json);
-      if (stored.botId) await kvNamespace.put(`${KV_BOT_PREFIX}${stored.botId}`, json);
-      if (stored.botAddress) await kvNamespace.put(`${KV_ADDR_PREFIX}${stored.botAddress}`, json);
-      return stored;
+      assertVerifyOnly(record);
+      const normalized = normalizeRecord(record);
+      let existing = [];
+      try {
+        existing = await listRecordsFromLayout();
+      } catch (err) {
+        if (err?.code !== "bot_key_lookup_failed") throw err;
+        existing = [];
+      }
+      const previous = existing.find((item) => item.fingerprintHash === normalized.fingerprintHash);
+      if (previous && (!normalized.history || normalized.history.length === 0) && previous.history) {
+        normalized.history = previous.history;
+      }
+      const next = existing.filter((item) => item.fingerprintHash !== normalized.fingerprintHash);
+      next.push(normalized);
+      const built = buildKvLayoutFromRecords(next);
+      for (const entry of built.entries) {
+        if (entry.key === KV_LAYOUT_KEY) continue;
+        await kvNamespace.put(entry.key, entry.value);
+      }
+      await kvNamespace.put(KV_LAYOUT_KEY, JSON.stringify(built.layout));
+      return clone(normalized);
+    },
+    async listRecords() {
+      return listRecordsFromLayout();
+    },
+    async snapshot() {
+      const records = await listRecordsFromLayout();
+      const state = emptyState();
+      for (const record of records) state.records[record.fingerprintHash] = record;
+      return state;
     },
   };
 }

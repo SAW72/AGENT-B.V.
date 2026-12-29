@@ -75,11 +75,26 @@ function jsonApi(status, body) {
   );
 }
 
-function decodeSocketMessage(data) {
+function decodeUtf8Bytes(bytes) {
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+async function decodeSocketMessage(data) {
   if (typeof data === "string") return data;
-  if (data instanceof ArrayBuffer) return new TextDecoder().decode(data);
-  if (ArrayBuffer.isView(data)) return new TextDecoder().decode(data);
-  return String(data ?? "");
+  if (data instanceof ArrayBuffer) return decodeUtf8Bytes(data);
+  if (ArrayBuffer.isView(data)) return decodeUtf8Bytes(data);
+  if (typeof Blob !== "undefined" && data instanceof Blob) {
+    return decodeUtf8Bytes(await data.arrayBuffer());
+  }
+  throw Object.assign(new Error("Session message encoding is not supported."), { code: "bad_request" });
+}
+
+function canonicalizeSubmitObject(parsed) {
+  const canonical = { ...parsed };
+  if (Object.prototype.hasOwnProperty.call(canonical, "publicKey")) {
+    canonical.publicKey = normalizeHex(canonical.publicKey);
+  }
+  return canonical;
 }
 
 function isBotSessionUpgrade(request) {
@@ -122,13 +137,21 @@ function claimsSubmitFrame(parsed) {
 }
 
 export async function inspectHumanSessionSubmit(data, env = {}) {
-  let parsed;
-  try {
-    parsed = JSON.parse(decodeSocketMessage(data));
-  } catch {
-    return { forward: true };
+  let parsed = data;
+  if (typeof data === "string" || data instanceof ArrayBuffer || ArrayBuffer.isView(data) || (typeof Blob !== "undefined" && data instanceof Blob)) {
+    try {
+      parsed = JSON.parse(await decodeSocketMessage(data));
+    } catch {
+      return {
+        forward: false,
+        code: "bad_request",
+        error: "Session submit must be JSON.",
+      };
+    }
   }
-  if (!claimsSubmitFrame(parsed)) return { forward: true };
+  if (!claimsSubmitFrame(parsed)) {
+    return { forward: true, parsed, canonical: parsed && typeof parsed === "object" ? JSON.stringify(parsed) : null };
+  }
   const publicKey = normalizeHex(parsed.publicKey);
   if (!isHex(publicKey, 5184)) {
     return {
@@ -137,7 +160,9 @@ export async function inspectHumanSessionSubmit(data, env = {}) {
       error: "Submit publicKey could not be determined.",
     };
   }
-  if (!enforceHumanBotKeyCheck(env)) return { forward: true };
+  const canonicalObject = canonicalizeSubmitObject(parsed);
+  const canonical = JSON.stringify(canonicalObject);
+  if (!enforceHumanBotKeyCheck(env)) return { forward: true, parsed: canonicalObject, canonical, publicKey };
   try {
     const store = await resolveGateStore(env);
     if (!store) {
@@ -156,7 +181,7 @@ export async function inspectHumanSessionSubmit(data, env = {}) {
         error: "Known bot keys cannot use the human session route.",
       };
     }
-    return { forward: true };
+    return { forward: true, parsed: canonicalObject, canonical, publicKey };
   } catch (err) {
     return {
       forward: false,
@@ -170,21 +195,27 @@ function wrapHumanSessionSocket(server, env) {
   const listeners = { message: [], close: [], error: [] };
   let refused = false;
   let closed = false;
+  let chain = Promise.resolve();
 
   function notify(type, event) {
     for (const fn of listeners[type] || []) fn(event);
+  }
+
+  function enqueue(task) {
+    chain = chain.then(task, task);
+    return chain;
   }
 
   return {
     accept() {
       server.accept();
       server.addEventListener("message", (event) => {
-        void (async () => {
+        enqueue(async () => {
           if (refused || closed) return;
           const decision = await inspectHumanSessionSubmit(event.data, env);
           if (refused || closed) return;
           if (decision.forward) {
-            notify("message", event);
+            notify("message", { data: decision.canonical ?? event.data });
             return;
           }
           refused = true;
@@ -203,7 +234,7 @@ function wrapHumanSessionSocket(server, env) {
           }
           closed = true;
           notify("close", {});
-        })();
+        });
       });
       server.addEventListener("close", () => {
         closed = true;
@@ -328,7 +359,7 @@ function attachInbox(ws) {
       const data = await nextMessage();
       let parsed;
       try {
-        parsed = JSON.parse(decodeSocketMessage(data));
+        parsed = JSON.parse(await decodeSocketMessage(data));
       } catch {
         throw new Error("Session submit must be JSON.");
       }
@@ -469,7 +500,7 @@ export class AgentBvGatedSession extends DurableObject {
       ]);
       let first;
       try {
-        first = JSON.parse(decodeSocketMessage(firstRaw));
+        first = JSON.parse(await decodeSocketMessage(firstRaw));
       } catch {
         sendResultAndClose(ws, { ok: false, code: "bad_bot_proof", error: "First frame must be JSON bot_auth." });
         return;

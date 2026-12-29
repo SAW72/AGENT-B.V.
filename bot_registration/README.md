@@ -10,6 +10,7 @@ This folder has zero dependency on `apps/thyreos-test-app/`.
 - `src/stampCodec.mjs`: stamp v1 encoder and decoder. Byte layout matches `cross_chain/stamp_v1.py`.
 - `src/botIdentity.mjs`: identity fingerprint.
 - `src/stampStore.mjs`: atomic file store, snapshot store, and KV adapter. Verify-only.
+- `src/stampKvSync.mjs` and `scripts/sync-stamp-store-kv.mjs`: export the file store to the Worker KV layout. The CLI writes a bulk JSON file and does not contact Cloudflare.
 - `src/replayStore.mjs`: single-use proof replay store.
 - `src/botGate.mjs`: `verifyRegisteredBot`.
 - `src/botBatchIssuer.mjs` and `scripts/issue-bot-stamps.mjs`: idempotent batch issuer. Denied bots stay denied. Reinstatement requires `--reinstate <profileId> --operator-confirm reinstating-<profileId>`.
@@ -30,7 +31,9 @@ Tests use synthetic bots and ephemeral in-memory keys only.
 
 Registered bots open `/api/agentbv/bot/session`. The first WebSocket frame must be `bot_auth`. The Worker calls `verifyRegisteredBot` before any Thyreos node TCP connection.
 
-Human testers use `/api/thyreos/session`. Set `REQUIRE_HUMAN_CHECK` to `true` to require Cloudflare Turnstile on that route. The Worker refuses a submit whose authenticated `publicKey` is a known bot key, including denied, expired, and historical bot keys. The check applies when `ENFORCE_BOT_GATE` is true and whenever a stamp store is configured. A missing store or lookup error fails closed.
+Human testers use `/api/thyreos/session`. Set `REQUIRE_HUMAN_CHECK` to `true` to require Cloudflare Turnstile on that route. The Worker refuses a submit whose authenticated `publicKey` is a known bot key, including denied, expired, and historical bot keys. The wrapper checks that key, then forwards canonical JSON so AUTH and SUBMIT use the same normalized `publicKey`. Session messages are processed serially. The check applies when `ENFORCE_BOT_GATE` is true and whenever a stamp store is configured. A missing store or lookup error fails closed.
+
+Deployed Workers read `AGENTBV_STAMP_STORE` using layout marker `layout:agentbv-stamp-kv` plus `fp:`, `bot:`, and `addr:` keys. Sync with `node scripts/sync-stamp-store-kv.mjs --store <file> --out <bulk.json>`. Human lookup reads the marker and one `addr:` key. A missing or inconsistent layout fails closed. `AGENTBV_STAMP_STORE_JSON` remains a full snapshot object for small rosters.
 
 Denied bots stay denied on issuer rerun, `--renew`, the renewal window, and expiry. Use `--reinstate <profileId> --operator-confirm reinstating-<profileId>` to issue a new `denied = 0` stamp.
 

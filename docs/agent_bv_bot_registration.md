@@ -28,6 +28,8 @@ Human testers never obtain registered-bot status.
 
 The lookup uses the `publicKey` that actually authenticated on that session: the key in the submit frame used for AUTH and SUBMIT. Other claimed identities are ignored.
 
+The Worker wrapper decodes the client frame as UTF-8 JSON, including string, `ArrayBuffer`, typed-array, and `Blob` messages. Invalid UTF-8 is refused. JSON.parse keeps the last value when a key is repeated, including escaped names such as `public\u004bey`. The wrapper then forwards a canonical JSON serialization of that parsed object, with `publicKey` normalized to lowercase hex and no `0x` prefix. Shared 1.3.0 AUTH and SUBMIT therefore use the same key that was checked. Messages on one session are processed serially so a later frame cannot overtake an earlier lookup.
+
 A key is known when its Thyreos address appears in any stored record for that bot, including denied, expired, revoked, and historical records. History entries keep `botAddress` so a replaced key stays known.
 
 The check applies when `ENFORCE_BOT_GATE` is true (the default) and whenever a stamp store is configured. If the store is missing, the lookup errors, or a record is unreadable, the Worker fails closed: it refuses the submit with `stamp_store_unconfigured` or `bot_key_lookup_failed` and does not forward AUTH or SUBMIT. A submit frame whose `publicKey` cannot be determined is refused with `bad_request`. A known bot key is refused with `known_bot_key`.
@@ -46,8 +48,27 @@ These paths still exist:
 
 A deployed Worker reaches the durable stamp store in one of two ways:
 
-- Cloudflare KV binding `AGENTBV_STAMP_STORE`, synced from the batch issuer's atomic JSON store with `wrangler kv bulk put` or the Cloudflare API under `fp:`, `bot:`, and `addr:` keys. The Worker is verify-only and stores no secrets.
-- `AGENTBV_STAMP_STORE_JSON` static snapshot for small rosters such as 65 bots.
+- Cloudflare KV binding `AGENTBV_STAMP_STORE`, synced from the batch issuer's atomic JSON store. The Worker is verify-only and stores no secrets.
+- `AGENTBV_STAMP_STORE_JSON` static snapshot for small rosters such as 65 bots. That snapshot is the full `{ version, records }` JSON object, not the KV key layout. Snapshot lookup scans stored records, including history.
+
+### KV layout
+
+`node bot_registration/scripts/sync-stamp-store-kv.mjs --store <file> --out <bulk.json>` reads the durable file store and writes a `wrangler kv bulk put` JSON array. The command does not deploy, does not run wrangler, and does not contact Cloudflare. An operator may later upload that file. The same layout is written by `createKvStampStore.putRecord`.
+
+Keys:
+
+- `layout:agentbv-stamp-kv`: versioned marker. Fields are `version` (`1`), `layout` (`agentbv-stamp-kv/v1`), `generation`, `recordCount`, `addressCount`, `fingerprints`, `botIds`, and `addresses`. The marker is written last.
+- `fp:<fingerprint>`: current stamp record for that fingerprint.
+- `bot:<botId>`: current stamp record for that bot id.
+- `addr:<normalized 64-hex address>`: one entry for every current bot address and every historical `botAddress` in that bot's history.
+
+Each `fp:`, `bot:`, and `addr:` value is a JSON envelope with `version`, `layout`, `generation`, `fingerprintHash`, `botId`, and the full `record`. An `addr:` envelope also stores `address` and `addressRole` (`current` or `history`). The Worker rejects an entry whose generation, key, or embedded address does not match.
+
+Human-route lookup reads the layout marker and the single `addr:<address>` key. It does not call KV `list()` and does not read a whole-store blob. A missing marker, unknown version, count mismatch, missing listed key, unlisted extra key, or address mismatch fails closed with `bot_key_lookup_failed`. An absent marker is not treated as an empty store. A valid empty roster still has a marker with `recordCount` 0.
+
+Cloudflare KV is eventually consistent. A bulk put is not atomic, and a Worker PoP may briefly see a new marker without every `addr:` key, or the reverse. The Worker fails closed on that inconsistency rather than treating a missing address as a human. After upload, wait for KV propagation before serving traffic. Two different bots that share one address cause sync to refuse.
+
+`/api/agentbv/bot/session` and `POST /api/agentbv/gate/verify` use the same KV layout. `loadStampByBotAddress` returns a record only for a current `addr:` entry. Historical addresses stay known on the human route and do not authenticate as the current bot key.
 
 `AgentBvReplayGuard` Durable Object provides global single-use `(botAddressHex, proofNonce)` consumption with TTL at least `2 * proofSkewSeconds` across PoPs. Unit tests fall back to an in-memory replay store when the Durable Object binding is absent.
 
