@@ -1,0 +1,17 @@
+{
+  "name": "thyreos-rewards",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Thyreos testnet rewards payout service (Cloudflare Worker + Durable Object, testnet-only).",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.5.1",
+    "@noble/post-quantum": "0.8.1"
+  }
+}

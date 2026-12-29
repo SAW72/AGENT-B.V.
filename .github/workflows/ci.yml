@@ -238,3 +238,22 @@ jobs:
         run: node scripts/guard-domain-dashes.mjs
       - name: Reject unexpected escrow addresses in the built bundle
         run: node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/guard-escrow-addresses.mjs dist
+
+  thyreos-rewards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: services/thyreos-rewards/package-lock.json
+      - name: Install Thyreos rewards deps
+        working-directory: services/thyreos-rewards
+        run: npm ci
+      - name: Thyreos rewards tests (offline mocks, no network, no deploy)
+        working-directory: services/thyreos-rewards
+        run: npm test

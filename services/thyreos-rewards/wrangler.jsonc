@@ -1,0 +1,38 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "thyreos-testnet-rewards",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-11-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "REWARDS_LEDGER",
+        "class_name": "RewardsLedgerDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RewardsLedgerDO"]
+    }
+  ],
+  "vars": {
+    "THYREOS_NETWORK_ID": "19741",
+    "THYREOS_CHAIN_ID": "c3ff89762ecd12ba98d671d70ba0972139f4d56d1d2de29e43618d6b6689aee6",
+    "LIVE_PAYOUT_ENABLED": "false"
+  }
+  // Optional non-secret vars (can also be set via POST /v1/admin/season):
+  //   THYREOS_POOL_RESERVE_ADDRESS (64-hex Thyreos testnet reserve wallet address)
+  //   THYREOS_POOL_PAYOUT_ADDRESS  (64-hex Thyreos testnet payout hot wallet address)
+  // Secrets to configure via wrangler secret put (never commit values):
+  //   REWARDS_APP_SECRET_AGENT_BV
+  //   REWARDS_APP_SECRET_POS
+  //   REWARDS_APP_SECRET_MIGRATION
+  //   REWARDS_OPERATOR_CREDENTIALS (JSON object mapping each operator id to its own secret; under 5 KB)
+  //   THYREOS_PAYOUT_SIGNER_SEED_HEX (32-byte seed, 64 hex chars; keypair is derived with ml_dsa87.keygen)
+  //   THYREOS_PAYOUT_EXPECTED_ADDRESS (optional 64-hex pin; startup fails if the derived address differs)
+  // Do not store expanded ML-DSA-87 public or secret keys as Worker secrets. Those hex values
+  // are 5184 and 9792 characters, above the 5 KB Worker secret limit.
+  // Do not auto-deploy. Testnet only.
+}

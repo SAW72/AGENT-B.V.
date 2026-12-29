@@ -1,0 +1,87 @@
+# Thyreos Testnet Rewards Payout Service
+
+Testnet only. These tokens have no monetary value. No conversion to a future mainnet token is promised.
+
+Implements sections 1 to 6 of `/workspace/plans/thyreos-testnet-rewards-plan.md` and the HTTP/JSON API contract in `/workspace/plans/thyreos-rewards-api.md`.
+
+Pinned network (fail closed on any mismatch):
+- Network id: `19741`
+- Chain id: `c3ff89762ecd12ba98d671d70ba0972139f4d56d1d2de29e43618d6b6689aee6`
+- Read endpoint allowlist: `https://testnet.thyreos.dev` only
+- TCP payout line endpoint allowlist: `5.222.133.241:19741` only (used only when `LIVE_PAYOUT_ENABLED="true"`)
+
+## Architecture
+
+- **Cloudflare Worker + Durable Object** (`worker.mjs`, `wrangler.jsonc`): single-writer `RewardsLedgerDO` serializes all reservations, limit checks, nonces, and payout state transitions, with a 10-minute `alarm()` for verification, expiration sweeps, live pool refresh, and batched payouts.
+- **On-chain pool solvency** (`src/ledger.mjs`, `src/chainClient.mjs`): reserve and payout wallet balances are read live from `GET https://testnet.thyreos.dev/v1/balance/{address}` before opening a season, before every reservation, before appeal re-reservation, and before every payout batch. Operator-typed balances are not accepted. In-flight `paying` batches are checked against `/v1/tx/{tx}` during refresh so tokens already debited on chain are neither double-counted nor under-counted, while uncertain reads stay conservative.
+- **70/30 season split and 20% low-pool alert**: 70% of season funding is reserved for Agent BV and agent-driven/milestone rewards (`priority70`), and 30% for other manual/bonus rewards (`other30`). `lowPoolAlert: true` triggers whenever available unreserved funds drop below 20% of `seasonFunding`.
+- **Testnet TCP line broadcaster** (`src/broadcaster.mjs`, `src/signer.mjs`): speaks the pinned Thyreos testnet line protocol on a single TCP connection via `cloudflare:sockets` (`CHAIN` -> `CHALLENGE` -> ML-DSA-87 `AUTH` with context `l1f/p2p/v1` -> `SUBMIT <to> <amount> <nonce> <transferSig> <publicKey> <sessionId> <token>` -> `OK <tx>`), checks that the returned tx id matches the locally computed `l1f/tx-id/v1` hash, enforces bounded timeouts, and closes the socket in `finally`. Transfer signing (`l1f/tx/v1` over the 120-byte payload, 1:1 whole-integer u128 token units) is verified against live testnet tx `ebe8b063ad1cd728fa6d2ce56cce83de01e465fe2de0977a4b5294fbc43e7b35`.
+- **Offline tests**: `npm test` runs `node --test test/*.test.mjs` completely offline using throwaway generated ML-DSA-87 keys, a fake TCP line server, and a mock chain client.
+
+## Safety defaults (all active out of the box)
+
+1. **Paused by default**: starts with `paused: true` and `season.status: "closed"`.
+2. **POS and migration disabled by default**: `pos` and `migration` stay disabled until an operator records verification that those apps produce Thyreos testnet transactions and enables them via `POST /v1/admin/apps`.
+3. **Live payout broadcast disabled by default**: `LIVE_PAYOUT_ENABLED` defaults to `"false"` in `wrangler.jsonc`. `createTcpLineBroadcaster` refuses to open any TCP socket or broadcast until an operator explicitly sets `LIVE_PAYOUT_ENABLED="true"`.
+4. **No keys in repo**: signer keys and HMAC secrets are injected via Cloudflare Worker secrets (`wrangler secret put`) and never logged.
+
+## Value-at-Risk List
+
+Every on-chain outflow path triggered by this service, who can trigger it, and its enforced limit:
+
+| Outflow path | Who can trigger it | Hard limits and gates |
+| --- | --- | --- |
+| Routine usage rewards (A1, A2, P1, P2, M1, M2) | Authenticated app server (`agent-bv`, `pos`, or `migration`) with a valid builder session, pre-registered before broadcast, verified on `testnet.thyreos.dev` as `NODE-CLAIMED FINAL`, paid automatically in 10-minute batches when `LIVE_PAYOUT_ENABLED="true"` | Per-rule caps (A1/P1/M1 once; A2 3/24h; P2 4/24h; M2 2/24h); 15,000 test tokens per builder per rolling 24h across all apps; 300,000 per builder per season; global 2,000,000 per rolling 24h; 70/30 season bucket split; live on-chain `/v1/balance` solvency check; POS and migration disabled until operator-verified |
+| Cross-app bonus (B5: 5,000) | Triggered automatically by the service when a builder registers the first qualifying action completing all 3 apps | Once per builder; requires all 3 apps enabled and first actions verified; counted in `other30` bucket, 300,000 season cap, 2,000,000 global 24h cap, and live on-chain pool solvency |
+| Building milestones (B1: 10,000, B2: 10,000, B3: 20,000) | App server requests milestone with registered agent; enters `review` only after 100 confirmations + verified agent and milestone evidence; **cannot pay without human operator approval** via `POST /v1/admin/reviews/{rewardId}` | At most one of B1/B2/B3 per project; 2 projects per builder per rolling 7d; 24-hour mandatory review hold; reviewer cannot be builder; trusted Agent BV attestation + denylist re-checked immediately before payment; `priority70` bucket, 300,000 season cap, global 24h cap, and live on-chain pool solvency |
+| Independent reuse milestone (B4: 50,000) | App server (`agent-bv`) requests B4 with registered agent; requires 100 confirmations + 2 other independent builders' verified reuse anchors + **human operator approval** | Once per project; 1 per builder per rolling 30d; 24-hour mandatory review hold; reviewer cannot be builder; trusted Agent BV attestation + denylist re-checked immediately before payment; `priority70` bucket, 300,000 season cap, global 24h cap, and live on-chain pool solvency |
+| Appeal restoration | Builder submits 1 appeal via `POST /v1/actions/{actionId}/appeal`; **only operator** can uphold via `POST /v1/admin/reviews/{rewardId}` | At most 1 appeal per reward; paid rewards are never clawed back; if funds were released, restoration requires atomic re-reservation against live on-chain `/v1/balance` and season bucket caps |
+
+**Non-outflow accounting check (not triggered by this service):**
+- **Operator reserve withdrawal check** (`POST /v1/admin/pool/withdrawal-check`): this service never holds the reserve wallet key and cannot move reserve tokens on chain. Operators may withdraw surplus tokens from the pool only while the service is paused. Before an operator withdraws surplus tokens from the reserve wallet out-of-band, this endpoint refreshes live on-chain balances and reports `allowed`, `maxSafeWithdrawal`, `servicePaused`, and `withdrawOnlyWhilePaused` so the operator does not drop total pool funds below `effectiveOutstanding`.
+
+## Pool Funding Needs and Operator Funding Steps
+
+Nothing is funded by this repository. Do not add minting; fund strictly from an existing Thyreos testnet token allocation.
+
+### Funding needs (PROPOSAL, test-only)
+- **Illustrative season budget**: `10,000,000` Thyreos test tokens (70% / `7,000,000` reserved for Agent BV and agent-driven/milestone rewards; 30% / `3,000,000` for other rewards).
+- **Scale check**: 100 builders earning the first manual reward in all 3 apps uses `450,000` test tokens.
+- **Open only with what is funded on chain**: `POST /v1/admin/season` reads live on-chain `/v1/balance` for both wallets and refuses to open a season if total on-chain balance is zero.
+- **Split storage**: keep ~80% to 90% in an operator-controlled Thyreos testnet reserve wallet and ~10% to 20% in the service's dedicated testnet payout hot wallet.
+- **Low-pool alert**: `GET /v1/admin/status` and `tick()` raise `lowPoolAlert: true` when available unreserved funds fall below 20% of `seasonFunding`.
+
+### How an operator funds the pool (do not run until approved for deploy)
+1. Provision two dedicated Thyreos testnet ML-DSA-87 wallets (no mainnet use, no shared keys): an **operator reserve wallet** and a **service payout wallet**.
+2. Fund the operator reserve wallet from an existing Thyreos testnet allocation (for example via the operator-approved builder grant route) and confirm on `GET https://testnet.thyreos.dev/v1/balance/{reserveAddress}`.
+3. Transfer an initial hot tranche from the reserve wallet to the service payout wallet and confirm `NODE-CLAIMED FINAL` on `https://testnet.thyreos.dev`.
+4. Store the 32-byte payout signer seed as `THYREOS_PAYOUT_SIGNER_SEED_HEX` and the HMAC secrets via `wrangler secret put` (never committed or logged). Optionally pin `THYREOS_PAYOUT_EXPECTED_ADDRESS`. Do not store expanded ML-DSA-87 key hex: the public key is 5184 characters and the secret key is 9792 characters, above the 5 KB Worker secret limit. Keep `LIVE_PAYOUT_ENABLED="false"` until ready to enable live TCP broadcasts.
+5. Call `POST /v1/admin/season` with `reserveAddress`, `payoutWalletAddress`, `maxFeePerPayout` (`"0"` currently observed), and `status: "open"`. The service reads both balances live from `https://testnet.thyreos.dev/v1/balance` and sets `seasonFunding` from that verified on-chain total.
+6. Call `POST /v1/admin/pause` with `{"paused": false, "reason": "season_01_open"}` when ready to accept pre-registrations.
+7. When `hotWalletNeedsTopUp` or `lowPoolAlert` triggers, transfer another tranche on chain; the next live balance refresh automatically reflects it. Withdraw surplus tokens from the reserve wallet only while the service is paused. Before withdrawing, call `POST /v1/admin/pool/withdrawal-check` to confirm `maxSafeWithdrawal` and that the service is paused.
+
+## Running tests offline
+
+```bash
+cd services/thyreos-rewards
+npm install
+npm test
+```
+
+## Operator credentials
+
+Configure `REWARDS_OPERATOR_CREDENTIALS` as a Worker secret containing a JSON object that maps each operator id to its own secret, for example `{"reviewer-alice":"<secret>"}`. The whole secret must stay under 5 KB. A request is accepted only when `X-Rewards-Operator` names a configured operator and the HMAC was made with that operator's secret. The old shared `REWARDS_OPERATOR_SECRET` is not used, so one shared secret cannot choose an arbitrary operator id.
+
+Builder session tokens are stored under SHA-256 hashes. Every request hashes the presented token before lookup; presenting a stored hash does not authenticate a session or scope an idempotent replay. The session token returned by session completion is sealed in the idempotency record with a key derived from that app's HMAC secret, so a storage export does not contain the live token, while an idempotent replay can still return the original token.
+
+## Known testnet limit: plaintext TCP
+
+The payout broadcaster opens a plaintext TCP connection (`secureTransport: "off"`) to `5.222.133.241:19741`. The peer is not authenticated beyond echoing the pinned chain id. A network attacker could observe or alter plaintext replies. The transfer itself is ML-DSA-87 signed, so the recipient and amount cannot be changed without a new signature. This is a known testnet limit. Keep `LIVE_PAYOUT_ENABLED="false"` until that path is accepted or protected.
+
+## Stalled payout recovery
+
+`POST /v1/admin/batches/{batchId}/recover` with `{ "mode": "rebroadcast" | "release", "reason": "..." }` is an operator route. `rebroadcast` resubmits the same signed transaction while it can still land. `release` is allowed only when the chain shows that nonce was consumed by a different transaction and the original payout transaction is not included. Otherwise the batch stays in `paying`. An upheld appeal is refused while an earlier payout transaction could still land.
+
+## Known limit: failed on-chain payouts
+
+If the node reports a payout transaction as included and failed, the batch is marked `failed` and its rewards are held with reason `payout_tx_failed`. These failed on-chain payouts cannot currently be repaid automatically or through the service. Batch recovery only handles batches in `paying`, an appeal on such a reward cannot be upheld, and holding it again does not create a new payout. This is intentional for now, to avoid paying twice while it is uncertain whether the earlier transaction could still land. Any future repayment path requires a separate decision.
