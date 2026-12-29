@@ -78,14 +78,14 @@ function createMockChain() {
     async getTransaction(tx) {
       if (unavailable) throw new Error("chain down");
       const found = txs.get(tx);
-      if (!found) return { tx, included: false, finality: "pending", confirmations: 0 };
-      return { tx, ...found };
+      if (!found) return { tx, included: false, includedExplicit: true, finality: "pending", confirmations: 0 };
+      return { tx, includedExplicit: typeof found.included === "boolean", ...found };
     },
     async getFinality(tx) {
       if (unavailable) throw new Error("chain down");
       const found = txs.get(tx);
-      if (!found || !found.included) return { tx, included: false, confirmations: 0, label: "pending" };
-      return { tx, included: true, confirmations: found.confirmations ?? 1, label: found.finality || "NODE-CLAIMED FINAL" };
+      if (!found || !found.included) return { tx, included: false, includedExplicit: true, confirmations: 0, label: "pending" };
+      return { tx, included: true, includedExplicit: true, confirmations: found.confirmations ?? 1, label: found.finality || "NODE-CLAIMED FINAL" };
     },
   };
 }
@@ -1781,4 +1781,201 @@ test("upheld appeal cannot pay again while an earlier payout tx could still land
     body: { decision: "uphold_appeal" },
   });
   assert.equal(uphold.status, 409, JSON.stringify(uphold.body));
+});
+
+test("stalled payout classification reads nonce before tx and requires explicit absence", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-race");
+  h.setFailNextBroadcastUncertain(true);
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  assert.equal(batch.signerAddress, h.signer.address);
+
+  const order = [];
+  const origNonce = h.chain.getNonce.bind(h.chain);
+  const origTx = h.chain.getTransaction.bind(h.chain);
+  h.chain.getNonce = async (addr) => {
+    order.push("nonce");
+    const info = await origNonce(addr);
+    // Payout lands after the nonce read and before the transaction read.
+    h.chain.putTx(batch.tx, {
+      included: true,
+      failed: false,
+      finality: "NODE-CLAIMED FINAL",
+      confirmations: 4,
+    });
+    h.chain.setNonce(h.signer.address, batch.nonce + 1);
+    return info;
+  };
+  h.chain.getTransaction = async (tx) => {
+    order.push("tx");
+    return origTx(tx);
+  };
+  const release = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/batches/${batch.batchId}/recover`,
+    body: { mode: "release", reason: "race" },
+  });
+  assert.deepEqual(order.slice(0, 2), ["nonce", "tx"]);
+  assert.equal(release.status, 409, JSON.stringify(release.body));
+  const after = await h.service._loadState();
+  assert.equal(after.payoutBatches[batch.batchId].status, "paying");
+  assert.equal(after.rewards[routine.rewardId].status, "paying");
+
+  h.chain.getNonce = origNonce;
+  h.chain.putTx(batch.tx, { included: false, finality: "pending", confirmations: 0 });
+  h.chain.getTransaction = async (tx) => {
+    const info = await origTx(tx);
+    const copy = { ...info, included: false };
+    delete copy.includedExplicit;
+    return copy;
+  };
+  h.chain.setNonce(h.signer.address, batch.nonce + 1);
+  const missing = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/batches/${batch.batchId}/recover`,
+    body: { mode: "release", reason: "missing included" },
+  });
+  assert.equal(missing.status, 409, JSON.stringify(missing.body));
+
+  h.chain.getTransaction = origTx;
+  const stored = await h.service._loadState();
+  stored.payoutBatches[batch.batchId].signerAddress = "11".repeat(32);
+  await h.service._saveState(stored);
+  const mismatch = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/batches/${batch.batchId}/recover`,
+    body: { mode: "release", reason: "signer changed" },
+  });
+  assert.equal(mismatch.status, 409, JSON.stringify(mismatch.body));
+});
+
+test("rebroadcast refuses pause, denylist, exclusion, and bad attestation", async () => {
+  async function stalled() {
+    const h = createHarness();
+    await h.openFundedSeason("500000", "500000");
+    return h;
+  }
+
+  {
+    const h = await stalled();
+    await approvedRoutine(h, "proj-rebroadcast-pause");
+    h.setFailNextBroadcastUncertain(true);
+    await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+    const batch = Object.values((await h.service._loadState()).payoutBatches).find((b) => b.status === "paying");
+    await h.callAdmin({ method: "POST", path: "/v1/admin/pause", body: { paused: true, reason: "hold" } });
+    const before = h.broadcasts.length;
+    const res = await h.callAdmin({
+      method: "POST",
+      path: `/v1/admin/batches/${batch.batchId}/recover`,
+      body: { mode: "rebroadcast", reason: "paused" },
+    });
+    assert.equal(res.status, 503, JSON.stringify(res.body));
+    assert.equal(h.broadcasts.length, before);
+  }
+
+  {
+    const h = await stalled();
+    const routine = await approvedRoutine(h, "proj-rebroadcast-deny");
+    h.setFailNextBroadcastUncertain(true);
+    await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+    const state = await h.service._loadState();
+    const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+    const action = state.actions[routine.reg.body.actionId];
+    await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/attestations",
+      body: { denylistTarget: action.builderId, denied: true },
+    });
+    const before = h.broadcasts.length;
+    const res = await h.callAdmin({
+      method: "POST",
+      path: `/v1/admin/batches/${batch.batchId}/recover`,
+      body: { mode: "rebroadcast", reason: "denylisted" },
+    });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+    assert.equal(h.broadcasts.length, before);
+  }
+});
+
+test("operator credential config rejects duplicates, app-secret reuse, and short secrets", async () => {
+  const { parseOperatorCredentials } = await import("../src/auth.mjs");
+  const a = "a".repeat(32);
+  const b = "b".repeat(32);
+  const app = "c".repeat(32);
+  assert.deepEqual(parseOperatorCredentials(JSON.stringify({ alice: a, bob: b }), { "agent-bv": app }), {
+    alice: a,
+    bob: b,
+  });
+  assert.deepEqual(parseOperatorCredentials(JSON.stringify({ alice: a, bob: a })), {});
+  assert.deepEqual(parseOperatorCredentials(JSON.stringify({ alice: app }), { "agent-bv": app }), {});
+  assert.deepEqual(parseOperatorCredentials(JSON.stringify({ alice: "short" })), {});
+  assert.deepEqual(parseOperatorCredentials("{not json"), {});
+});
+
+test("rebroadcast refuses an excluded builder and a denied milestone attestation", async () => {
+  {
+    const h = createHarness();
+    await h.openFundedSeason("80000", "20000");
+    const routine = await approvedRoutine(h, "proj-rebroadcast-excluded");
+    h.setFailNextBroadcastUncertain(true);
+    await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+    const state = await h.service._loadState();
+    const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+    const builderId = state.actions[routine.reg.body.actionId].builderId;
+    const excluded = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/builders",
+      body: { builderId, payoutWallet: routine.payout.address, excluded: true },
+    });
+    assert.equal(excluded.status, 200, JSON.stringify(excluded.body));
+    const before = h.broadcasts.length;
+    const res = await h.callAdmin({
+      method: "POST",
+      path: `/v1/admin/batches/${batch.batchId}/recover`,
+      body: { mode: "rebroadcast", reason: "excluded" },
+    });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+    assert.equal(h.broadcasts.length, before);
+  }
+
+  {
+    const h = createHarness();
+    await h.openFundedSeason("500000", "500000");
+    const m = await milestoneInReview(h, "proj-rebroadcast-att");
+    const approved = await h.callAdmin({
+      operatorId: "reviewer-alice",
+      method: "POST",
+      path: `/v1/admin/reviews/${m.b3Id}`,
+      body: { decision: "approve", operatorAttestationOverride: true, reason: "missing attestation" },
+    });
+    assert.equal(approved.status, 200, JSON.stringify(approved.body));
+    h.setFailNextBroadcastUncertain(true);
+    await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+    const state = await h.service._loadState();
+    const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying" && b.rewardIds.includes(m.b3Id));
+    assert.ok(batch, JSON.stringify(state.rewards[m.b3Id]));
+    await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/attestations",
+      body: {
+        builderId: m.builderId,
+        agentId: m.agentId,
+        projectFingerprint: m.projectFp,
+        expiresAt: "2027-01-15T00:00:00Z",
+        denied: true,
+        revoked: false,
+      },
+    });
+    const before = h.broadcasts.length;
+    const res = await h.callAdmin({
+      method: "POST",
+      path: `/v1/admin/batches/${batch.batchId}/recover`,
+      body: { mode: "rebroadcast", reason: "attestation denied" },
+    });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+    assert.equal(h.broadcasts.length, before);
+  }
 });

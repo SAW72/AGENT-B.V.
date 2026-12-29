@@ -211,3 +211,28 @@ export function verifyAdminAuth({
 
   return { operatorId };
 }
+
+export function parseOperatorCredentials(raw, appSecrets = {}) {
+  if (!raw || typeof raw !== "string" || raw.length > 5 * 1024) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const appSecretValues = new Set(
+    Object.values(appSecrets || {}).filter((value) => typeof value === "string" && value.length > 0),
+  );
+  const out = {};
+  const seenSecrets = new Set();
+  for (const [id, secret] of Object.entries(parsed)) {
+    if (!/^[A-Za-z0-9._:-]{1,64}$/.test(id)) return {};
+    if (typeof secret !== "string" || secret.length < 32 || secret.length > 5 * 1024) return {};
+    if (seenSecrets.has(secret) || appSecretValues.has(secret)) return {};
+    seenSecrets.add(secret);
+    out[id] = secret;
+  }
+  if (Object.keys(out).length === 0) return {};
+  return out;
+}

@@ -126,6 +126,7 @@ export function createThyreosChainClient({
     return {
       tx,
       included: body.included === true,
+      includedExplicit: typeof body.included === "boolean",
       sender: body.sender ? normalizeHex(body.sender, 32) : null,
       to: body.to ? normalizeHex(body.to, 32) : null,
       amount: body.amount !== undefined && body.amount !== null ? String(body.amount) : null,
@@ -146,6 +147,7 @@ export function createThyreosChainClient({
     return {
       tx,
       included: body.included === true,
+      includedExplicit: typeof body.included === "boolean",
       confirmations: Number(body.confirmations ?? 0),
       height: Number(body.height ?? 0),
       label: String(body.label || body.finality || ""),

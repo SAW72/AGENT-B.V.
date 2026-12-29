@@ -2303,6 +2303,7 @@ export class RewardsService {
                 recipient,
                 amount: totalAmt.toString(),
                 nonce: nextNonce,
+                signerAddress: this.signer.address,
                 signedTx: {
                   tx: signed.tx,
                   to: signed.to,
@@ -2702,28 +2703,42 @@ export class RewardsService {
     if (!this.signer?.address) {
       throw new ApiError(503, "chain_unavailable", "Payout signer is not configured.", { retryable: true });
     }
+    if (!batch?.signerAddress || batch.signerAddress !== this.signer.address) {
+      throw new ApiError(
+        409,
+        "invalid_state",
+        "Stalled payout signer address is missing or differs from the current signer.",
+      );
+    }
     let txInfo;
     let nonceInfo;
+    let finalityInfo;
     try {
+      // Read the nonce before the transaction so a payout that lands between the
+      // reads cannot look absent while the nonce has already advanced.
+      nonceInfo = await this.chainClient.getNonce(batch.signerAddress);
       txInfo = await this.chainClient.getTransaction(batch.tx);
-      nonceInfo = await this.chainClient.getNonce(this.signer.address);
+      finalityInfo = await this.chainClient.getFinality(batch.tx);
     } catch {
-      throw new ApiError(503, "chain_unavailable", "Could not read payout transaction or nonce.", {
+      throw new ApiError(503, "chain_unavailable", "Could not read payout transaction, finality, or nonce.", {
         retryable: true,
       });
     }
     if (txInfo.included && !txInfo.failed && txInfo.finality === "NODE-CLAIMED FINAL") {
       return { dead: false, paid: true, included: true };
     }
+    const txAbsent = txInfo.includedExplicit === true && txInfo.included === false;
+    const finalityAbsent = finalityInfo.includedExplicit === true && finalityInfo.included === false;
     const nonce = Number(batch.nonce);
     if (
       Number.isInteger(nonce) &&
       nonceInfo.confirmed > nonce &&
-      txInfo.included !== true
+      txAbsent &&
+      finalityAbsent
     ) {
       return { dead: true, paid: false, included: false, reason: "nonce_consumed_by_different_final_tx" };
     }
-    return { dead: false, paid: false, included: txInfo.included === true };
+    return { dead: false, paid: false, included: txInfo.included === true || finalityInfo.included === true };
   }
 
   async adminRecoverBatch({ operatorId, batchId, body }) {
@@ -2778,6 +2793,34 @@ export class RewardsService {
           "invalid_state",
           "The earlier payout nonce was consumed by a different transaction; rebroadcast is refused.",
         );
+      }
+      if (state.paused) {
+        throw new ApiError(503, "service_paused", "Service is paused; rebroadcast is refused.", { retryable: false });
+      }
+      const nowMs = this.now();
+      for (const rid of batch.rewardIds) {
+        const reward = state.rewards[rid];
+        const action = reward ? state.actions[reward.actionId] : null;
+        if (!reward || !action || this._isPartyDenylisted(state, action)) {
+          throw new ApiError(
+            409,
+            "invalid_state",
+            "Rebroadcast refused because a reward party is denylisted or excluded.",
+          );
+        }
+        const ruleDef = REWARD_RULES[reward.rule];
+        if (ruleDef?.kind === "milestone") {
+          const attState = this._attestationState(state, action, nowMs);
+          const override = reward.review?.operatorAttestationOverride === true;
+          const ok = override ? attState === "missing" || attState === "valid" : attState === "valid";
+          if (!ok) {
+            throw new ApiError(
+              409,
+              "invalid_state",
+              "Rebroadcast refused because milestone attestation is denied, revoked, expired, or missing.",
+            );
+          }
+        }
       }
       if (!this.broadcaster) {
         throw new ApiError(503, "live_payout_disabled", "Payout broadcaster is not configured.");
