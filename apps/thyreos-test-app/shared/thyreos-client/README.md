@@ -1,10 +1,10 @@
-# Thyreos shared browser client 1.0.0
+# Thyreos shared browser client 1.1.0
 
-This folder is a self-contained Thyreos testnet client with no application-specific logic. Other browser apps can copy or import this folder unchanged.
+This folder is a self-contained Thyreos testnet client with no application-specific logic. Other Thyreos testnet browser apps can copy or import this folder unchanged.
 
 ## Version
 
-`THYREOS_SHARED_LAYER_VERSION` is `1.0.0`.
+`THYREOS_SHARED_LAYER_VERSION` is `1.1.0`.
 
 ## Pinned testnet
 
@@ -43,13 +43,21 @@ Methods: `getHeight`, `getBalance`, `getNonce`, `requestFaucetDrip`, `submitZero
 
 `getHeight` pins chain id and network id. `submitZeroAmountAnchor` checks height first, signs the 104-byte anchor in memory, fetches a fresh challenge, signs the handshake in memory, posts the already-signed payload, and checks that the returned tx id matches the local id.
 
+Relay (`relay.mjs`):
+
+- `SECURITY_HEADERS` and `withSecurityHeaders(response, { isApi })`
+- `createThyreosRelayHandler({ connectTcp, fetchImpl, fallbackRateLimit })` returns `handleApiRequest(request, env)` for Cloudflare Workers
+- Fixed upstreams only: TCP `5.222.133.241:19741`, HTTP `https://testnet.thyreos.dev`, faucet `https://faucet.thyreos.dev/api/drip`
+- Rejects JSON bodies that include `host`, `url`, `target`, or `node`
+- Per-IP rate limiting through `env.RELAY_RATE_LIMITER` when bound, with an in-isolate sliding-window fallback
+
 ## Reuse
 
-Another browser app reusing this client should:
+Another Thyreos testnet browser app reusing this client should:
 
 1. Copy `shared/thyreos-client/` as-is.
 2. Keep application-specific encoding outside this folder.
-3. Point `relayBase` at a loopback helper that speaks the same `/api/thyreos/challenge` and `/api/thyreos/anchor` routes, because browsers cannot open the TCP node directly.
+3. Point `relayBase` at a same-origin Worker relay that speaks `/api/thyreos/challenge` and `/api/thyreos/anchor`, because browsers cannot open the TCP node directly.
 4. Never persist throwaway secret keys.
 
 Do not add application-specific fields or encoding to this folder. Keep those in the app that consumes the client.

@@ -1,0 +1,352 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  FAUCET_DRIP_URL,
+  PINNED_CHAIN_ID,
+  TESTNET_HTTP_BASE,
+  TESTNET_TCP_HOST,
+  TESTNET_TCP_PORT,
+} from "../shared/thyreos-client/version.mjs";
+import {
+  SECURITY_HEADERS,
+  createThyreosRelayHandler,
+  withSecurityHeaders,
+} from "../shared/thyreos-client/relay.mjs";
+
+const PINNED_TCP = { hostname: TESTNET_TCP_HOST, port: TESTNET_TCP_PORT };
+const ADDRESS = "ab".repeat(32);
+const TX = "11".repeat(32);
+
+function jsonResponse(body, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    async text() {
+      return JSON.stringify(body);
+    },
+  };
+}
+
+function createMockSocket(onCommand) {
+  const encoder = new TextEncoder();
+  let controller;
+  const readable = new ReadableStream({
+    start(c) {
+      controller = c;
+    },
+  });
+  const writable = new WritableStream({
+    write(chunk) {
+      const text = new TextDecoder().decode(chunk);
+      for (const raw of text.split("\n")) {
+        const line = raw.replace(/\r$/, "");
+        if (!line) continue;
+        const reply = onCommand(line);
+        if (reply != null) {
+          const payload = String(reply).endsWith("\n") ? String(reply) : `${reply}\n`;
+          controller.enqueue(encoder.encode(payload));
+        }
+      }
+    },
+  });
+  return {
+    readable,
+    writable,
+    opened: Promise.resolve({ remoteAddress: `${TESTNET_TCP_HOST}:${TESTNET_TCP_PORT}` }),
+    closed: false,
+    async close() {
+      this.closed = true;
+      try {
+        controller.close();
+      } catch {
+        // Stream may already be closed.
+      }
+    },
+  };
+}
+
+function request(path, init = {}) {
+  return new Request(`https://relay.test${path}`, init);
+}
+
+function assertSecurityHeaders(response, { isApi }) {
+  assert.equal(response.headers.get("Content-Security-Policy"), SECURITY_HEADERS["Content-Security-Policy"]);
+  assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.equal(response.headers.get("X-Frame-Options"), "DENY");
+  assert.equal(response.headers.get("Referrer-Policy"), "no-referrer");
+  assert.equal(
+    response.headers.get("Permissions-Policy"),
+    "camera=(), microphone=(), geolocation=()",
+  );
+  if (isApi) {
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+  }
+}
+
+describe("shared Thyreos relay", () => {
+  it("sets security headers and CSP on API and static responses", async () => {
+    const handle = createThyreosRelayHandler({
+      fetchImpl: async () => {
+        throw new Error("fetch should not run for health");
+      },
+      connectTcp: async () => {
+        throw new Error("tcp should not run for health");
+      },
+    });
+    const api = await handle(request("/api/health"), {});
+    assert.equal(api.status, 200);
+    assertSecurityHeaders(api, { isApi: true });
+    const body = await api.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.chainId, PINNED_CHAIN_ID);
+
+    const staticResp = withSecurityHeaders(
+      new Response("<html></html>", { headers: { "content-type": "text/html" } }),
+      { isApi: false },
+    );
+    assertSecurityHeaders(staticResp, { isApi: false });
+    assert.equal(staticResp.headers.get("Cache-Control"), null);
+  });
+
+  it("rejects bad hex, bad lengths, and client-supplied host or url with 400", async () => {
+    const handle = createThyreosRelayHandler({
+      fetchImpl: async () => {
+        throw new Error("fetch should not run for bad input");
+      },
+      connectTcp: async () => {
+        throw new Error("tcp should not run for bad input");
+      },
+    });
+
+    const drip = await handle(
+      request("/api/faucet/drip", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ address: "not-hex" }),
+      }),
+      {},
+    );
+    assert.equal(drip.status, 400);
+
+    const shortKey = await handle(
+      request("/api/thyreos/anchor", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          publicKey: "aa",
+          handshakeSignature: "bb",
+          challengeNonce: "cc",
+          commitment: "dd",
+          anchorSignature: "ee",
+          nonce: -1,
+        }),
+      }),
+      {},
+    );
+    assert.equal(shortKey.status, 400);
+    const shortBody = await shortKey.json();
+    assert.equal(shortBody.ok, false);
+
+    const hostBody = await handle(
+      request("/api/faucet/drip", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          address: ADDRESS,
+          host: "evil.example",
+          url: "https://evil.example/drip",
+        }),
+      }),
+      {},
+    );
+    assert.equal(hostBody.status, 400);
+
+    const targetBody = await handle(
+      request("/api/thyreos/anchor", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          publicKey: "11".repeat(2592),
+          handshakeSignature: "22".repeat(4627),
+          challengeNonce: "44".repeat(32),
+          commitment: "55".repeat(32),
+          anchorSignature: "33".repeat(4627),
+          nonce: 0,
+          target: "evil.example",
+          node: "evil.example:1",
+        }),
+      }),
+      {},
+    );
+    assert.equal(targetBody.status, 400);
+
+    const badBalance = await handle(request("/api/thyreos/balance/not-hex"), {});
+    assert.equal(badBalance.status, 400);
+  });
+
+  it("uses only fixed upstream targets", async () => {
+    const fetchCalls = [];
+    const tcpCalls = [];
+    const handle = createThyreosRelayHandler({
+      fetchImpl: async (url, init) => {
+        fetchCalls.push({ url: String(url), body: init?.body });
+        if (String(url) === FAUCET_DRIP_URL) {
+          return jsonResponse({ ok: true, tx: TX });
+        }
+        return jsonResponse({
+          chainId: PINNED_CHAIN_ID,
+          networkId: 19741,
+          height: 1,
+        });
+      },
+      connectTcp: async (address, options) => {
+        tcpCalls.push({ address, options });
+        return createMockSocket((line) => {
+          if (line === "CHAIN") return `CHAIN ${PINNED_CHAIN_ID}`;
+          if (line === "CHALLENGE") return `CHALLENGE ${"cd".repeat(32)}`;
+          return "ERR unknown";
+        });
+      },
+    });
+
+    const drip = await handle(
+      request("/api/faucet/drip", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ address: ADDRESS }),
+      }),
+      {},
+    );
+    assert.equal(drip.status, 200);
+    assert.equal(fetchCalls[0].url, FAUCET_DRIP_URL);
+    assert.equal(JSON.parse(fetchCalls[0].body).address, ADDRESS);
+
+    const height = await handle(request("/api/thyreos/height"), {});
+    assert.equal(height.status, 200);
+    assert.equal(fetchCalls[1].url, `${TESTNET_HTTP_BASE}/v1/height`);
+
+    const challenge = await handle(request("/api/thyreos/challenge"), {});
+    assert.equal(challenge.status, 200);
+    const challengeBody = await challenge.json();
+    assert.equal(challengeBody.challenge, "cd".repeat(32));
+    assert.equal(challengeBody.chainId, PINNED_CHAIN_ID);
+    assert.equal(tcpCalls.length, 1);
+    assert.deepEqual(tcpCalls[0].address, PINNED_TCP);
+    assert.equal(tcpCalls[0].options.secureTransport, "off");
+    assert.equal(TESTNET_TCP_HOST, "5.222.133.241");
+    assert.equal(TESTNET_TCP_PORT, 19741);
+  });
+
+  it("refuses a TCP CHAIN reply whose chain id is not pinned", async () => {
+    const handle = createThyreosRelayHandler({
+      connectTcp: async () =>
+        createMockSocket((line) => {
+          if (line === "CHAIN") return `CHAIN ${"11".repeat(32)}`;
+          return "ERR unexpected";
+        }),
+    });
+    const response = await handle(request("/api/thyreos/challenge"), {});
+    assert.equal(response.status, 502);
+    const body = await response.json();
+    assert.match(body.error, /chain id does not match/);
+  });
+
+  it("rate limits through a mocked RELAY_RATE_LIMITER binding and the in-isolate fallback", async () => {
+    const keys = [];
+    const bound = createThyreosRelayHandler({
+      fetchImpl: async () => jsonResponse({ height: 1 }),
+    });
+    const denied = await bound(request("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.9" } }), {
+      RELAY_RATE_LIMITER: {
+        async limit({ key }) {
+          keys.push(key);
+          return { success: false };
+        },
+      },
+    });
+    assert.equal(denied.status, 429);
+    assert.equal(denied.headers.get("Retry-After"), "60");
+    assert.deepEqual(keys, ["203.0.113.9:health"]);
+    const deniedBody = await denied.json();
+    assert.equal(deniedBody.ok, false);
+
+    const fallback = createThyreosRelayHandler({
+      fallbackRateLimit: { limit: 2, periodMs: 60_000 },
+    });
+    const headers = { "X-Forwarded-For": "198.51.100.7, 10.0.0.1" };
+    const first = await fallback(request("/api/health", { headers }), {});
+    const second = await fallback(request("/api/health", { headers }), {});
+    const third = await fallback(request("/api/health", { headers }), {});
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.equal(third.status, 429);
+    assert.ok(third.headers.get("Retry-After"));
+  });
+
+  it("runs mocked TCP AUTH and SUBMIT for success and rejection", async () => {
+    const publicKey = "11".repeat(2592);
+    const handshakeSignature = "22".repeat(4627);
+    const anchorSignature = "33".repeat(4627);
+    const payload = {
+      publicKey,
+      handshakeSignature,
+      challengeNonce: "44".repeat(32),
+      commitment: "55".repeat(32),
+      anchorSignature,
+      nonce: 0,
+    };
+
+    const sockets = [];
+    const success = createThyreosRelayHandler({
+      connectTcp: async (address, options) => {
+        assert.deepEqual(address, PINNED_TCP);
+        assert.equal(options.secureTransport, "off");
+        const socket = createMockSocket((line) => {
+          if (line === "CHAIN") return `CHAIN ${PINNED_CHAIN_ID}`;
+          if (line.startsWith("AUTH ")) return "ADMIT sess1 tok1";
+          if (line.startsWith("SUBMIT ")) {
+            assert.match(line, / sess1 tok1$/);
+            return `OK ${TX}`;
+          }
+          return "ERR unknown";
+        });
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const ok = await success(
+      request("/api/thyreos/anchor", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
+      {},
+    );
+    assert.equal(ok.status, 200);
+    const okBody = await ok.json();
+    assert.equal(okBody.ok, true);
+    assert.equal(okBody.tx, TX);
+    assert.equal(sockets[0].closed, true);
+
+    const rejected = createThyreosRelayHandler({
+      connectTcp: async () =>
+        createMockSocket((line) => {
+          if (line === "CHAIN") return `CHAIN ${PINNED_CHAIN_ID}`;
+          if (line.startsWith("AUTH ")) return "REJECT auth";
+          return "ERR unexpected";
+        }),
+    });
+    const fail = await rejected(
+      request("/api/thyreos/anchor", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
+      {},
+    );
+    assert.equal(fail.status, 400);
+    const failBody = await fail.json();
+    assert.equal(failBody.ok, false);
+    assert.match(failBody.error, /REJECT auth/);
+  });
+});

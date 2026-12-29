@@ -1,9 +1,9 @@
 /**
  * Shared Thyreos browser client constants.
- * Version 1.0.0. Testnet only. No application-specific logic.
+ * Version 1.1.0. Testnet only. No application-specific logic.
  */
 
-export const THYREOS_SHARED_LAYER_VERSION = "1.0.0";
+export const THYREOS_SHARED_LAYER_VERSION = "1.1.0";
 
 export const PINNED_NETWORK_ID = 19741;
 export const PINNED_CHAIN_ID =

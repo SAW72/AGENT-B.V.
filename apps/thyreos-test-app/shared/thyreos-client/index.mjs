@@ -48,3 +48,9 @@ export {
   TxMismatchError,
   createThyreosClient,
 } from "./client.mjs";
+
+export {
+  SECURITY_HEADERS,
+  withSecurityHeaders,
+  createThyreosRelayHandler,
+} from "./relay.mjs";
