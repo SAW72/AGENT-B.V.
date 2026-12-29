@@ -430,7 +430,7 @@ export class RewardsService {
           batch.paidAt = new Date(nowMs).toISOString();
           for (const rid of batch.rewardIds) {
             const r = state.rewards[rid];
-            if (r && r.status === "paying") {
+            if (r && r.status !== "paid") {
               r.status = "paid";
               r.payoutTx = batch.tx;
               r.paidAtMs = nowMs;
@@ -635,9 +635,151 @@ export class RewardsService {
     return { routinePer24h, seasonTotal };
   }
 
-  _computeAllowance(state, builder, app, nowMs) {
-    const rewards = this._builderRewards(state, builder.builderId).filter((r) =>
-      this._countsTowardLimit(r),
+
+  _otherCountsTowardLimit(reward, excludeRewardId) {
+    return reward.rewardId !== excludeRewardId && this._countsTowardLimit(reward);
+  }
+
+  _assertUnderlyingUnique(state, underlyingKey, excludeRewardId = null) {
+    const existingUnderlying = state.underlyingKeys[underlyingKey];
+    if (!existingUnderlying) return;
+    const prevAct = state.actions[existingUnderlying];
+    const stillBlocks =
+      prevAct &&
+      prevAct.rewardIds.some((rid) => {
+        const r = state.rewards[rid];
+        return r && this._otherCountsTowardLimit(r, excludeRewardId);
+      });
+    if (stillBlocks) {
+      throw new ApiError(409, "duplicate_action", "This underlying action is already registered or rewarded.");
+    }
+  }
+
+  _assertFirstTimeUnique(state, builder, app, excludeRewardId = null) {
+    const cfg = APP_CONFIG[app];
+    const otherFirst = Object.values(state.rewards).find(
+      (r) =>
+        r.builderId === builder.builderId &&
+        r.rule === cfg.firstRule &&
+        this._otherCountsTowardLimit(r, excludeRewardId),
+    );
+    if (otherFirst) {
+      throw new ApiError(409, "duplicate_action", "This builder already has a first-time reward for this app.");
+    }
+  }
+
+  _assertMilestoneUniqueAndCapped(state, builder, projectId, rule, al, excludeRewardId = null) {
+    if (["B1", "B2", "B3"].includes(rule)) {
+      const priorProjectMilestone = Object.values(state.rewards).find(
+        (r) =>
+          r.builderId === builder.builderId &&
+          r.projectId === projectId &&
+          ["B1", "B2", "B3"].includes(r.rule) &&
+          this._otherCountsTowardLimit(r, excludeRewardId),
+      );
+      if (priorProjectMilestone) {
+        throw new ApiError(409, "duplicate_action", "This project already has a B1 to B3 milestone.");
+      }
+      if (al.b1ToB3ProjectsRemaining7d <= 0) {
+        throw new ApiError(409, "cap_reached", "Weekly B1 to B3 project milestone limit reached.");
+      }
+    }
+    if (rule === "B4") {
+      const priorB4Project = Object.values(state.rewards).find(
+        (r) =>
+          r.builderId === builder.builderId &&
+          r.projectId === projectId &&
+          r.rule === "B4" &&
+          this._otherCountsTowardLimit(r, excludeRewardId),
+      );
+      if (priorB4Project) {
+        throw new ApiError(409, "duplicate_action", "This project already has a B4 milestone.");
+      }
+      if (al.b4Remaining30d <= 0) {
+        throw new ApiError(409, "cap_reached", "30-day B4 milestone limit reached.", {
+          details: { limit: "b4Per30d", nextAvailableAt: al.nextB4At },
+        });
+      }
+    }
+    if (rule === "B5") {
+      const alreadyHasB5 = Object.values(state.rewards).some(
+        (r) =>
+          r.builderId === builder.builderId &&
+          r.rule === "B5" &&
+          this._otherCountsTowardLimit(r, excludeRewardId),
+      );
+      if (alreadyHasB5) {
+        throw new ApiError(409, "duplicate_action", "This builder already has a B5 bonus.");
+      }
+    }
+  }
+
+  _assertRoutineLimits(al, routineRuleId, app, amount) {
+    const cfg = APP_CONFIG[app];
+    if (routineRuleId === cfg.repeatRule && al.repeatRemaining <= 0) {
+      throw new ApiError(409, "cap_reached", "Daily repeat count limit reached for this app.", {
+        details: {
+          limit: routineRuleId,
+          nextAvailableAt: al.nextRepeatAt,
+        },
+      });
+    }
+    const availableRoutine =
+      al.routineRemaining24h < al.seasonRemaining ? al.routineRemaining24h : al.seasonRemaining;
+    if (availableRoutine <= 0n || amount > availableRoutine) {
+      throw new ApiError(409, "cap_reached", "Builder reward allowance is exhausted.", {
+        details: {
+          requestedAmount: amount.toString(),
+          availableAmount: availableRoutine > 0n ? availableRoutine.toString() : "0",
+          limit: al.seasonRemaining === 0n ? "seasonTotal" : "routinePer24h",
+          nextAvailableAt: al.nextAvailableAt,
+        },
+      });
+    }
+  }
+
+  _assertRestoredRewardFitsLimits(state, reward, nowMs) {
+    const builder = state.builders[reward.builderId];
+    if (!builder) {
+      throw new ApiError(409, "invalid_state", "Builder for this reward is missing.");
+    }
+    const action = state.actions[reward.actionId];
+    const al = this._computeAllowance(state, builder, reward.app, nowMs, reward.rewardId);
+    const ruleDef = REWARD_RULES[reward.rule];
+    const amount = BigInt(reward.amount);
+    if (ruleDef.kind === "routine") {
+      if (action?.underlyingKey) {
+        this._assertUnderlyingUnique(state, action.underlyingKey, reward.rewardId);
+      }
+      const cfg = APP_CONFIG[reward.app];
+      if (reward.rule === cfg.firstRule) {
+        this._assertFirstTimeUnique(state, builder, reward.app, reward.rewardId);
+      }
+      this._assertRoutineLimits(al, reward.rule, reward.app, amount);
+    } else {
+      this._assertMilestoneUniqueAndCapped(
+        state,
+        builder,
+        reward.projectId,
+        reward.rule,
+        al,
+        reward.rewardId,
+      );
+      if (amount > al.seasonRemaining) {
+        throw new ApiError(409, "cap_reached", "Restored reward exceeds remaining builder season allowance.", {
+          details: {
+            requestedAmount: amount.toString(),
+            availableAmount: al.seasonRemaining.toString(),
+            limit: "seasonTotal",
+          },
+        });
+      }
+    }
+  }
+
+  _computeAllowance(state, builder, app, nowMs, excludeRewardId = null) {
+    const rewards = this._builderRewards(state, builder.builderId).filter(
+      (r) => r.rewardId !== excludeRewardId && this._countsTowardLimit(r),
     );
     const limits = this._builderLimits(state, builder);
 
@@ -1402,26 +1544,12 @@ export class RewardsService {
         };
       }
 
-      const existingUnderlying = state.underlyingKeys[underlyingKey];
-      if (existingUnderlying) {
-        const prevAct = state.actions[existingUnderlying];
-        const stillBlocks =
-          prevAct &&
-          prevAct.rewardIds.some((rid) => this._countsTowardLimit(state.rewards[rid]));
-        if (stillBlocks) {
-          throw new ApiError(409, "duplicate_action", "This underlying action is already registered or rewarded.");
-        }
-      }
+      this._assertUnderlyingUnique(state, underlyingKey);
 
       const nowMs = this.now();
       const al = this._computeAllowance(state, builder, app, nowMs);
       if (routineRuleId === cfg.repeatRule && al.repeatRemaining <= 0) {
-        throw new ApiError(409, "cap_reached", "Daily repeat count limit reached for this app.", {
-          details: {
-            limit: routineRuleId,
-            nextAvailableAt: al.nextRepeatAt,
-          },
-        });
+        this._assertRoutineLimits(al, routineRuleId, app, 0n);
       }
 
       const fullRoutineAmount = agentId ? routineRule.agent : routineRule.manual;
@@ -1482,19 +1610,7 @@ export class RewardsService {
       if (b123.length > 0) {
         b123.sort((a, b) => Number(REWARD_RULES[b].amount - REWARD_RULES[a].amount));
         const chosen = b123[0];
-        const priorProjectMilestone = Object.values(state.rewards).find(
-          (r) =>
-            r.builderId === builder.builderId &&
-            r.projectId === projectId &&
-            ["B1", "B2", "B3"].includes(r.rule) &&
-            this._countsTowardLimit(r),
-        );
-        if (priorProjectMilestone) {
-          throw new ApiError(409, "duplicate_action", "This project already has a B1 to B3 milestone.");
-        }
-        if (al.b1ToB3ProjectsRemaining7d <= 0) {
-          throw new ApiError(409, "cap_reached", "Weekly B1 to B3 project milestone limit reached.");
-        }
+        this._assertMilestoneUniqueAndCapped(state, builder, projectId, chosen, al);
         plannedRewards.push({
           rule: chosen,
           tier: "milestone",
@@ -1504,21 +1620,7 @@ export class RewardsService {
       }
 
       if (uniqueMilestones.includes("B4")) {
-        const priorB4Project = Object.values(state.rewards).find(
-          (r) =>
-            r.builderId === builder.builderId &&
-            r.projectId === projectId &&
-            r.rule === "B4" &&
-            this._countsTowardLimit(r),
-        );
-        if (priorB4Project) {
-          throw new ApiError(409, "duplicate_action", "This project already has a B4 milestone.");
-        }
-        if (al.b4Remaining30d <= 0) {
-          throw new ApiError(409, "cap_reached", "30-day B4 milestone limit reached.", {
-            details: { limit: "b4Per30d", nextAvailableAt: al.nextB4At },
-          });
-        }
+        this._assertMilestoneUniqueAndCapped(state, builder, projectId, "B4", al);
         plannedRewards.push({
           rule: "B4",
           tier: "milestone",
@@ -1528,9 +1630,13 @@ export class RewardsService {
       }
 
       if (routineRuleId === cfg.firstRule) {
-        const alreadyHasB5 = Object.values(state.rewards).some(
-          (r) => r.builderId === builder.builderId && r.rule === "B5" && this._countsTowardLimit(r),
-        );
+        let alreadyHasB5 = false;
+        try {
+          this._assertMilestoneUniqueAndCapped(state, builder, projectId, "B5", al);
+        } catch (err) {
+          if (err?.code !== "duplicate_action") throw err;
+          alreadyHasB5 = true;
+        }
         if (!alreadyHasB5) {
           const otherApps = ALLOWED_APPS.filter((a) => a !== app);
           const othersDone = otherApps.every((other) => {
@@ -2481,6 +2587,7 @@ export class RewardsService {
         }
         state.pool.payoutWalletAddress = addr;
       }
+      const previousMaxFee = state.pool.maxFeePerPayout;
       if (body.maxFeePerPayout !== undefined) {
         state.pool.maxFeePerPayout = toBigIntSafe(body.maxFeePerPayout).toString();
       }
@@ -2492,6 +2599,34 @@ export class RewardsService {
       // Always read live balances from the pinned Thyreos testnet
       const { reserveBal, hotBal } = await this._refreshPoolBalancesLocked(state, this.now());
       const liveFunded = reserveBal + hotBal;
+
+      if (
+        body.maxFeePerPayout !== undefined &&
+        BigInt(state.pool.maxFeePerPayout) > BigInt(previousMaxFee || "0")
+      ) {
+        const nextFee = BigInt(state.pool.maxFeePerPayout);
+        let reservedRewards = 0n;
+        let outstandingCount = 0n;
+        for (const r of Object.values(state.rewards)) {
+          if (!OUTSTANDING_REWARD_STATUSES.has(r.status)) continue;
+          outstandingCount += 1n;
+          reservedRewards += BigInt(r.reservedAmount || "0");
+        }
+        if (reservedRewards + nextFee * outstandingCount > liveFunded) {
+          state.pool.maxFeePerPayout = previousMaxFee;
+          throw new ApiError(
+            503,
+            "pool_insufficient",
+            "Raising maxFeePerPayout would leave the pool unable to cover existing reservations.",
+            { retryable: false },
+          );
+        }
+        for (const r of Object.values(state.rewards)) {
+          if (OUTSTANDING_REWARD_STATUSES.has(r.status)) {
+            r.reservedMaxFee = nextFee.toString();
+          }
+        }
+      }
 
       if (body.status !== undefined) {
         if (!["open", "closed"].includes(body.status)) {
@@ -2545,7 +2680,9 @@ export class RewardsService {
         effectiveOutstanding: m.effectiveTotalOutstanding.toString(),
         reserveBalance: m.reserve.toString(),
         payoutWalletBalance: m.hot.toString(),
-        note: "Accounting check only. This service does not execute on-chain reserve withdrawals.",
+        servicePaused: state.paused === true,
+        withdrawOnlyWhilePaused: true,
+        note: "Accounting check only. This service does not execute on-chain reserve withdrawals. Operators may withdraw from the pool only while the service is paused.",
       };
     });
   }
@@ -2894,9 +3031,15 @@ export class RewardsService {
         throw new ApiError(403, "action_not_allowed", "Human reviewer cannot be the builder.");
       }
 
+      const payoutBatch = reward.payoutBatchId ? state.payoutBatches[reward.payoutBatchId] : null;
+      const payoutInFlight = reward.status === "paying" || payoutBatch?.status === "paying";
+
       if (body.decision === "hold") {
         if (TERMINAL_REWARD_STATUSES.has(reward.status)) {
           throw new ApiError(409, "invalid_state", "Cannot hold a terminal reward.");
+        }
+        if (payoutInFlight) {
+          throw new ApiError(409, "invalid_state", "Cannot hold a reward while its payout is in flight.");
         }
         assertText(body.reason, "reason", 500);
         reward.status = "held";
@@ -2905,6 +3048,9 @@ export class RewardsService {
         if (reward.status === "paid") {
           throw new ApiError(409, "invalid_state", "Paid rewards cannot be clawed back.");
         }
+        if (payoutInFlight) {
+          throw new ApiError(409, "invalid_state", "Cannot cancel a reward while its payout is in flight.");
+        }
         reward.status = "rejected";
         reward.reason = "confirmed_abuse";
         reward.reservedAmount = "0";
@@ -2912,6 +3058,9 @@ export class RewardsService {
       } else if (body.decision === "reject") {
         if (reward.status === "paid") {
           throw new ApiError(409, "invalid_state", "Paid rewards cannot be rejected.");
+        }
+        if (payoutInFlight) {
+          throw new ApiError(409, "invalid_state", "Cannot reject a reward while its payout is in flight.");
         }
         reward.status = "rejected";
         reward.reason = body.reason || "reviewer_rejected";
@@ -2930,6 +3079,7 @@ export class RewardsService {
             "An earlier payout transaction could still land; the appeal cannot be upheld yet.",
           );
         }
+        this._assertRestoredRewardFitsLimits(state, reward, nowMs);
         const needReserve = reward.reservedAmount === "0";
         if (needReserve) {
           await this._refreshPoolBalancesLocked(state, nowMs);

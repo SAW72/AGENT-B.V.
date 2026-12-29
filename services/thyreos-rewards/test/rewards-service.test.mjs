@@ -2114,3 +2114,244 @@ test("stored session hash is rejected on every session-authenticated path and fo
   assert.equal((await viaRestart(storedHash)).status, 401);
   assert.equal((await viaRestart(session)).status, 200);
 });
+
+test("reject, cancel_abuse, and hold refuse a reward whose payout is in flight", async () => {
+  for (const decision of ["reject", "cancel_abuse", "hold"]) {
+    const h = createHarness();
+    await h.openFundedSeason("80000", "20000");
+    const routine = await approvedRoutine(h, `proj-inflight-${decision}`);
+    h.setFailNextBroadcastUncertain(true);
+    await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+    const before = await h.service._loadState();
+    assert.equal(before.rewards[routine.rewardId].status, "paying", decision);
+    const reserved = before.rewards[routine.rewardId].reservedAmount;
+    const body = decision === "hold" ? { decision, reason: "hold while paying" } : { decision };
+    const res = await h.callAdmin({
+      method: "POST",
+      path: `/v1/admin/reviews/${routine.rewardId}`,
+      body,
+    });
+    assert.equal(res.status, 409, `${decision} ${JSON.stringify(res.body)}`);
+    const after = await h.service._loadState();
+    assert.equal(after.rewards[routine.rewardId].status, "paying", decision);
+    assert.equal(after.rewards[routine.rewardId].reservedAmount, reserved, decision);
+  }
+});
+
+test("a landed payout is marked paid and counts even if the reward left paying", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-landed-count");
+  h.setFailNextBroadcastUncertain(true);
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  state.rewards[routine.rewardId].status = "rejected";
+  state.rewards[routine.rewardId].reservedAmount = "0";
+  state.rewards[routine.rewardId].reservedMaxFee = "0";
+  await h.service._saveState(state);
+  h.chain.putTx(batch.tx, {
+    included: true,
+    failed: false,
+    finality: "NODE-CLAIMED FINAL",
+    confirmations: 4,
+  });
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const after = await h.service._loadState();
+  assert.equal(after.rewards[routine.rewardId].status, "paid");
+  assert.equal(after.payoutBatches[batch.batchId].status, "paid");
+  assert.equal(h.service._countsTowardLimit(after.rewards[routine.rewardId]), true);
+});
+
+test("upholding an appeal refuses a restored reward that duplicates a replacement", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const { payout, session } = await h.provisionAndSignIn("agent-bv");
+  const details = {
+    botId: "appeal-dup",
+    projectFingerprint: "44".repeat(32),
+    projectDescription: "Appeal duplicate",
+    revisionHash: "55".repeat(32),
+    changeDescription: null,
+    sample: false,
+    sourceChainId: 84532,
+    reusedProject: null,
+  };
+  const reg = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: payout.address,
+      projectId: "proj-appeal-dup",
+      details,
+    },
+  });
+  assert.equal(reg.status, 201, JSON.stringify(reg.body));
+  const rewardId = reg.body.rewards[0].rewardId;
+  const cancel = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/reviews/${rewardId}`,
+    body: { decision: "cancel_abuse" },
+  });
+  assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
+  const appeal = await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${reg.body.actionId}/appeal`,
+    session,
+    body: { rewardId, reason: "not abuse" },
+  });
+  assert.equal(appeal.status, 202, JSON.stringify(appeal.body));
+  const replacement = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: payout.address,
+      projectId: "proj-appeal-dup",
+      details,
+    },
+  });
+  assert.equal(replacement.status, 201, JSON.stringify(replacement.body));
+  const uphold = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/reviews/${rewardId}`,
+    body: { decision: "uphold_appeal" },
+  });
+  assert.equal(uphold.status, 409, JSON.stringify(uphold.body));
+  assert.equal(uphold.body.error?.code || uphold.body.code, "duplicate_action");
+  const after = await h.service._loadState();
+  assert.equal(after.rewards[rewardId].status, "rejected");
+  assert.equal(after.rewards[rewardId].appeal.decision, null);
+});
+
+test("raising maxFeePerPayout refuses when the pool cannot cover existing reservations", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("8000", "2000");
+  const { payout, session } = await h.provisionAndSignIn("agent-bv");
+  const reg = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: payout.address,
+      projectId: "proj-fee-raise",
+      details: {
+        botId: "fee-bot",
+        projectFingerprint: "66".repeat(32),
+        projectDescription: "Fee raise",
+        revisionHash: "77".repeat(32),
+        changeDescription: null,
+        sample: false,
+        sourceChainId: 84532,
+        reusedProject: null,
+      },
+    },
+  });
+  assert.equal(reg.status, 201, JSON.stringify(reg.body));
+  const raise = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/season",
+    body: { maxFeePerPayout: "100000" },
+  });
+  assert.equal(raise.status, 503, JSON.stringify(raise.body));
+  const after = await h.service._loadState();
+  assert.equal(after.pool.maxFeePerPayout, "0");
+});
+
+test("withdrawal check says operators withdraw only while the service is paused", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const open = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/pool/withdrawal-check",
+    body: { amount: "1" },
+  });
+  assert.equal(open.status, 200);
+  assert.equal(open.body.servicePaused, false);
+  assert.equal(open.body.withdrawOnlyWhilePaused, true);
+  assert.match(open.body.note, /only while the service is paused/);
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/pause",
+    body: { paused: true, reason: "withdraw" },
+  });
+  const paused = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/pool/withdrawal-check",
+    body: { amount: "1" },
+  });
+  assert.equal(paused.body.servicePaused, true);
+  assert.equal(paused.body.withdrawOnlyWhilePaused, true);
+});
+
+test("upholding an appeal refuses a restored reward that would exceed the builder season cap", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const { builderId, payout, session } = await h.provisionAndSignIn("agent-bv");
+  const reg = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: payout.address,
+      projectId: "proj-appeal-cap",
+      details: {
+        botId: "appeal-cap",
+        projectFingerprint: "12".repeat(32),
+        projectDescription: "Appeal cap",
+        revisionHash: "34".repeat(32),
+        changeDescription: null,
+        sample: false,
+        sourceChainId: 84532,
+        reusedProject: null,
+      },
+    },
+  });
+  assert.equal(reg.status, 201, JSON.stringify(reg.body));
+  const rewardId = reg.body.rewards[0].rewardId;
+  const cancel = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/reviews/${rewardId}`,
+    body: { decision: "cancel_abuse" },
+  });
+  assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
+  const appeal = await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${reg.body.actionId}/appeal`,
+    session,
+    body: { rewardId, reason: "not abuse" },
+  });
+  assert.equal(appeal.status, 202, JSON.stringify(appeal.body));
+  const lowered = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/builders",
+    body: {
+      builderId,
+      payoutWallet: payout.address,
+      teamAllowance: { routinePer24h: "1", seasonTotal: "1", note: "cap" },
+    },
+  });
+  assert.equal(lowered.status, 200, JSON.stringify(lowered.body));
+  const uphold = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/reviews/${rewardId}`,
+    body: { decision: "uphold_appeal" },
+  });
+  assert.equal(uphold.status, 409, JSON.stringify(uphold.body));
+  const after = await h.service._loadState();
+  assert.equal(after.rewards[rewardId].status, "rejected");
+  assert.equal(after.rewards[rewardId].reservedAmount, "0");
+});

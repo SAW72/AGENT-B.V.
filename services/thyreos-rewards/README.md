@@ -38,7 +38,7 @@ Every on-chain outflow path triggered by this service, who can trigger it, and i
 | Appeal restoration | Builder submits 1 appeal via `POST /v1/actions/{actionId}/appeal`; **only operator** can uphold via `POST /v1/admin/reviews/{rewardId}` | At most 1 appeal per reward; paid rewards are never clawed back; if funds were released, restoration requires atomic re-reservation against live on-chain `/v1/balance` and season bucket caps |
 
 **Non-outflow accounting check (not triggered by this service):**
-- **Operator reserve withdrawal check** (`POST /v1/admin/pool/withdrawal-check`): this service never holds the reserve wallet key and cannot move reserve tokens on chain. Before an operator withdraws surplus tokens from the reserve wallet out-of-band, this endpoint refreshes live on-chain balances and reports `allowed` and `maxSafeWithdrawal` so the operator does not drop total pool funds below `effectiveOutstanding`.
+- **Operator reserve withdrawal check** (`POST /v1/admin/pool/withdrawal-check`): this service never holds the reserve wallet key and cannot move reserve tokens on chain. Operators may withdraw surplus tokens from the pool only while the service is paused. Before an operator withdraws surplus tokens from the reserve wallet out-of-band, this endpoint refreshes live on-chain balances and reports `allowed`, `maxSafeWithdrawal`, `servicePaused`, and `withdrawOnlyWhilePaused` so the operator does not drop total pool funds below `effectiveOutstanding`.
 
 ## Pool Funding Needs and Operator Funding Steps
 
@@ -58,7 +58,7 @@ Nothing is funded by this repository. Do not add minting; fund strictly from an 
 4. Store the 32-byte payout signer seed as `THYREOS_PAYOUT_SIGNER_SEED_HEX` and the HMAC secrets via `wrangler secret put` (never committed or logged). Optionally pin `THYREOS_PAYOUT_EXPECTED_ADDRESS`. Do not store expanded ML-DSA-87 key hex: the public key is 5184 characters and the secret key is 9792 characters, above the 5 KB Worker secret limit. Keep `LIVE_PAYOUT_ENABLED="false"` until ready to enable live TCP broadcasts.
 5. Call `POST /v1/admin/season` with `reserveAddress`, `payoutWalletAddress`, `maxFeePerPayout` (`"0"` currently observed), and `status: "open"`. The service reads both balances live from `https://testnet.thyreos.dev/v1/balance` and sets `seasonFunding` from that verified on-chain total.
 6. Call `POST /v1/admin/pause` with `{"paused": false, "reason": "season_01_open"}` when ready to accept pre-registrations.
-7. When `hotWalletNeedsTopUp` or `lowPoolAlert` triggers, transfer another tranche on chain; the next live balance refresh automatically reflects it. Before withdrawing surplus tokens from the reserve wallet out-of-band, call `POST /v1/admin/pool/withdrawal-check` to confirm `maxSafeWithdrawal`.
+7. When `hotWalletNeedsTopUp` or `lowPoolAlert` triggers, transfer another tranche on chain; the next live balance refresh automatically reflects it. Withdraw surplus tokens from the reserve wallet only while the service is paused. Before withdrawing, call `POST /v1/admin/pool/withdrawal-check` to confirm `maxSafeWithdrawal` and that the service is paused.
 
 ## Running tests offline
 
