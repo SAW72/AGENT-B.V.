@@ -29,10 +29,15 @@ import {
   computeBotIdentityFingerprint,
 } from "./botIdentity.mjs";
 import {
+  botIdOf,
+  consolidateStampRecords,
+  historyEntryFromRecord,
+  mergeRecordHistory,
   normalizeDenylist,
   recordFingerprints,
   recordHasFingerprint,
   recordIsDenied,
+  selectCurrentRecord,
   unionDenylist,
 } from "./stampStore.mjs";
 
@@ -219,25 +224,23 @@ export async function removeStoredDenylistEntry({
   };
 }
 
-function historyEntryFromRecord(record) {
-  return {
-    sequence: Number(record?.stamp?.sequence ?? 0),
-    commitmentHex: record?.commitmentHex ?? null,
-    txHash: record?.txHash ?? null,
-    expiresAt: record?.stamp?.expiresAt ?? null,
-    denied: Number(record?.stamp?.denied) === 1 ? 1 : 0,
-    botAddress: record?.botAddress || record?.identityPreimage?.botAddress || null,
-    fingerprintHash: record?.fingerprintHash ?? null,
-  };
-}
-
 function latestRecord(records) {
   if (!records.length) return null;
-  return records.slice().sort((left, right) => {
-    const seq = Number(right?.stamp?.sequence ?? 0) - Number(left?.stamp?.sequence ?? 0);
-    if (seq !== 0) return seq;
-    return Number(right?.stamp?.issuedAt ?? 0) - Number(left?.stamp?.issuedAt ?? 0);
-  })[0];
+  try {
+    return selectCurrentRecord(records);
+  } catch (err) {
+    throw fail(err.code || "bad_store", err.message || "Stamp store has ambiguous records for one bot.");
+  }
+}
+
+function recordsForProfile(records, profileId) {
+  return records.filter((record) => botIdOf(record) === profileId);
+}
+
+function mergedHistoryForWrite(current, related) {
+  const history = mergeRecordHistory(current, related);
+  history.push(historyEntryFromRecord(current));
+  return history;
 }
 
 async function collectIdentityRecords(store, { profileId, botAddress, fingerprintHex }) {
@@ -265,21 +268,26 @@ async function collectIdentityRecords(store, { profileId, botAddress, fingerprin
         if (historyAddress && historyAddress === botAddress) add(record);
       }
     }
+  } else {
+    const loads = [];
+    if (typeof store.loadStamp === "function" && fingerprintHex) {
+      loads.push(store.loadStamp(fingerprintHex));
+    }
+    if (typeof store.loadStampByBotId === "function" && profileId) {
+      loads.push(store.loadStampByBotId(profileId));
+    }
+    if (typeof store.loadStampByBotAddress === "function" && botAddress) {
+      loads.push(store.loadStampByBotAddress(botAddress));
+    }
+    for (const loaded of await Promise.all(loads)) {
+      add(loaded?.record);
+    }
   }
-  const loads = [];
-  if (typeof store.loadStamp === "function" && fingerprintHex) {
-    loads.push(store.loadStamp(fingerprintHex));
+  try {
+    return consolidateStampRecords([...found.values()]);
+  } catch (err) {
+    throw fail(err.code || "bad_store", err.message || "Stamp store has ambiguous records for one bot.");
   }
-  if (typeof store.loadStampByBotId === "function" && profileId) {
-    loads.push(store.loadStampByBotId(profileId));
-  }
-  if (typeof store.loadStampByBotAddress === "function" && botAddress) {
-    loads.push(store.loadStampByBotAddress(botAddress));
-  }
-  for (const loaded of await Promise.all(loads)) {
-    add(loaded?.record);
-  }
-  return [...found.values()];
 }
 
 function identityIsDenied(records, { fingerprintHex, denylist }) {
@@ -431,9 +439,8 @@ export async function issueBotStamps({
         continue;
       }
 
-      const existingRecord =
-        identityRecords.find((record) => record.fingerprintHash === identity.fingerprintHex) ||
-        latestRecord(identityRecords);
+      const relatedRecords = recordsForProfile(identityRecords, profileId);
+      const existingRecord = latestRecord(relatedRecords.length ? relatedRecords : identityRecords);
       let sequence = 1;
       let priorSequence = null;
       let history = [];
@@ -480,18 +487,16 @@ export async function issueBotStamps({
           const oldSequence = Number(existingRecord.stamp?.sequence ?? 0);
           sequence = oldSequence + 1;
           priorSequence = oldSequence;
-          history = Array.isArray(existingRecord.history) ? existingRecord.history.slice() : [];
-          history.push(historyEntryFromRecord(existingRecord));
+          history = mergedHistoryForWrite(existingRecord, relatedRecords);
         } else if (!existingRecord.txHash && dryRun) {
           sequence = Number(existingRecord.stamp?.sequence ?? 1);
           priorSequence = existingRecord.priorSequence ?? null;
         }
-      } else if (existingRecord && existingRecord.botId === profileId) {
+      } else if (existingRecord && botIdOf(existingRecord) === profileId) {
         const oldSequence = Number(existingRecord.stamp?.sequence ?? 0);
         sequence = oldSequence + 1;
         priorSequence = oldSequence;
-        history = Array.isArray(existingRecord.history) ? existingRecord.history.slice() : [];
-        history.push(historyEntryFromRecord(existingRecord));
+        history = mergedHistoryForWrite(existingRecord, relatedRecords);
       }
 
       const expiresAt = issuedAt + STAMP_TTL_SECONDS;
@@ -703,8 +708,9 @@ export async function reinstateBotStamp({
     botAddress: botAddressHex,
     fingerprintHex: identity.fingerprintHex,
   });
-  const deniedRecord =
-    latestRecord(identityRecords.filter((record) => recordIsDenied(record))) || null;
+  const relatedRecords = recordsForProfile(identityRecords, profileId);
+  const currentRecord = latestRecord(relatedRecords.length ? relatedRecords : identityRecords);
+  const deniedRecord = currentRecord && recordIsDenied(currentRecord) ? currentRecord : null;
   if (!deniedRecord) {
     throw fail("not_denied", "Reinstatement is only available for a denied bot.");
   }
@@ -724,8 +730,7 @@ export async function reinstateBotStamp({
   const oldSequence = Number(deniedRecord.stamp?.sequence ?? 0);
   const sequence = oldSequence + 1;
   const priorSequence = oldSequence;
-  const history = Array.isArray(deniedRecord.history) ? deniedRecord.history.slice() : [];
-  history.push(historyEntryFromRecord(deniedRecord));
+  const history = mergedHistoryForWrite(deniedRecord, relatedRecords);
   history.push({
     action: "reinstated",
     at: issuedAt,

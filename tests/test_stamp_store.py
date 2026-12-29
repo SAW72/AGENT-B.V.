@@ -190,3 +190,102 @@ process.stdout.write(summary.results[0].fingerprintHash);
         now=stamp.issued_at,
         backend=NodeBackend(),
     )
+
+
+def _legacy_record(*, bot_id, fingerprint, sequence, body, address, history=None, denied=0):
+    return {
+        "botId": bot_id,
+        "botAddress": address,
+        "fingerprintHash": fingerprint,
+        "identityPreimage": {
+            "profileId": bot_id,
+            "botAddress": address,
+            "erc8004AgentId": "11",
+            "erc8004Registry": "8004a818bfb912233c491871b3d84c89a494bd9e",
+            "sourceChainId": 84532,
+        },
+        "stamp": {
+            "fingerprintHash": fingerprint,
+            "botId": bot_id,
+            "denied": denied,
+            "sequence": sequence,
+            "issuedAt": 1700000000,
+            "expiresAt": 1702592000,
+        },
+        "bodyHex": body,
+        "history": history or [],
+        "denied": denied,
+    }
+
+
+def test_python_reader_refuses_superseded_fingerprint_and_resolves_duplicates(tmp_path):
+    old_fp = "11" * 32
+    new_fp = "22" * 32
+    path = tmp_path / "dup.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "records": {
+                    old_fp: _legacy_record(
+                        bot_id="synth-bot-dup",
+                        fingerprint=old_fp,
+                        sequence=1,
+                        body="aa" * 40,
+                        address="33" * 32,
+                    ),
+                    new_fp: _legacy_record(
+                        bot_id="synth-bot-dup",
+                        fingerprint=new_fp,
+                        sequence=2,
+                        body="bb" * 40,
+                        address="44" * 32,
+                    ),
+                },
+                "denylist": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = DurableStampStore(path)
+    assert store.load_stamp(old_fp) is None
+    loaded = store.load_stamp(new_fp)
+    assert loaded is not None
+    assert loaded["body"] == bytes.fromhex("bb" * 40)
+    record = store.load_record(new_fp)
+    history_fps = {entry.get("fingerprintHash") for entry in record.get("history") or []}
+    assert old_fp in history_fps
+
+
+def test_python_reader_fails_closed_on_ambiguous_duplicates(tmp_path):
+    left_fp = "11" * 32
+    right_fp = "22" * 32
+    path = tmp_path / "ambig.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "records": {
+                    left_fp: _legacy_record(
+                        bot_id="synth-bot-ambig",
+                        fingerprint=left_fp,
+                        sequence=2,
+                        body="aa" * 40,
+                        address="33" * 32,
+                    ),
+                    right_fp: _legacy_record(
+                        bot_id="synth-bot-ambig",
+                        fingerprint=right_fp,
+                        sequence=2,
+                        body="bb" * 40,
+                        address="44" * 32,
+                    ),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = DurableStampStore(path)
+    with pytest.raises(StampRejected) as caught:
+        store.load_stamp(right_fp)
+    assert caught.value.code == "bad_store"

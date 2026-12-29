@@ -121,6 +121,28 @@ function badStore(message) {
   return Object.assign(new Error(message), { code: "bad_store" });
 }
 
+function collectParsedRecords(records) {
+  const collected = [];
+  if (Array.isArray(records)) {
+    for (const record of records) collected.push(normalizeRecord(record));
+    return collected;
+  }
+  if (records && typeof records === "object") {
+    for (const record of Object.values(records)) collected.push(normalizeRecord(record));
+    return collected;
+  }
+  throw badStore("Stamp store JSON is not a recognized snapshot.");
+}
+
+function stateFromRecords(records, denylist) {
+  const state = emptyState();
+  for (const record of consolidateStampRecords(records)) {
+    state.records[record.fingerprintHash] = record;
+  }
+  if (denylist !== undefined) state.denylist = denylist;
+  return state;
+}
+
 function parseState(raw) {
   if (raw == null) {
     throw badStore("Stamp store is missing.");
@@ -140,26 +162,13 @@ function parseState(raw) {
   const parsed = raw;
   assertVerifyOnly(parsed);
   if (Array.isArray(parsed)) {
-    const state = emptyState();
-    for (const record of parsed) {
-      const normalized = normalizeRecord(record);
-      state.records[normalized.fingerprintHash] = normalized;
-    }
-    return state;
+    return stateFromRecords(collectParsedRecords(parsed));
   }
   if (parsed && typeof parsed === "object" && parsed.records && typeof parsed.records === "object") {
-    const state = emptyState();
-    const entries = Array.isArray(parsed.records)
-      ? parsed.records.map((record) => [record.fingerprintHash, record])
-      : Object.entries(parsed.records);
-    for (const [, record] of entries) {
-      const normalized = normalizeRecord(record);
-      state.records[normalized.fingerprintHash] = normalized;
-    }
-    if (Object.prototype.hasOwnProperty.call(parsed, "denylist")) {
-      state.denylist = normalizeDenylist(parsed.denylist, { required: true });
-    }
-    return state;
+    const denylist = Object.prototype.hasOwnProperty.call(parsed, "denylist")
+      ? normalizeDenylist(parsed.denylist, { required: true })
+      : undefined;
+    return stateFromRecords(collectParsedRecords(parsed.records), denylist);
   }
   throw badStore("Stamp store JSON is not a recognized snapshot.");
 }
@@ -261,6 +270,155 @@ export function recordIsDenied(record) {
   if (record.revoked === true || record.revoked === 1 || record.revoked === "1") return true;
   if (record.stamp?.revoked === true || Number(record.stamp?.revoked) === 1) return true;
   return false;
+}
+
+export function botIdOf(record) {
+  return record?.botId || record?.identityPreimage?.profileId || null;
+}
+
+export function recordSequence(record) {
+  const sequence = Number(record?.stamp?.sequence ?? 0);
+  return Number.isFinite(sequence) ? sequence : 0;
+}
+
+export function historyEntryFromRecord(record) {
+  return {
+    sequence: recordSequence(record),
+    commitmentHex: record?.commitmentHex ?? null,
+    txHash: record?.txHash ?? null,
+    expiresAt: record?.stamp?.expiresAt ?? null,
+    denied: recordIsDenied(record) ? 1 : 0,
+    botAddress: record?.botAddress || record?.identityPreimage?.botAddress || null,
+    fingerprintHash: record?.fingerprintHash ?? null,
+  };
+}
+
+function historyEntryKey(entry) {
+  return JSON.stringify({
+    sequence: entry?.sequence ?? null,
+    fingerprintHash: entry?.fingerprintHash ?? null,
+    botAddress: entry?.botAddress ?? null,
+    commitmentHex: entry?.commitmentHex ?? null,
+    txHash: entry?.txHash ?? null,
+    action: entry?.action ?? null,
+    at: entry?.at ?? null,
+    priorSequence: entry?.priorSequence ?? null,
+  });
+}
+
+function recordsEquivalent(left, right) {
+  return (
+    left.fingerprintHash === right.fingerprintHash &&
+    botIdOf(left) === botIdOf(right) &&
+    String(left.bodyHex || "") === String(right.bodyHex || "") &&
+    recordIsDenied(left) === recordIsDenied(right) &&
+    currentBotAddressSafe(left) === currentBotAddressSafe(right) &&
+    recordSequence(left) === recordSequence(right)
+  );
+}
+
+function currentBotAddressSafe(record) {
+  try {
+    return currentBotAddress(record);
+  } catch {
+    return null;
+  }
+}
+
+export function mergeRecordHistory(winner, records) {
+  const merged = [];
+  const seen = new Set();
+  const add = (entry) => {
+    if (!entry || typeof entry !== "object") return;
+    const key = historyEntryKey(entry);
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push(clone(entry));
+  };
+  for (const record of records) {
+    for (const entry of Array.isArray(record?.history) ? record.history : []) add(entry);
+  }
+  for (const record of records) {
+    if (!record || recordsEquivalent(record, winner)) continue;
+    add(historyEntryFromRecord(record));
+  }
+  return merged;
+}
+
+export function selectCurrentRecord(records) {
+  if (!Array.isArray(records) || records.length === 0) return null;
+  const maxSequence = Math.max(...records.map((record) => recordSequence(record)));
+  const latest = records.filter((record) => recordSequence(record) === maxSequence);
+  const distinct = [];
+  for (const record of latest) {
+    if (!distinct.some((item) => recordsEquivalent(item, record))) distinct.push(record);
+  }
+  if (distinct.length !== 1) {
+    throw badStore("Stamp store has ambiguous records for one bot.");
+  }
+  return distinct[0];
+}
+
+export function consolidateStampRecords(records) {
+  const groups = new Map();
+  const ungrouped = [];
+  for (const record of Array.isArray(records) ? records : []) {
+    const botId = botIdOf(record);
+    if (!botId) {
+      ungrouped.push(record);
+      continue;
+    }
+    if (!groups.has(botId)) groups.set(botId, []);
+    groups.get(botId).push(record);
+  }
+  const consolidated = [];
+  for (const group of groups.values()) {
+    const winner = clone(selectCurrentRecord(group));
+    winner.history = mergeRecordHistory(winner, group);
+    consolidated.push(winner);
+  }
+  const fingerprints = new Set(consolidated.map((record) => record.fingerprintHash));
+  for (const record of ungrouped) {
+    if (fingerprints.has(record.fingerprintHash)) {
+      throw badStore("Stamp store has ambiguous records for one bot.");
+    }
+    fingerprints.add(record.fingerprintHash);
+    consolidated.push(record);
+  }
+  return consolidated;
+}
+
+function recordsForBot(records, botId) {
+  if (!botId) return [];
+  return records.filter((record) => botIdOf(record) === botId);
+}
+
+function assertNoSharedBotAddress(records) {
+  const owners = new Map();
+  for (const record of records) {
+    const botId = botIdOf(record);
+    const addresses = recordBotAddresses(record, { strict: true });
+    const current = currentBotAddressSafe(record);
+    if (current) addresses.add(current);
+    for (const address of addresses) {
+      const existing = owners.get(address);
+      if (existing && existing !== botId) {
+        throw layoutError("Two different bots share the same Thyreos address.", "bot_address_conflict");
+      }
+      owners.set(address, botId);
+    }
+  }
+}
+
+function replaceBotRecord(records, incoming) {
+  const botId = botIdOf(incoming);
+  const related = recordsForBot(records, botId);
+  const others = records.filter((record) => !related.includes(record) && record.fingerprintHash !== incoming.fingerprintHash);
+  const next = clone(incoming);
+  next.history = mergeRecordHistory(next, [...related, next]);
+  const replaced = [...others, next];
+  assertNoSharedBotAddress(replaced);
+  return replaced;
 }
 
 function recordBotAddresses(record, { strict = false } = {}) {
@@ -369,7 +527,9 @@ function denylistEnvelope({ generation, denylist }) {
 }
 
 export function buildKvLayoutFromRecords(rawRecords, rawDenylist = []) {
-  const records = (Array.isArray(rawRecords) ? rawRecords : []).map((record) => normalizeRecord(record));
+  const records = consolidateStampRecords(
+    (Array.isArray(rawRecords) ? rawRecords : []).map((record) => normalizeRecord(record)),
+  );
   const denylist = normalizeDenylist(rawDenylist);
   const fingerprints = new Set();
   const botIds = new Set();
@@ -637,7 +797,7 @@ function wrapStore(backend) {
     },
     async loadStampByBotId(botId) {
       const state = await readState();
-      const record = Object.values(state.records).find((item) => item.botId === botId) || null;
+      const record = Object.values(state.records).find((item) => botIdOf(item) === botId) || null;
       if (record) assertVerifyOnly(record);
       return loadResult(record);
     },
@@ -645,9 +805,7 @@ function wrapStore(backend) {
       const state = await readState();
       const address = normalizeAddressHex(botAddressHex);
       const record =
-        Object.values(state.records).find(
-          (item) => item.botAddress === address || item.identityPreimage?.botAddress === address,
-        ) || null;
+        Object.values(state.records).find((item) => currentBotAddressSafe(item) === address) || null;
       if (record) assertVerifyOnly(record);
       return loadResult(record);
     },
@@ -655,13 +813,11 @@ function wrapStore(backend) {
       assertVerifyOnly(record);
       const normalized = normalizeRecord(record);
       const state = await readState();
-      const previous = state.records[normalized.fingerprintHash];
-      if (previous && (!normalized.history || normalized.history.length === 0) && previous.history) {
-        normalized.history = previous.history;
-      }
-      indexRecord(state, normalized);
+      const replaced = replaceBotRecord(Object.values(state.records), normalized);
+      state.records = {};
+      for (const item of replaced) indexRecord(state, item);
       await writeState(state);
-      return clone(normalized);
+      return clone(state.records[normalized.fingerprintHash]);
     },
     async listRecords() {
       const state = await readState();
@@ -882,30 +1038,24 @@ export function createKvStampStore(kvNamespace, options = {}) {
     async loadStamp(fingerprintHex) {
       const key = normalizeFingerprintHex(fingerprintHex);
       const layout = await readLayout();
+      if (!layout.fingerprints.includes(key)) return null;
       const loaded = await readEnvelope(`${KV_FP_PREFIX}${key}`, { layout, fingerprintHash: key });
-      if (!loaded) return null;
-      if (!layout.fingerprints.includes(key)) {
-        throw layoutError("Stamp KV fingerprint entry is not listed in the layout marker.");
-      }
+      if (!loaded) throw layoutError("Stamp KV layout lists a fingerprint with no record.");
       return loadResult(loaded.record);
     },
     async loadStampByBotId(botId) {
       const layout = await readLayout();
+      if (!layout.botIds.includes(botId)) return null;
       const loaded = await readEnvelope(`${KV_BOT_PREFIX}${botId}`, { layout, botId });
-      if (!loaded) return null;
-      if (!layout.botIds.includes(botId)) {
-        throw layoutError("Stamp KV bot entry is not listed in the layout marker.");
-      }
+      if (!loaded) throw layoutError("Stamp KV layout lists a bot id with no record.");
       return loadResult(loaded.record);
     },
     async loadStampByBotAddress(botAddressHex) {
       const address = normalizeAddressHex(botAddressHex);
       const layout = await readLayout();
+      if (!layout.addresses.includes(address)) return null;
       const loaded = await readEnvelope(`${KV_ADDR_PREFIX}${address}`, { layout, address });
-      if (!loaded) return null;
-      if (!layout.addresses.includes(address)) {
-        throw layoutError("Stamp KV addr entry is not listed in the layout marker.");
-      }
+      if (!loaded) throw layoutError("Stamp KV layout lists an address with no addr entry.");
       if (loaded.envelope.addressRole === "history" || currentBotAddress(loaded.record) !== address) {
         return null;
       }
@@ -915,22 +1065,24 @@ export function createKvStampStore(kvNamespace, options = {}) {
       assertVerifyOnly(record);
       const normalized = normalizeRecord(record);
       const existingState = await loadWriteState(writeOptions);
-      const existing = existingState.records;
-      const previous = existing.find((item) => item.fingerprintHash === normalized.fingerprintHash);
-      if (previous && (!normalized.history || normalized.history.length === 0) && previous.history) {
-        normalized.history = previous.history;
-      }
-      const next = existing.filter((item) => item.fingerprintHash !== normalized.fingerprintHash);
-      next.push(normalized);
+      const next = replaceBotRecord(existingState.records, normalized);
       await writeRecordsAndDenylist(next, existingState.denylist);
-      return clone(normalized);
+      return clone(next.find((item) => item.fingerprintHash === normalized.fingerprintHash));
     },
     async listRecords() {
-      return listRecordsFromLayout();
+      const markerRaw = await kvGet(kvNamespace, KV_LAYOUT_KEY);
+      if (markerRaw == null) {
+        const names = await listKvKeyNames(kvNamespace);
+        if (names && !names.some((name) => isRelevantStampKvKey(name))) {
+          return [];
+        }
+        throw layoutError("Stamp KV layout marker is missing.");
+      }
+      return consolidateStampRecords(await listRecordsFromLayout());
     },
     async snapshot() {
       const layout = await readLayout();
-      const records = await listRecordsFromLayout();
+      const records = consolidateStampRecords(await listRecordsFromLayout());
       const state = emptyState();
       for (const record of records) state.records[record.fingerprintHash] = record;
       state.denylist = await loadDenylistFromLayout(layout);
@@ -952,14 +1104,14 @@ export function createKvStampStore(kvNamespace, options = {}) {
       const added = normalizeDenylist(entries, { required: true });
       const existingState = await loadWriteState(writeOptions);
       const denylist = unionDenylist(existingState.denylist, added);
-      await writeRecordsAndDenylist(existingState.records, denylist);
+      await writeRecordsAndDenylist(consolidateStampRecords(existingState.records), denylist);
       return clone(denylist);
     },
     async removeDenylistEntry(fingerprintHex, writeOptions = {}) {
       const key = normalizeFingerprintHex(fingerprintHex);
       const existingState = await loadWriteState(writeOptions);
       const denylist = existingState.denylist.filter((item) => item !== key);
-      await writeRecordsAndDenylist(existingState.records, denylist);
+      await writeRecordsAndDenylist(consolidateStampRecords(existingState.records), denylist);
       return clone(denylist);
     },
   };

@@ -23,7 +23,7 @@ import { decodeStampBody, encodeStampBody } from "./stampCodec.mjs";
 import { assertVerifyOnly, computeBotIdentityFingerprint } from "./botIdentity.mjs";
 import { signedStampMessage, STAMP_CONTEXT } from "./botBatchIssuer.mjs";
 import { consumeReplayProof, DEFAULT_PROOF_SKEW_SECONDS } from "./replayStore.mjs";
-import { recordFingerprints, unionDenylist } from "./stampStore.mjs";
+import { botIdOf, recordFingerprints, unionDenylist } from "./stampStore.mjs";
 
 export const BOT_AUTH_DOMAIN = "abv/bot-auth/v1";
 export { DEFAULT_PROOF_SKEW_SECONDS };
@@ -429,6 +429,33 @@ export async function verifyRegisteredBot({
     assertVerifyOnly(record);
   } catch (err) {
     return fail(err.code || "signing_key_refused", err.message);
+  }
+  const currentAddress = normalizeHex(record.botAddress || record.identityPreimage?.botAddress);
+  if (!currentAddress || currentAddress !== botAddressHex) {
+    return fail("stamp_not_found", "No Thyreos stamp is stored for this bot.");
+  }
+  const currentFingerprint = normalizeHex(record.fingerprintHash);
+  if (botProof?.fingerprintHash && normalizeHex(botProof.fingerprintHash) !== currentFingerprint) {
+    return fail("stamp_not_found", "No Thyreos stamp is stored for this bot.");
+  }
+  try {
+    if (typeof store.loadStampByBotId === "function" && botIdOf(record)) {
+      const current = await maybe(store.loadStampByBotId(botIdOf(record)));
+      if (
+        current?.record &&
+        normalizeHex(current.record.fingerprintHash) !== currentFingerprint
+      ) {
+        return fail("stamp_not_found", "Stored stamp is not the current identity for this bot.");
+      }
+    }
+    if (typeof store.loadStamp === "function") {
+      const currentByFingerprint = await maybe(store.loadStamp(record.fingerprintHash));
+      if (!currentByFingerprint?.record) {
+        return fail("stamp_not_found", "Stored stamp is not the current identity for this bot.");
+      }
+    }
+  } catch (err) {
+    return fail(err.code === "gate_unconfigured" ? err.code : "gate_unconfigured", err.message || "Stamp store is unreadable.");
   }
 
   let body;

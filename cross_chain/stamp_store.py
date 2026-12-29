@@ -23,6 +23,168 @@ def _assert_verify_only_tree(value) -> None:
             _assert_verify_only_tree(item)
 
 
+def _bot_id_of(record: dict) -> str | None:
+    if not isinstance(record, dict):
+        return None
+    bot_id = record.get("botId")
+    if bot_id:
+        return str(bot_id)
+    preimage = record.get("identityPreimage")
+    if isinstance(preimage, dict) and preimage.get("profileId"):
+        return str(preimage.get("profileId"))
+    return None
+
+
+def _record_sequence(record: dict) -> int:
+    stamp = record.get("stamp") if isinstance(record, dict) else None
+    if not isinstance(stamp, dict):
+        return 0
+    try:
+        return int(stamp.get("sequence") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _record_denied(record: dict) -> bool:
+    if not isinstance(record, dict):
+        return False
+    stamp = record.get("stamp") if isinstance(record.get("stamp"), dict) else {}
+    if stamp.get("denied") in (1, True, "1"):
+        return True
+    if record.get("denied") in (1, True, "1"):
+        return True
+    if record.get("revoked") in (1, True, "1"):
+        return True
+    if stamp.get("revoked") in (1, True, "1"):
+        return True
+    return False
+
+
+def _current_address(record: dict) -> str | None:
+    if not isinstance(record, dict):
+        return None
+    value = record.get("botAddress")
+    if not value:
+        preimage = record.get("identityPreimage")
+        if isinstance(preimage, dict):
+            value = preimage.get("botAddress")
+    if not value:
+        return None
+    return str(value).strip().lower().removeprefix("0x")
+
+
+def _fingerprint_of(record: dict) -> str:
+    return normalize_fingerprint(record.get("fingerprintHash") or record.get("fingerprint")).hex()
+
+
+def _records_equivalent(left: dict, right: dict) -> bool:
+    return (
+        _fingerprint_of(left) == _fingerprint_of(right)
+        and _bot_id_of(left) == _bot_id_of(right)
+        and str(left.get("bodyHex") or "") == str(right.get("bodyHex") or "")
+        and _record_denied(left) == _record_denied(right)
+        and _current_address(left) == _current_address(right)
+        and _record_sequence(left) == _record_sequence(right)
+    )
+
+
+def _history_entry_from_record(record: dict) -> dict:
+    return {
+        "sequence": _record_sequence(record),
+        "commitmentHex": record.get("commitmentHex"),
+        "txHash": record.get("txHash"),
+        "expiresAt": (record.get("stamp") or {}).get("expiresAt")
+        if isinstance(record.get("stamp"), dict)
+        else None,
+        "denied": 1 if _record_denied(record) else 0,
+        "botAddress": record.get("botAddress")
+        or (
+            record.get("identityPreimage", {}).get("botAddress")
+            if isinstance(record.get("identityPreimage"), dict)
+            else None
+        ),
+        "fingerprintHash": record.get("fingerprintHash"),
+    }
+
+
+def _history_entry_key(entry: dict) -> str:
+    return json.dumps(
+        {
+            "sequence": entry.get("sequence"),
+            "fingerprintHash": entry.get("fingerprintHash"),
+            "botAddress": entry.get("botAddress"),
+            "commitmentHex": entry.get("commitmentHex"),
+            "txHash": entry.get("txHash"),
+            "action": entry.get("action"),
+            "at": entry.get("at"),
+            "priorSequence": entry.get("priorSequence"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _merge_history(winner: dict, records: list[dict]) -> list:
+    merged = []
+    seen = set()
+
+    def add(entry) -> None:
+        if not isinstance(entry, dict):
+            return
+        key = _history_entry_key(entry)
+        if key in seen:
+            return
+        seen.add(key)
+        merged.append(entry)
+
+    for record in records:
+        history = record.get("history")
+        if isinstance(history, list):
+            for entry in history:
+                add(entry)
+    for record in records:
+        if _records_equivalent(record, winner):
+            continue
+        add(_history_entry_from_record(record))
+    return merged
+
+
+def _select_current_record(records: list[dict]) -> dict:
+    max_sequence = max(_record_sequence(record) for record in records)
+    latest = [record for record in records if _record_sequence(record) == max_sequence]
+    distinct = []
+    for record in latest:
+        if not any(_records_equivalent(item, record) for item in distinct):
+            distinct.append(record)
+    if len(distinct) != 1:
+        raise StampRejected("bad_store")
+    return distinct[0]
+
+
+def consolidate_stamp_records(records: list[dict]) -> list[dict]:
+    groups: dict[str, list[dict]] = {}
+    ungrouped: list[dict] = []
+    for record in records:
+        bot_id = _bot_id_of(record)
+        if not bot_id:
+            ungrouped.append(record)
+            continue
+        groups.setdefault(bot_id, []).append(record)
+    consolidated: list[dict] = []
+    for group in groups.values():
+        winner = dict(_select_current_record(group))
+        winner["history"] = _merge_history(winner, group)
+        consolidated.append(winner)
+    fingerprints = {_fingerprint_of(record) for record in consolidated}
+    for record in ungrouped:
+        fingerprint = _fingerprint_of(record)
+        if fingerprint in fingerprints:
+            raise StampRejected("bad_store")
+        fingerprints.add(fingerprint)
+        consolidated.append(record)
+    return consolidated
+
+
 class DurableStampStore:
     """File-backed stamp store. load_stamp is the verify_stamp source API."""
 
@@ -41,11 +203,11 @@ class DurableStampStore:
             raise StampRejected("bad_store") from exc
         _assert_verify_only_tree(data)
         if isinstance(data, list):
-            records = {}
+            collected = []
             for record in data:
                 _assert_verify_only_tree(record)
-                fingerprint = normalize_fingerprint(record["fingerprintHash"]).hex()
-                records[fingerprint] = record
+                collected.append(record)
+            records = {_fingerprint_of(record): record for record in consolidate_stamp_records(collected)}
             return {"version": 1, "records": records}
         if not isinstance(data, dict):
             raise StampRejected("bad_store")
@@ -57,31 +219,29 @@ class DurableStampStore:
             raise StampRejected("bad_store")
         records = data["records"]
         if isinstance(records, list):
-            mapped = {}
+            collected = []
             for record in records:
                 _assert_verify_only_tree(record)
-                fingerprint = normalize_fingerprint(record["fingerprintHash"]).hex()
-                mapped[fingerprint] = record
-            records = mapped
-        if not isinstance(records, dict):
+                collected.append(record)
+        elif isinstance(records, dict):
+            collected = []
+            for record in records.values():
+                _assert_verify_only_tree(record)
+                collected.append(record)
+        else:
             raise StampRejected("bad_store")
-        return {"version": data.get("version", 1), "records": records}
+        mapped = {_fingerprint_of(record): record for record in consolidate_stamp_records(collected)}
+        return {"version": data.get("version", 1), "records": mapped}
 
     def _record_for(self, fingerprint) -> dict | None:
         key = normalize_fingerprint(fingerprint).hex()
         state = self._read_state()
         record = state["records"].get(key)
         if record is None:
-            for item in state["records"].values():
-                try:
-                    if normalize_fingerprint(item.get("fingerprintHash")).hex() == key:
-                        record = item
-                        break
-                except (StampRejected, AttributeError, TypeError):
-                    continue
-        if record is None:
             return None
         _assert_verify_only_tree(record)
+        if _fingerprint_of(record) != key:
+            return None
         return record
 
     def load_stamp(self, fingerprint: bytes | str):

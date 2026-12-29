@@ -111,6 +111,20 @@ This binds the bot profile id, the ML-DSA-87 Thyreos address, and the Base Sepol
 - `identityIsDenied`, reinstatement, and `verifyRegisteredBot` check the current fingerprint, the decoded stamp fingerprint when it differs, and every `fingerprintHash` in record history. A historical fingerprint on the denylist blocks rerun, renewal, reinstatement, and the gate.
 - Reinstatement is a separate operator action: `reinstateBotStamp` or CLI `--reinstate <profileId> --operator-confirm reinstating-<profileId>`. Without that confirmation the issuer refuses. Reinstatement writes a new stamp with `denied = 0`, `sequence = priorSequence + 1`, keeps history, records the reinstatement in history, and anchors or dry-runs. A later rerun then skips as already anchored. A fingerprint that is still on the stored denylist cannot be reinstated.
 
+## Identity change
+
+A bot identity changes when the Thyreos bot key or address changes, or when the Base Sepolia ERC-8004 agent id changes. Issuance, renewal, and reinstatement keep exactly one current record per bot. The previous record is replaced atomically. History keeps the union of every prior fingerprint and bot address. The stored denylist and unrelated bots stay in place.
+
+`loadStamp`, `loadStampByBotAddress`, `loadStampByBotId`, and `DurableStampStore.load_stamp` accept only the current fingerprint and current address. A superseded fingerprint or old bot address does not authenticate. `verifyRegisteredBot` refuses a superseded record even if a custom store returns one. It compares the loaded record with `loadStampByBotId` and does not list KV keys on each request.
+
+If a store already holds more than one record for the same bot, reads pick the unique record with the highest `stamp.sequence` and merge history from every record of that bot. JavaScript and Python use that same order. Two distinct records that share the latest sequence fail closed. Reads do not rewrite the store. The next non-dry write persists the consolidated record. A dry run writes nothing.
+
+KV sync succeeds after an identity change, whether or not the bot key changed. Historical addresses stay in the layout so `/api/thyreos/session` still refuses old bot keys. Leftover `fp:`, `bot:`, or `addr:` values from an earlier sync are ignored unless the current layout lists them. A listed key that is missing or inconsistent still fails closed.
+
+If a bot returns to a previous identity, the newest stamp is the accepted record. History is kept, and the older stamp is not revived. Different bots still cannot share an address.
+
+A denied current bot stays denied on rerun and renewal, including when the next registration changes identity. Denylisting any current or historical fingerprint blocks issuance, renewal, reinstatement, and the gate. When legacy records are consolidated, a superseded old record does not override a newer denial or a newer reinstatement. Explicit reinstatement works after denylist entries are removed, including reinstatement to a changed identity, and old identities stay invalid.
+
 ## Key custody
 
 - The attestor ML-DSA-87 signing key stays offline. The batch issuer receives signatures only through a `signStamp(messageBytes, contextLabel)` callback.
@@ -203,7 +217,7 @@ Error codes include: `stamp_not_found`, `expired`, `denied`, `sequence_regressed
 
 When `verifyOnChain` is true, the gate reads only `https://testnet.thyreos.dev/v1/tx/<txHash>` and checks `included === true` plus the 32-byte commitment.
 
-Python independent source: `cross_chain/stamp_store.py` `DurableStampStore(path).load_stamp(fingerprint)` reads the same JSON file written by `bot_registration/src/stampStore.mjs` and can be passed as `source=` to `cross_chain.stamp_v1.verify_stamp`. A missing, empty, truncated, or shapeless store file is refused with `bad_store` rather than treated as an empty roster. A store that also carries a `denylist` array remains readable. A present denylist that is not a list is refused with `bad_store`.
+Python independent source: `cross_chain/stamp_store.py` `DurableStampStore(path).load_stamp(fingerprint)` reads the same JSON file written by `bot_registration/src/stampStore.mjs` and can be passed as `source=` to `cross_chain.stamp_v1.verify_stamp`. A missing, empty, truncated, or shapeless store file is refused with `bad_store` rather than treated as an empty roster. A store that also carries a `denylist` array remains readable. A present denylist that is not a list is refused with `bad_store`. The reader returns only the current stamp for a bot. A superseded fingerprint is not accepted. Duplicate records for one bot are resolved by the highest sequence, and ambiguous duplicates fail closed with `bad_store`.
 
 ## Batch issuer CLI
 

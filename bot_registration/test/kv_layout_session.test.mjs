@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, before, after } from "node:test";
@@ -709,8 +709,7 @@ describe("KV layout sync and human session key checks", () => {
     const second = makeWallet();
     try {
       const loaded = await first.store.loadStampByBotId(first.profileId);
-      const snapshot = createSnapshotStampStore(await first.store.snapshot());
-      await snapshot.putRecord({
+      const conflictRecord = {
         ...loaded.record,
         botId: "synth-bot-kv-b",
         fingerprintHash: "ab".repeat(32),
@@ -719,12 +718,26 @@ describe("KV layout sync and human session key checks", () => {
           profileId: "synth-bot-kv-b",
         },
         stamp: { ...loaded.record.stamp, botId: "synth-bot-kv-b", fingerprintHash: "ab".repeat(32) },
-      });
+      };
+      const snapshot = createSnapshotStampStore(await first.store.snapshot());
+      await assert.rejects(() => snapshot.putRecord(conflictRecord), (err) => err.code === "bot_address_conflict");
       const conflictPath = path.join(tmp, "conflict-store.json");
-      const conflictStore = createFileStampStore(conflictPath);
-      for (const record of await snapshot.listRecords()) {
-        await conflictStore.putRecord(record);
-      }
+      await writeFile(
+        conflictPath,
+        `${JSON.stringify(
+          {
+            version: 1,
+            records: {
+              [loaded.record.fingerprintHash]: loaded.record,
+              [conflictRecord.fingerprintHash]: conflictRecord,
+            },
+            denylist: [],
+          },
+          null,
+          2,
+        )}\n`,
+        "utf8",
+      );
       await assert.rejects(
         () => exportStampStoreToKvBulkFile(conflictPath, path.join(tmp, "conflict.bulk.json")),
         (err) => err.code === "bot_address_conflict",
