@@ -12,7 +12,7 @@ This folder has zero dependency on `apps/thyreos-test-app/`.
 - `src/stampStore.mjs`: atomic file store, snapshot store, and KV adapter. Verify-only.
 - `src/replayStore.mjs`: single-use proof replay store.
 - `src/botGate.mjs`: `verifyRegisteredBot`.
-- `src/botBatchIssuer.mjs` and `scripts/issue-bot-stamps.mjs`: idempotent batch issuer.
+- `src/botBatchIssuer.mjs` and `scripts/issue-bot-stamps.mjs`: idempotent batch issuer. Denied bots stay denied. Reinstatement requires `--reinstate <profileId> --operator-confirm reinstating-<profileId>`.
 - `src/botAnchorClient.mjs`: `submitGatedBotAnchor`. Keys stay in caller memory.
 - `worker.mjs`: gated Cloudflare Worker wrapping unmodified shared 1.3.0.
 
@@ -30,6 +30,8 @@ Tests use synthetic bots and ephemeral in-memory keys only.
 
 Registered bots open `/api/agentbv/bot/session`. The first WebSocket frame must be `bot_auth`. The Worker calls `verifyRegisteredBot` before any Thyreos node TCP connection.
 
-Human testers use `/api/thyreos/session`. Set `REQUIRE_HUMAN_CHECK` to `true` to require Cloudflare Turnstile on that route.
+Human testers use `/api/thyreos/session`. Set `REQUIRE_HUMAN_CHECK` to `true` to require Cloudflare Turnstile on that route. The Worker refuses a submit whose authenticated `publicKey` is a known bot key, including denied, expired, and historical bot keys. The check applies when `ENFORCE_BOT_GATE` is true and whenever a stamp store is configured. A missing store or lookup error fails closed.
+
+Denied bots stay denied on issuer rerun, `--renew`, the renewal window, and expiry. Use `--reinstate <profileId> --operator-confirm reinstating-<profileId>` to issue a new `denied = 0` stamp.
 
 See `docs/agent_bv_bot_registration.md`.

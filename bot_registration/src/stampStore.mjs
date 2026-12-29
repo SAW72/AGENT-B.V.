@@ -162,7 +162,81 @@ function normalizeRecord(record) {
     anchoredAt: record.anchoredAt ?? null,
     priorSequence: record.priorSequence ?? null,
     history: Array.isArray(record.history) ? record.history : [],
+    denied: record.denied,
+    revoked: record.revoked,
   };
+}
+
+export function recordIsDenied(record) {
+  if (!record || typeof record !== "object") return false;
+  if (Number(record.stamp?.denied) === 1) return true;
+  if (record.denied === 1 || record.denied === true || record.denied === "1") return true;
+  if (record.revoked === true || record.revoked === 1 || record.revoked === "1") return true;
+  if (record.stamp?.revoked === true || Number(record.stamp?.revoked) === 1) return true;
+  return false;
+}
+
+function recordBotAddresses(record) {
+  const addresses = new Set();
+  const add = (value) => {
+    if (!value) return;
+    try {
+      addresses.add(normalizeAddressHex(value));
+    } catch {
+      // Ignore malformed historical addresses; current lookup still uses valid ones.
+    }
+  };
+  add(record?.botAddress);
+  add(record?.identityPreimage?.botAddress);
+  for (const entry of Array.isArray(record?.history) ? record.history : []) {
+    if (!entry || typeof entry !== "object") continue;
+    add(entry.botAddress);
+    add(entry.identityPreimage?.botAddress);
+  }
+  return addresses;
+}
+
+export function recordHasBotAddress(record, botAddressHex) {
+  const address = normalizeAddressHex(botAddressHex);
+  return recordBotAddresses(record).has(address);
+}
+
+export async function knownBotAddressInStore(store, botAddressHex) {
+  if (!store) {
+    throw Object.assign(new Error("Stamp store is missing."), { code: "stamp_store_unconfigured" });
+  }
+  const address = normalizeAddressHex(botAddressHex);
+  let scanned = false;
+  if (typeof store.listRecords === "function") {
+    const records = await store.listRecords();
+    scanned = true;
+    if (!Array.isArray(records)) {
+      throw Object.assign(new Error("Stamp store records are unreadable."), {
+        code: "bot_key_lookup_failed",
+      });
+    }
+    for (const record of records) {
+      if (!record || typeof record !== "object") {
+        throw Object.assign(new Error("Stamp record is unreadable."), { code: "bot_key_lookup_failed" });
+      }
+      assertVerifyOnly(record);
+      if (recordHasBotAddress(record, address)) return true;
+    }
+  }
+  if (typeof store.loadStampByBotAddress === "function") {
+    const loaded = await store.loadStampByBotAddress(address);
+    scanned = true;
+    if (loaded?.record) {
+      assertVerifyOnly(loaded.record);
+      if (recordHasBotAddress(loaded.record, address)) return true;
+    }
+  }
+  if (!scanned) {
+    throw Object.assign(new Error("Stamp store cannot look up bot keys."), {
+      code: "bot_key_lookup_failed",
+    });
+  }
+  return false;
 }
 
 function loadResult(record) {

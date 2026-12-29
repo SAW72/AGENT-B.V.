@@ -17,6 +17,11 @@ import {
 } from "./shared/thyreos-client/relay.mjs";
 import { DEFAULT_SESSION_IDLE_TIMEOUT_MS } from "./shared/thyreos-client/version.mjs";
 import {
+  bytesToHex,
+  deriveThyreosAddress,
+  hexToBytes,
+} from "./shared/thyreos-client/wallet.mjs";
+import {
   handleAgentBvGateVerify,
   resolveGateStore,
   verifyRegisteredBot,
@@ -25,6 +30,7 @@ import {
   createDurableObjectReplayHelper,
   createMemoryReplayStore,
 } from "./src/replayStore.mjs";
+import { knownBotAddressInStore } from "./src/stampStore.mjs";
 
 export const BOT_SESSION_PATH = "/api/agentbv/bot/session";
 export const TURNSTILE_SITEVERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
@@ -95,6 +101,137 @@ function parseDenylist(env) {
   if (!env?.AGENTBV_DENYLIST_JSON) return [];
   const parsed = JSON.parse(env.AGENTBV_DENYLIST_JSON);
   return Array.isArray(parsed) ? parsed : [];
+}
+
+function stampStoreConfigured(env = {}) {
+  return Boolean(env.AGENTBV_STAMP_STORE || env.AGENTBV_STAMP_STORE_JSON);
+}
+
+export function enforceHumanBotKeyCheck(env = {}) {
+  return enforceBotGate(env) || stampStoreConfigured(env);
+}
+
+function isHex(value, length) {
+  return typeof value === "string" && value.length === length && /^[0-9a-f]+$/.test(value);
+}
+
+function claimsSubmitFrame(parsed) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  if (parsed.type && parsed.type !== "submit") return false;
+  return true;
+}
+
+export async function inspectHumanSessionSubmit(data, env = {}) {
+  let parsed;
+  try {
+    parsed = JSON.parse(decodeSocketMessage(data));
+  } catch {
+    return { forward: true };
+  }
+  if (!claimsSubmitFrame(parsed)) return { forward: true };
+  const publicKey = normalizeHex(parsed.publicKey);
+  if (!isHex(publicKey, 5184)) {
+    return {
+      forward: false,
+      code: "bad_request",
+      error: "Submit publicKey could not be determined.",
+    };
+  }
+  if (!enforceHumanBotKeyCheck(env)) return { forward: true };
+  try {
+    const store = await resolveGateStore(env);
+    if (!store) {
+      return {
+        forward: false,
+        code: "stamp_store_unconfigured",
+        error: "Stamp store is missing.",
+      };
+    }
+    const botAddressHex = bytesToHex(deriveThyreosAddress(hexToBytes(publicKey)));
+    const known = await knownBotAddressInStore(store, botAddressHex);
+    if (known) {
+      return {
+        forward: false,
+        code: "known_bot_key",
+        error: "Known bot keys cannot use the human session route.",
+      };
+    }
+    return { forward: true };
+  } catch (err) {
+    return {
+      forward: false,
+      code: err.code === "stamp_store_unconfigured" ? err.code : "bot_key_lookup_failed",
+      error: "Bot key lookup failed.",
+    };
+  }
+}
+
+function wrapHumanSessionSocket(server, env) {
+  const listeners = { message: [], close: [], error: [] };
+  let refused = false;
+  let closed = false;
+
+  function notify(type, event) {
+    for (const fn of listeners[type] || []) fn(event);
+  }
+
+  return {
+    accept() {
+      server.accept();
+      server.addEventListener("message", (event) => {
+        void (async () => {
+          if (refused || closed) return;
+          const decision = await inspectHumanSessionSubmit(event.data, env);
+          if (refused || closed) return;
+          if (decision.forward) {
+            notify("message", event);
+            return;
+          }
+          refused = true;
+          try {
+            server.send(
+              JSON.stringify({
+                type: "result",
+                ok: false,
+                code: decision.code,
+                error: decision.error,
+              }),
+            );
+            server.close(1011, "refused");
+          } catch {
+            // Socket may already be closed.
+          }
+          closed = true;
+          notify("close", {});
+        })();
+      });
+      server.addEventListener("close", () => {
+        closed = true;
+        notify("close", {});
+      });
+      server.addEventListener("error", () => {
+        closed = true;
+        notify("error", {});
+      });
+    },
+    send(data) {
+      if (refused || closed) return;
+      server.send(data);
+    },
+    close(code, reason) {
+      if (closed) return;
+      closed = true;
+      try {
+        server.close(code, reason);
+      } catch {
+        // Already closed.
+      }
+    },
+    addEventListener(type, fn) {
+      if (!listeners[type]) listeners[type] = [];
+      listeners[type].push(fn);
+    },
+  };
 }
 
 async function resolveReplayStore(env = {}) {
@@ -259,7 +396,8 @@ export class ThyreosNodeSession extends DurableObject {
     this.liveSockets.add(server);
     const idleTimeoutMs = sessionIdleTimeoutMs(this.env);
     const connectTcp = this.env?.__TEST_CONNECT_TCP || this.connectTcp;
-    attachThyreosSessionWebSocket(server, { connectTcp, idleTimeoutMs }).finally(() => {
+    const guarded = wrapHumanSessionSocket(server, this.env || {});
+    attachThyreosSessionWebSocket(guarded, { connectTcp, idleTimeoutMs }).finally(() => {
       this.liveSockets.delete(server);
     });
     return new Response(null, { status: 101, webSocket: client });

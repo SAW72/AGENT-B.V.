@@ -17,10 +17,22 @@ The shared Thyreos client in `bot_registration/shared/thyreos-client/` is the un
 A relay cannot tell a bot from a human on an unauthenticated route. Identification uses three separate controls:
 
 1. Registered bots use the dedicated cryptographic route `/api/agentbv/bot/session`. The first WebSocket frame is `bot_auth`. `verifyRegisteredBot` runs before any Thyreos node TCP connection.
-2. Human testers use `/api/thyreos/session`. When `REQUIRE_HUMAN_CHECK` is `true`, that route requires Cloudflare Turnstile.
+2. Human testers use `/api/thyreos/session`. When `REQUIRE_HUMAN_CHECK` is `true`, that route requires Cloudflare Turnstile. The Worker inspects the `publicKey` in the client submit frame on that WebSocket session. If that key is a known bot key, the submit is refused and is not forwarded to the node.
 3. Split-connection submit endpoints `GET /api/thyreos/challenge`, `POST /api/thyreos/anchor`, and `POST /api/thyreos/transfer` are disabled while `ENFORCE_BOT_GATE` is `true`.
 
 Human testers never obtain registered-bot status.
+
+## Human route bot-key refusal
+
+`/api/thyreos/session` still uses unmodified shared 1.3.0 `attachThyreosSessionWebSocket`. The Worker wraps the server-side WebSocket, holds the client submit frame until the bot-key lookup finishes, and forwards the frame only when the authenticated key is not a known bot key.
+
+The lookup uses the `publicKey` that actually authenticated on that session: the key in the submit frame used for AUTH and SUBMIT. Other claimed identities are ignored.
+
+A key is known when its Thyreos address appears in any stored record for that bot, including denied, expired, revoked, and historical records. History entries keep `botAddress` so a replaced key stays known.
+
+The check applies when `ENFORCE_BOT_GATE` is true (the default) and whenever a stamp store is configured. If the store is missing, the lookup errors, or a record is unreadable, the Worker fails closed: it refuses the submit with `stamp_store_unconfigured` or `bot_key_lookup_failed` and does not forward AUTH or SUBMIT. A submit frame whose `publicKey` cannot be determined is refused with `bad_request`. A known bot key is refused with `known_bot_key`.
+
+Humans whose keys are not known bot keys still use this route. Turnstile behavior is unchanged.
 
 ## What remains bypassable
 
@@ -61,7 +73,9 @@ This binds the bot profile id, the ML-DSA-87 Thyreos address, and the Base Sepol
 - Renewal window: the last 7 days (`STAMP_RENEWAL_WINDOW_SECONDS = 604800`), or an explicit renew.
 - Renewal writes `sequence = priorSequence + 1` and stores the previous sequence as `priorSequence`.
 - The gate fails closed when `issuedAt <= now < expiresAt` is false (`expired`).
-- Revocation is `denied = 1` on the stamp, or a fingerprint on the denylist. Both return `denied`.
+- Revocation is `denied = 1` on the stamp, a record-level revoked or denied marker, or a fingerprint on the denylist. Both return `denied`.
+- A denied bot stays denied. A batch rerun, `--renew`, the renewal window, and expiry do not issue, renew, sign, or anchor a denied bot. The issuer looks up the bot by `profileId`, Thyreos address, and fingerprint, so a changed Base agent id cannot bypass denial. The per-bot status is `skipped_denied`, counted separately as `skippedDenied`. The stored `bodyHex`, `commitmentHex`, `txHash`, and `denied = 1` stay unchanged.
+- Reinstatement is a separate operator action: `reinstateBotStamp` or CLI `--reinstate <profileId> --operator-confirm reinstating-<profileId>`. Without that confirmation the issuer refuses. Reinstatement writes a new stamp with `denied = 0`, `sequence = priorSequence + 1`, keeps history, records the reinstatement in history, and anchors or dry-runs. A later rerun then skips as already anchored.
 
 ## Key custody
 
@@ -170,11 +184,12 @@ node scripts/issue-bot-stamps.mjs \
   --dry-run
 ```
 
-Default is dry-run. `--anchor` submits zero-amount Thyreos testnet anchors through the shared client session path. `--broadcast` is refused.
+Default is dry-run. `--anchor` submits zero-amount Thyreos testnet anchors through the shared client session path. `--broadcast` is refused. `--renew` does not reinstate a denied bot. Reinstate with `--reinstate <profileId> --operator-confirm reinstating-<profileId>`.
 
 The issuer is idempotent:
 
 - An unexpired, non-denied stamp whose Thyreos tx is included with a matching commitment is skipped as `skipped_already_anchored`.
+- A denied or denylisted bot is skipped as `skipped_denied` and is not signed or anchored.
 - A stored tx that is not yet included is reported as `pending_on_chain` and is not submitted again.
 - Each successful anchor is written to the durable store immediately, so a partial batch can resume without duplicate anchors.
 - Missing minted agent ids are refused. `dryRun.call.provisionalAgentId` is refused unless `--allow-provisional-for-test` is set.

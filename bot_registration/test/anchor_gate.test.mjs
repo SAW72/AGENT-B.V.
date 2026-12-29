@@ -177,6 +177,7 @@ function connectTcpFactory(port, counter) {
 }
 
 function startConnectionBoundNode() {
+  const commands = { chain: 0, challenge: 0, auth: 0, submit: 0 };
   const server = net.createServer((socket) => {
     let buffer = "";
     let challenge = null;
@@ -188,15 +189,18 @@ function startConnectionBoundNode() {
         buffer = buffer.slice(idx + 1);
         if (!line) continue;
         if (line === "CHAIN") {
+          commands.chain += 1;
           socket.write(`CHAIN ${PINNED_CHAIN_ID}\n`);
           continue;
         }
         if (line === "CHALLENGE") {
+          commands.challenge += 1;
           challenge = randomBytes(32).toString("hex");
           socket.write(`CHALLENGE ${challenge}\n`);
           continue;
         }
         if (line.startsWith("AUTH ")) {
+          commands.auth += 1;
           const nonce = line.trim().split(/\s+/).at(-1);
           if (!challenge || nonce !== challenge) {
             socket.write("REJECT replay\n");
@@ -207,6 +211,7 @@ function startConnectionBoundNode() {
           continue;
         }
         if (line.startsWith("SUBMIT ")) {
+          commands.submit += 1;
           const parts = line.trim().split(/\s+/);
           const commitment = parts[1];
           const nonce = Number(parts[3]);
@@ -227,7 +232,7 @@ function startConnectionBoundNode() {
   });
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
-      resolve({ server, port: server.address().port });
+      resolve({ server, port: server.address().port, commands });
     });
   });
 }
@@ -649,6 +654,7 @@ describe("gated bot anchor path", () => {
         ENFORCE_BOT_GATE: "true",
         REQUIRE_HUMAN_CHECK: "true",
         TURNSTILE_SECRET_KEY: "test-secret",
+        AGENTBV_STAMP_STORE_JSON: JSON.stringify({ version: 1, records: {} }),
         __TEST_CONNECT_TCP: connectTcp,
       };
       baseEnv.THYREOS_NODE_SESSION = doNamespace(ThyreosNodeSession, baseEnv);
@@ -722,6 +728,7 @@ describe("gated bot anchor path", () => {
       const openEnv = {
         ENFORCE_BOT_GATE: "true",
         REQUIRE_HUMAN_CHECK: "false",
+        AGENTBV_STAMP_STORE_JSON: JSON.stringify({ version: 1, records: {} }),
         __TEST_CONNECT_TCP: connectTcp,
       };
       openEnv.THYREOS_NODE_SESSION = doNamespace(ThyreosNodeSession, openEnv);
@@ -734,6 +741,165 @@ describe("gated bot anchor path", () => {
       assert.equal(open.status, 101);
     } finally {
       wipeAll(human);
+    }
+  });
+
+  async function submitHumanSession(env, wallet) {
+    const opened = await worker.fetch(
+      new Request("https://agentbv.test/api/thyreos/session", {
+        headers: { Upgrade: "websocket" },
+      }),
+      env,
+    );
+    assert.equal(opened.status, 101);
+    const ws = opened.webSocket;
+    ws.accept();
+    const challenge = await new Promise((resolve, reject) => {
+      ws.addEventListener("message", (event) => resolve(JSON.parse(event.data)));
+      setTimeout(() => reject(new Error("human challenge timeout")), 5000);
+    });
+    assert.equal(challenge.type, "challenge");
+    const handshake = signHandshake({
+      wallet,
+      chainIdHex: PINNED_CHAIN_ID,
+      challengeNonce: challenge.challenge,
+    });
+    const commitment = "55".repeat(32);
+    const signed = signAnchor({
+      wallet,
+      chainIdHex: PINNED_CHAIN_ID,
+      commitment,
+      nonce: 0,
+    });
+    return new Promise((resolve, reject) => {
+      ws.addEventListener("message", (event) => {
+        const parsed = JSON.parse(event.data);
+        if (parsed.type === "result") resolve(parsed);
+      });
+      ws.send(
+        JSON.stringify({
+          type: "submit",
+          publicKey: wallet.publicKeyHex,
+          handshakeSignature: handshake.signatureHex,
+          challengeNonce: challenge.challenge,
+          commitment,
+          nonce: 0,
+          anchorSignature: signed.signatureHex,
+        }),
+      );
+      setTimeout(() => reject(new Error("human result timeout")), 5000);
+    });
+  }
+
+  it("refuses known bot keys on the human session and still lets humans anchor", async () => {
+    const ctx = await issueLiveBot({ profileId: "synth-bot-human-route" });
+    const human = makeWallet();
+    try {
+      const env = await snapshotEnv(ctx, connectTcp);
+      const beforeAuth = node.commands.auth;
+      const beforeSubmit = node.commands.submit;
+      const refused = await submitHumanSession(env, ctx.bot);
+      assert.equal(refused.ok, false);
+      assert.equal(refused.code, "known_bot_key");
+      assert.equal(node.commands.auth, beforeAuth);
+      assert.equal(node.commands.submit, beforeSubmit);
+
+      const loaded = ctx.loaded.record;
+      const deniedStamp = { ...loaded.stamp, denied: 1 };
+      const deniedBody = encodeStampBody(deniedStamp);
+      const deniedSig = await signWithWallet(ctx.attestor)(signedStampMessage(deniedBody), STAMP_CONTEXT);
+      const deniedRecord = {
+        ...loaded,
+        stamp: deniedStamp,
+        bodyHex: bytesToHex(deniedBody),
+        commitmentHex: stampCommitmentHex(deniedBody),
+        signatureHex: bytesToHex(deniedSig),
+      };
+      const deniedStore = createSnapshotStampStore({
+        version: 1,
+        records: { [deniedRecord.fingerprintHash]: deniedRecord },
+      });
+      const deniedEnv = makeEnv({
+        store: deniedStore,
+        attestor: ctx.attestor,
+        connectTcp,
+        extra: { AGENTBV_STAMP_STORE_JSON: JSON.stringify(await deniedStore.snapshot()) },
+      });
+      const denied = await submitHumanSession(deniedEnv, ctx.bot);
+      assert.equal(denied.code, "known_bot_key");
+      assert.equal(node.commands.auth, beforeAuth);
+      assert.equal(node.commands.submit, beforeSubmit);
+
+      const past = Math.floor(Date.now() / 1000) - 40 * 24 * 3600;
+      const expiredCtx = await issueLiveBot({ now: past, profileId: "synth-bot-human-expired" });
+      try {
+        const expiredEnv = await snapshotEnv(expiredCtx, connectTcp);
+        const expired = await submitHumanSession(expiredEnv, expiredCtx.bot);
+        assert.equal(expired.code, "known_bot_key");
+        assert.equal(node.commands.auth, beforeAuth);
+        assert.equal(node.commands.submit, beforeSubmit);
+      } finally {
+        wipeAll(expiredCtx.bot, expiredCtx.attestor);
+      }
+
+      const historyRecord = {
+        ...loaded,
+        botAddress: "11".repeat(32),
+        identityPreimage: { ...loaded.identityPreimage, botAddress: "11".repeat(32) },
+        history: [
+          {
+            sequence: 1,
+            botAddress: loaded.botAddress,
+            commitmentHex: loaded.commitmentHex,
+            txHash: loaded.txHash,
+          },
+        ],
+      };
+      const historyStore = createSnapshotStampStore({
+        version: 1,
+        records: { [historyRecord.fingerprintHash]: historyRecord },
+      });
+      const historyEnv = makeEnv({
+        store: historyStore,
+        attestor: ctx.attestor,
+        connectTcp,
+        extra: { AGENTBV_STAMP_STORE_JSON: JSON.stringify(await historyStore.snapshot()) },
+      });
+      const historical = await submitHumanSession(historyEnv, ctx.bot);
+      assert.equal(historical.code, "known_bot_key");
+      assert.equal(node.commands.auth, beforeAuth);
+      assert.equal(node.commands.submit, beforeSubmit);
+
+      const errorEnv = makeEnv({
+        store: ctx.store,
+        attestor: ctx.attestor,
+        connectTcp,
+        extra: { AGENTBV_STAMP_STORE_JSON: "{not-json" },
+      });
+      const lookupError = await submitHumanSession(errorEnv, human);
+      assert.equal(lookupError.ok, false);
+      assert.equal(lookupError.code, "bot_key_lookup_failed");
+      assert.equal(node.commands.auth, beforeAuth);
+      assert.equal(node.commands.submit, beforeSubmit);
+
+      const missingEnv = makeEnv({
+        store: ctx.store,
+        attestor: ctx.attestor,
+        connectTcp,
+        extra: { AGENTBV_STAMP_STORE_JSON: null },
+      });
+      const missing = await submitHumanSession(missingEnv, human);
+      assert.equal(missing.ok, false);
+      assert.equal(missing.code, "stamp_store_unconfigured");
+      assert.equal(node.commands.auth, beforeAuth);
+      assert.equal(node.commands.submit, beforeSubmit);
+
+      const humanResult = await submitHumanSession(env, human);
+      assert.equal(humanResult.ok, true);
+      assert.equal(node.commands.auth, beforeAuth + 1);
+      assert.equal(node.commands.submit, beforeSubmit + 1);
+    } finally {
+      wipeAll(ctx.bot, ctx.attestor, human);
     }
   });
 });

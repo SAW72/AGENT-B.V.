@@ -19,7 +19,8 @@ import {
   createKvStampStore,
   createSnapshotStampStore,
 } from "../src/stampStore.mjs";
-import { issueBotStamps } from "../src/botBatchIssuer.mjs";
+import { issueBotStamps, reinstateBotStamp, reinstateConfirmToken, signedStampMessage, STAMP_CONTEXT } from "../src/botBatchIssuer.mjs";
+import { encodeStampBody, stampCommitmentHex } from "../src/stampCodec.mjs";
 import { createMemoryReplayStore } from "../src/replayStore.mjs";
 import {
   createMemoryAnchor,
@@ -366,6 +367,243 @@ describe("batch issuer", () => {
     } finally {
       wipeAll(bot, attestor);
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+async function denyStoredBot(store, attestor, profileId) {
+  const loaded = await store.loadStampByBotId(profileId);
+  const deniedStamp = { ...loaded.record.stamp, denied: 1 };
+  const deniedBody = encodeStampBody(deniedStamp);
+  const deniedSig = await signWithWallet(attestor)(signedStampMessage(deniedBody), STAMP_CONTEXT);
+  const deniedRecord = {
+    ...loaded.record,
+    stamp: deniedStamp,
+    bodyHex: bytesToHex(deniedBody),
+    commitmentHex: stampCommitmentHex(deniedBody),
+    signatureHex: bytesToHex(deniedSig),
+  };
+  await store.putRecord(deniedRecord);
+  return deniedRecord;
+}
+
+function issueArgs({ profileId, bot, attestor, store, anchor, now, extra = {} }) {
+  return {
+    registrations: [synthRegistration(profileId)],
+    baseAgentIds: { [profileId]: extra.agentId ?? 11 },
+    botVerifyingKeys: publicKeyMap(profileId, bot),
+    attestorVerifyingKeyHex: attestor.publicKeyHex,
+    signStamp: extra.signStamp || signWithWallet(attestor),
+    anchorSubmitter: anchor,
+    store,
+    now,
+    ...extra.issue,
+  };
+}
+
+describe("denied bot issuer", () => {
+  it("keeps a denied stamp unchanged after rerun, renew, window, and expiry", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "abv-denied-"));
+    const store = createFileStampStore(path.join(dir, "store.json"));
+    const bot = makeWallet();
+    const attestor = makeWallet();
+    const anchor = createMemoryAnchor({ included: true });
+    const now = 1_800_000_000;
+    const profileId = "qa-bot-a";
+    let signs = 0;
+    const signStamp = async (message, contextLabel) => {
+      signs += 1;
+      return signWithWallet(attestor)(message, contextLabel);
+    };
+    try {
+      const first = await issueBotStamps(issueArgs({ profileId, bot, attestor, store, anchor, now, extra: { signStamp } }));
+      assert.equal(first.results[0].status, "issued");
+      const denied = await denyStoredBot(store, attestor, profileId);
+      const beforeSigns = signs;
+      const beforeSubmits = anchor.submits();
+
+      const rerun = await issueBotStamps(issueArgs({ profileId, bot, attestor, store, anchor, now, extra: { signStamp } }));
+      assert.equal(rerun.results[0].status, "skipped_denied");
+      assert.equal(rerun.counts.skippedDenied, 1);
+      assert.equal(signs, beforeSigns);
+      assert.equal(anchor.submits(), beforeSubmits);
+      const afterRerun = await store.loadStampByBotId(profileId);
+      assert.equal(afterRerun.record.bodyHex, denied.bodyHex);
+      assert.equal(afterRerun.record.commitmentHex, denied.commitmentHex);
+      assert.equal(afterRerun.record.txHash, denied.txHash);
+      assert.equal(afterRerun.record.stamp.denied, 1);
+
+      const renewed = await issueBotStamps(
+        issueArgs({ profileId, bot, attestor, store, anchor, now, extra: { signStamp, issue: { renew: true } } }),
+      );
+      assert.equal(renewed.results[0].status, "skipped_denied");
+      assert.equal(anchor.submits(), beforeSubmits);
+
+      const windowed = await issueBotStamps(
+        issueArgs({
+          profileId,
+          bot,
+          attestor,
+          store,
+          anchor,
+          now: now + STAMP_TTL_SECONDS - 60,
+          extra: { signStamp },
+        }),
+      );
+      assert.equal(windowed.results[0].status, "skipped_denied");
+
+      const expired = await issueBotStamps(
+        issueArgs({
+          profileId,
+          bot,
+          attestor,
+          store,
+          anchor,
+          now: now + STAMP_TTL_SECONDS + 1,
+          extra: { signStamp },
+        }),
+      );
+      assert.equal(expired.results[0].status, "skipped_denied");
+      const afterAll = await store.loadStampByBotId(profileId);
+      assert.equal(afterAll.record.bodyHex, denied.bodyHex);
+      assert.equal(afterAll.record.commitmentHex, denied.commitmentHex);
+      assert.equal(afterAll.record.txHash, denied.txHash);
+      assert.equal(afterAll.record.stamp.denied, 1);
+      assert.equal(signs, beforeSigns);
+    } finally {
+      wipeAll(bot, attestor);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a denylisted fingerprint denied on rerun and renew", async () => {
+    const store = createSnapshotStampStore({ version: 1, records: {} });
+    const bot = makeWallet();
+    const attestor = makeWallet();
+    const anchor = createMemoryAnchor({ included: true });
+    const now = 1_800_000_000;
+    const profileId = "qa-bot-deny-list";
+    try {
+      const first = await issueBotStamps(issueArgs({ profileId, bot, attestor, store, anchor, now }));
+      assert.equal(first.results[0].status, "issued");
+      const stored = await store.loadStampByBotId(profileId);
+      const denylist = [stored.record.fingerprintHash];
+      const rerun = await issueBotStamps(
+        issueArgs({ profileId, bot, attestor, store, anchor, now, extra: { issue: { denylist } } }),
+      );
+      assert.equal(rerun.results[0].status, "skipped_denied");
+      const renewed = await issueBotStamps(
+        issueArgs({
+          profileId,
+          bot,
+          attestor,
+          store,
+          anchor,
+          now,
+          extra: { issue: { denylist, renew: true } },
+        }),
+      );
+      assert.equal(renewed.results[0].status, "skipped_denied");
+      assert.equal(anchor.submits(), 1);
+      const after = await store.loadStampByBotId(profileId);
+      assert.equal(after.record.bodyHex, stored.record.bodyHex);
+      assert.equal(after.record.commitmentHex, stored.record.commitmentHex);
+      assert.equal(after.record.txHash, stored.record.txHash);
+    } finally {
+      wipeAll(bot, attestor);
+    }
+  });
+
+  it("refuses a denied bot after the Base agent id and fingerprint change", async () => {
+    const store = createSnapshotStampStore({ version: 1, records: {} });
+    const bot = makeWallet();
+    const attestor = makeWallet();
+    const anchor = createMemoryAnchor({ included: true });
+    const now = 1_800_000_000;
+    const profileId = "qa-bot-agent-id";
+    try {
+      await issueBotStamps(issueArgs({ profileId, bot, attestor, store, anchor, now }));
+      const denied = await denyStoredBot(store, attestor, profileId);
+      const changed = await issueBotStamps(
+        issueArgs({
+          profileId,
+          bot,
+          attestor,
+          store,
+          anchor,
+          now,
+          extra: { agentId: 99, issue: { renew: true } },
+        }),
+      );
+      assert.equal(changed.results[0].status, "skipped_denied");
+      assert.equal(anchor.submits(), 1);
+      const after = await store.loadStamp(denied.fingerprintHash);
+      assert.equal(after.record.bodyHex, denied.bodyHex);
+      assert.equal(after.record.stamp.denied, 1);
+      assert.equal((await store.listRecords()).length, 1);
+    } finally {
+      wipeAll(bot, attestor);
+    }
+  });
+
+  it("reinstates only with explicit operator confirmation", async () => {
+    const store = createSnapshotStampStore({ version: 1, records: {} });
+    const bot = makeWallet();
+    const attestor = makeWallet();
+    const anchor = createMemoryAnchor({ included: true });
+    const now = 1_800_000_000;
+    const profileId = "qa-bot-reinstate";
+    try {
+      await issueBotStamps(issueArgs({ profileId, bot, attestor, store, anchor, now }));
+      const denied = await denyStoredBot(store, attestor, profileId);
+      await assert.rejects(
+        () =>
+          reinstateBotStamp({
+            profileId,
+            operatorConfirm: "nope",
+            registrations: [synthRegistration(profileId)],
+            baseAgentIds: { [profileId]: 11 },
+            botVerifyingKeys: publicKeyMap(profileId, bot),
+            attestorVerifyingKeyHex: attestor.publicKeyHex,
+            signStamp: signWithWallet(attestor),
+            anchorSubmitter: anchor,
+            store,
+            now,
+          }),
+        (err) => err.code === "operator_confirm_required",
+      );
+      const stillDenied = await store.loadStampByBotId(profileId);
+      assert.equal(stillDenied.record.bodyHex, denied.bodyHex);
+      assert.equal(stillDenied.record.stamp.denied, 1);
+      assert.equal(anchor.submits(), 1);
+
+      const reinstated = await reinstateBotStamp({
+        profileId,
+        operatorConfirm: reinstateConfirmToken(profileId),
+        registrations: [synthRegistration(profileId)],
+        baseAgentIds: { [profileId]: 11 },
+        botVerifyingKeys: publicKeyMap(profileId, bot),
+        attestorVerifyingKeyHex: attestor.publicKeyHex,
+        signStamp: signWithWallet(attestor),
+        anchorSubmitter: anchor,
+        store,
+        now,
+      });
+      assert.equal(reinstated.status, "reinstated");
+      assert.equal(reinstated.sequence, 2);
+      assert.equal(reinstated.priorSequence, 1);
+      const after = await store.loadStampByBotId(profileId);
+      assert.equal(after.record.stamp.denied, 0);
+      assert.equal(after.record.stamp.sequence, 2);
+      assert.equal(after.record.priorSequence, 1);
+      assert.equal(after.record.history.some((entry) => entry.action === "reinstated"), true);
+      assert.equal(anchor.submits(), 2);
+
+      const rerun = await issueBotStamps(issueArgs({ profileId, bot, attestor, store, anchor, now }));
+      assert.equal(rerun.results[0].status, "skipped_already_anchored");
+      assert.equal(anchor.submits(), 2);
+    } finally {
+      wipeAll(bot, attestor);
     }
   });
 });

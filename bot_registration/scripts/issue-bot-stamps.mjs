@@ -14,7 +14,7 @@ import {
   hexToBytes,
   wipeWallet,
 } from "../shared/thyreos-client/wallet.mjs";
-import { issueBotStamps, STAMP_CONTEXT } from "../src/botBatchIssuer.mjs";
+import { issueBotStamps, reinstateBotStamp, reinstateConfirmToken, STAMP_CONTEXT } from "../src/botBatchIssuer.mjs";
 import { createFileStampStore } from "../src/stampStore.mjs";
 import { assertVerifyOnly } from "../src/botIdentity.mjs";
 
@@ -25,9 +25,13 @@ function usage() {
   --bot-verifying-keys <file> \\
   --attestor-vk-hex <hex> \\
   --store <file> \\
-  [--dry-run] [--anchor] [--renew] [--allow-provisional-for-test]
+  [--dry-run] [--anchor] [--renew] [--allow-provisional-for-test] \\
+  [--denylist <file>] \\
+  [--reinstate <profileId> --operator-confirm reinstating-<profileId>]
 
 Default is --dry-run. --anchor submits zero-amount Thyreos testnet anchors.
+Denied bots stay denied on rerun, --renew, expiry, and the renewal window.
+Reinstatement is a separate operator action and never happens implicitly.
 Attestor signing uses ATTESTOR_SECRET_KEY_HEX in process memory only.
 Anchor submit uses THYREOS_ANCHOR_SECRET_KEY_HEX in process memory only.
 Never pass secret keys on the command line. Never use --broadcast.`;
@@ -38,6 +42,8 @@ function parseArgs(argv) {
     dryRun: true,
     renew: false,
     allowProvisionalForTest: false,
+    reinstate: null,
+    operatorConfirm: null,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -48,6 +54,21 @@ function parseArgs(argv) {
       out.dryRun = false;
     } else if (arg === "--renew") out.renew = true;
     else if (arg === "--allow-provisional-for-test") out.allowProvisionalForTest = true;
+    else if (arg === "--reinstate") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) {
+        throw Object.assign(new Error("Missing value for --reinstate"), { code: "bad_args" });
+      }
+      out.reinstate = value;
+      i += 1;
+    } else if (arg === "--operator-confirm") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) {
+        throw Object.assign(new Error("Missing value for --operator-confirm"), { code: "bad_args" });
+      }
+      out.operatorConfirm = value;
+      i += 1;
+    }
     else if (arg === "--broadcast") {
       throw Object.assign(new Error("Refusing --broadcast. This issuer is testnet only."), {
         code: "broadcast_refused",
@@ -101,7 +122,20 @@ async function main() {
   const registrations = await readJson(args.registrations);
   const baseAgentIds = await readJson(args["base-agent-ids"]);
   const botVerifyingKeys = await readJson(args["bot-verifying-keys"]);
+  const denylist = args.denylist ? await readJson(args.denylist) : [];
+  if (args.denylist && !Array.isArray(denylist)) {
+    throw Object.assign(new Error("Denylist JSON must be an array of fingerprints."), {
+      code: "bad_denylist",
+    });
+  }
   const store = createFileStampStore(args.store);
+
+  if (args.reinstate && args.operatorConfirm !== reinstateConfirmToken(args.reinstate)) {
+    throw Object.assign(
+      new Error(`Reinstatement requires --operator-confirm ${reinstateConfirmToken(args.reinstate)}.`),
+      { code: "operator_confirm_required" },
+    );
+  }
 
   const attestorSecretHex = process.env.ATTESTOR_SECRET_KEY_HEX;
   if (!attestorSecretHex) {
@@ -146,21 +180,39 @@ async function main() {
   }
 
   try {
-    const summary = await issueBotStamps({
-      registrations: Array.isArray(registrations) ? registrations : registrations.registrations,
-      baseAgentIds,
-      botVerifyingKeys,
-      attestorVerifyingKeyHex: expectedVk,
-      signStamp,
-      anchorSubmitter,
-      store,
-      dryRun: args.dryRun,
-      renew: args.renew,
-      allowProvisionalForTest: args.allowProvisionalForTest,
-      anchorWallet,
-    });
+    const registrationList = Array.isArray(registrations) ? registrations : registrations.registrations;
+    const summary = args.reinstate
+      ? await reinstateBotStamp({
+          profileId: args.reinstate,
+          operatorConfirm: args.operatorConfirm,
+          registrations: registrationList,
+          baseAgentIds,
+          botVerifyingKeys,
+          attestorVerifyingKeyHex: expectedVk,
+          signStamp,
+          anchorSubmitter,
+          store,
+          dryRun: args.dryRun,
+          allowProvisionalForTest: args.allowProvisionalForTest,
+          anchorWallet,
+          denylist,
+        })
+      : await issueBotStamps({
+          registrations: registrationList,
+          baseAgentIds,
+          botVerifyingKeys,
+          attestorVerifyingKeyHex: expectedVk,
+          signStamp,
+          anchorSubmitter,
+          store,
+          dryRun: args.dryRun,
+          renew: args.renew,
+          allowProvisionalForTest: args.allowProvisionalForTest,
+          anchorWallet,
+          denylist,
+        });
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
-    if (!summary.ok) process.exitCode = 1;
+    if (summary.ok === false) process.exitCode = 1;
   } finally {
     wipeWallet(attestorWallet);
     if (anchorWallet) wipeWallet(anchorWallet);
