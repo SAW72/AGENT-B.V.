@@ -29,7 +29,7 @@
   //   REWARDS_APP_SECRET_AGENT_BV
   //   REWARDS_APP_SECRET_POS
   //   REWARDS_APP_SECRET_MIGRATION
-  //   REWARDS_OPERATOR_SECRET
+  //   REWARDS_OPERATOR_CREDENTIALS (JSON object mapping each operator id to its own secret; under 5 KB)
   //   THYREOS_PAYOUT_SIGNER_SEED_HEX (32-byte seed, 64 hex chars; keypair is derived with ml_dsa87.keygen)
   //   THYREOS_PAYOUT_EXPECTED_ADDRESS (optional 64-hex pin; startup fails if the derived address differs)
   // Do not store expanded ML-DSA-87 public or secret keys as Worker secrets. Those hex values

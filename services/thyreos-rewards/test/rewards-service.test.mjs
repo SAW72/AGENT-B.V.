@@ -134,7 +134,10 @@ function createHarness({ broadcasterMode = "mock" } = {}) {
   const handler = createRewardsHttpHandler({
     service,
     appSecrets: APP_SECRETS,
-    operatorSecret: OPERATOR_SECRET,
+    operatorSecrets: {
+      "op-spencer": OPERATOR_SECRET,
+      "reviewer-alice": "test-secret-reviewer-alice-only",
+    },
   });
 
   async function callApp({
@@ -189,12 +192,13 @@ function createHarness({ broadcasterMode = "mock" } = {}) {
     method = "GET",
     path,
     body = undefined,
-    secret = OPERATOR_SECRET,
+    secret = undefined,
   }) {
     const rawBody = body === undefined ? "" : JSON.stringify(body);
     const ts = String(Math.floor(clock / 1000));
     const n = randomHex(16);
-    const sig = signAdminRequest(secret, {
+    const signingSecret = secret ?? (operatorId === "reviewer-alice" ? "test-secret-reviewer-alice-only" : OPERATOR_SECRET);
+    const sig = signAdminRequest(signingSecret, {
       operatorId,
       method,
       pathAndQuery: path,
@@ -1366,7 +1370,7 @@ test("operator attestation override still holds a milestone when a party is deny
       operatorId: "reviewer-alice",
       method: "POST",
       path: `/v1/admin/reviews/${b3Id}`,
-      body: { decision: "approve", operatorAttestationOverride: true },
+      body: { decision: "approve", operatorAttestationOverride: true, reason: "attestation integration not available" },
     });
     assert.equal(approved.status, 200, JSON.stringify(approved.body));
     assert.equal(approved.body.status, "approved", target);
@@ -1441,4 +1445,340 @@ test("routine approved rewards are held before payment when builder, payout wall
     const action = await h.callApp({ method: "GET", path: `/v1/actions/${reg.body.actionId}`, session: fresh });
     assert.equal(action.body.rewards[0].status, "held", `${target} ${JSON.stringify(action.body.rewards[0])}`);
   }
+});
+
+async function milestoneInReview(h, projectId) {
+  const { builderId, payout, session } = await h.provisionAndSignIn("agent-bv");
+  const { agent, agentId } = await registerAgent(h, session, payout);
+  const projectFp = "77".repeat(32);
+  const reg = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: payout.address,
+      projectId,
+      agentId,
+      milestones: ["B3"],
+      details: {
+        botId: "sec-bot",
+        projectFingerprint: projectFp,
+        projectDescription: "Security milestone",
+        revisionHash: "88".repeat(32),
+        changeDescription: null,
+        sample: false,
+        sourceChainId: 84532,
+        reusedProject: null,
+      },
+    },
+  });
+  assert.equal(reg.status, 201, JSON.stringify(reg.body));
+  const b3Id = reg.body.rewards.find((r) => r.rule === "B3").rewardId;
+  const tx = randomHex(32);
+  h.chain.putTx(tx, {
+    included: true,
+    sender: payout.address,
+    amount: "0",
+    blockHeight: 3200010,
+    confirmations: 105,
+    finality: "NODE-CLAIMED FINAL",
+    commitment: reg.body.commitment,
+    failed: false,
+  });
+  await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${reg.body.actionId}/submission`,
+    session,
+    body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx },
+  });
+  const toolActionsHash = "ab".repeat(32);
+  const evMsg = canonicalJson({
+    domain: "thyreos/rewards/agent-evidence/v1",
+    chainId: PINNED_CHAIN_ID,
+    app: "agent-bv",
+    builderId,
+    actionId: reg.body.actionId,
+    taskId: reg.body.agentTask.taskId,
+    nonce: reg.body.agentTask.nonce,
+    tx,
+    toolActionsHash,
+  });
+  const evSig = bytesToHex(signMlDsa87(agent.secretKey, agent.publicKey, evMsg, REWARDS_SIGN_CONTEXT));
+  const evRes = await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${reg.body.actionId}/evidence`,
+    session,
+    body: {
+      agentEvidence: {
+        taskId: reg.body.agentTask.taskId,
+        nonce: reg.body.agentTask.nonce,
+        tx,
+        toolActionsHash,
+        proof: { publicKey: agent.publicKeyHex, signature: evSig },
+      },
+      milestoneEvidence: {
+        artifactHash: "88".repeat(32),
+        demoUrl: "https://example.com/demo",
+        changeSummary: "Built working Thyreos Agent BV project.",
+        attestationId: null,
+      },
+    },
+  });
+  assert.equal(evRes.body.rewards.find((r) => r.rule === "B3").status, "review", JSON.stringify(evRes.body));
+  h.advance(REVIEW_HOLD_MS + 1000);
+  return { builderId, payout, session, agent, agentId, projectFp, reg, b3Id };
+}
+
+test("override covers only a missing attestation and records reason plus attestation state", async () => {
+  for (const att of [
+    { denied: true, revoked: false, expiresAt: "2027-01-15T00:00:00Z" },
+    { denied: false, revoked: true, expiresAt: "2027-01-15T00:00:00Z" },
+    { denied: false, revoked: false, expiresAt: "2026-12-01T00:00:00Z" },
+  ]) {
+    const h = createHarness();
+    await h.openFundedSeason("500000", "500000");
+    const m = await milestoneInReview(h, "proj-att");
+    const set = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/attestations",
+      body: {
+        builderId: m.builderId,
+        agentId: m.agentId,
+        projectFingerprint: m.projectFp,
+        expiresAt: att.expiresAt,
+        denied: att.denied,
+        revoked: att.revoked,
+      },
+    });
+    assert.equal(set.status, 200, JSON.stringify(set.body));
+    const approved = await h.callAdmin({
+      operatorId: "reviewer-alice",
+      method: "POST",
+      path: `/v1/admin/reviews/${m.b3Id}`,
+      body: { decision: "approve", operatorAttestationOverride: true, reason: "manual check" },
+    });
+    assert.equal(approved.status, 409, JSON.stringify(approved.body));
+  }
+
+  const h = createHarness();
+  await h.openFundedSeason("500000", "500000");
+  const m = await milestoneInReview(h, "proj-missing-att");
+  const noReason = await h.callAdmin({
+    operatorId: "reviewer-alice",
+    method: "POST",
+    path: `/v1/admin/reviews/${m.b3Id}`,
+    body: { decision: "approve", operatorAttestationOverride: true },
+  });
+  assert.equal(noReason.status, 400);
+  const approved = await h.callAdmin({
+    operatorId: "reviewer-alice",
+    method: "POST",
+    path: `/v1/admin/reviews/${m.b3Id}`,
+    body: { decision: "approve", operatorAttestationOverride: true, reason: "attestation service unavailable" },
+  });
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+  const state = await h.service._loadState();
+  const entry = state.auditLog.find((e) => e.action === "review_decision" && e.details.rewardId === m.b3Id && e.details.operatorAttestationOverride === true);
+  assert.ok(entry);
+  assert.equal(entry.retain, true);
+  assert.equal(entry.details.reason, "attestation service unavailable");
+  assert.equal(entry.details.attestationState, "missing");
+  for (let i = 0; i < 520; i += 1) {
+    h.service._audit(state, "system", "noise", { i });
+  }
+  assert.equal(state.auditLog.some((e) => e === entry || (e.retain === true && e.details.rewardId === m.b3Id)), true);
+});
+
+test("approval is refused up front when the party is denylisted or excluded", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("500000", "500000");
+  const m = await milestoneInReview(h, "proj-deny-approve");
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: { denylistTarget: m.agentId, denied: true },
+  });
+  const denied = await h.callAdmin({
+    operatorId: "reviewer-alice",
+    method: "POST",
+    path: `/v1/admin/reviews/${m.b3Id}`,
+    body: { decision: "approve", operatorAttestationOverride: true, reason: "override attempt" },
+  });
+  assert.equal(denied.status, 409, JSON.stringify(denied.body));
+
+  const h2 = createHarness();
+  await h2.openFundedSeason("500000", "500000");
+  const m2 = await milestoneInReview(h2, "proj-excluded");
+  const excluded = await h2.callAdmin({
+    method: "POST",
+    path: "/v1/admin/builders",
+    body: { builderId: m2.builderId, payoutWallet: m2.payout.address, excluded: true },
+  });
+  assert.equal(excluded.status, 200, JSON.stringify(excluded.body));
+  const refused = await h2.callAdmin({
+    operatorId: "reviewer-alice",
+    method: "POST",
+    path: `/v1/admin/reviews/${m2.b3Id}`,
+    body: { decision: "approve", operatorAttestationOverride: true, reason: "override attempt" },
+  });
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+});
+
+test("session tokens are stored only as hashes and operator credentials are bound to one operator id", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const { session } = await h.provisionAndSignIn("agent-bv");
+  const listed = await h.service.storage.list("");
+  const blob = JSON.stringify(listed);
+  assert.equal(blob.includes(session), false);
+  const sessionKeys = Object.keys(listed).filter((k) => k.includes(":sessions:"));
+  assert.equal(sessionKeys.length, 1);
+  assert.match(sessionKeys[0], /sessions:[0-9a-f]{64}$/);
+
+  const wrong = await h.callAdmin({
+    operatorId: "reviewer-alice",
+    method: "GET",
+    path: "/v1/admin/status",
+    secret: OPERATOR_SECRET,
+  });
+  assert.equal(wrong.status, 401);
+  const unknown = await h.callAdmin({
+    operatorId: "someone-else",
+    method: "GET",
+    path: "/v1/admin/status",
+    secret: OPERATOR_SECRET,
+  });
+  assert.equal(unknown.status, 401);
+  const ok = await h.callAdmin({
+    operatorId: "reviewer-alice",
+    method: "GET",
+    path: "/v1/admin/status",
+  });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+});
+
+async function approvedRoutine(h, projectId) {
+  const { payout, session } = await h.provisionAndSignIn("agent-bv");
+  const reg = await h.callApp({
+    method: "POST",
+    path: "/v1/actions",
+    session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: payout.address,
+      projectId,
+      details: {
+        botId: "stall-bot",
+        projectFingerprint: "11".repeat(32),
+        projectDescription: "Stalled payout",
+        revisionHash: "33".repeat(32),
+        changeDescription: null,
+        sample: false,
+        sourceChainId: 84532,
+        reusedProject: null,
+      },
+    },
+  });
+  assert.equal(reg.status, 201, JSON.stringify(reg.body));
+  const tx = randomHex(32);
+  h.chain.putTx(tx, {
+    included: true,
+    sender: payout.address,
+    amount: "0",
+    blockHeight: 3200005,
+    confirmations: 3,
+    finality: "NODE-CLAIMED FINAL",
+    commitment: reg.body.commitment,
+    failed: false,
+  });
+  const sub = await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${reg.body.actionId}/submission`,
+    session,
+    body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx },
+  });
+  assert.equal(sub.body.rewards[0].status, "approved", JSON.stringify(sub.body));
+  return { payout, session, reg, rewardId: reg.body.rewards[0].rewardId };
+}
+
+test("stalled paying batches rebroadcast the same tx and release only after a different nonce consumer", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-stall");
+  h.setFailNextBroadcastUncertain(true);
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  assert.equal(h.broadcasts.length, 1);
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  assert.ok(batch);
+  assert.ok(batch.signedTx?.signatureHex);
+
+  const releaseTooSoon = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/batches/${batch.batchId}/recover`,
+    body: { mode: "release", reason: "stalled" },
+  });
+  assert.equal(releaseTooSoon.status, 409, JSON.stringify(releaseTooSoon.body));
+
+  const rebroadcast = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/batches/${batch.batchId}/recover`,
+    body: { mode: "rebroadcast", reason: "retry same tx" },
+  });
+  assert.equal(rebroadcast.status, 200, JSON.stringify(rebroadcast.body));
+  assert.equal(h.broadcasts.length, 2);
+  assert.equal(h.broadcasts[1].tx, h.broadcasts[0].tx);
+  assert.equal(h.broadcasts[1].signatureHex, h.broadcasts[0].signatureHex);
+
+  h.chain.setNonce(h.signer.address, batch.nonce + 1);
+  const released = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/batches/${batch.batchId}/recover`,
+    body: { mode: "release", reason: "nonce consumed by another tx" },
+  });
+  assert.equal(released.status, 200, JSON.stringify(released.body));
+  const after = await h.service._loadState();
+  assert.equal(after.payoutBatches[batch.batchId].status, "released");
+  assert.equal(after.rewards[routine.rewardId].status, "approved");
+});
+
+test("upheld appeal cannot pay again while an earlier payout tx could still land", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-appeal-pay");
+  h.setFailNextBroadcastUncertain(true);
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  h.chain.putTx(batch.tx, {
+    included: true,
+    sender: h.signer.address,
+    amount: batch.amount,
+    nonce: batch.nonce,
+    failed: true,
+    finality: "NODE-CLAIMED FINAL",
+    confirmations: 5,
+  });
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const heldState = await h.service._loadState();
+  assert.equal(heldState.rewards[routine.rewardId].status, "held");
+
+  const appeal = await h.callApp({
+    method: "POST",
+    path: `/v1/actions/${routine.reg.body.actionId}/appeal`,
+    session: routine.session,
+    body: { rewardId: routine.rewardId, reason: "payout failed" },
+  });
+  assert.equal(appeal.status, 202, JSON.stringify(appeal.body));
+  const uphold = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/reviews/${routine.rewardId}`,
+    body: { decision: "uphold_appeal" },
+  });
+  assert.equal(uphold.status, 409, JSON.stringify(uphold.body));
 });

@@ -42,6 +42,7 @@ import {
   isAllZeroHex,
   normalizeHex,
   randomHex,
+  sha256Hex,
   verifyMlDsa87,
 } from "./crypto.mjs";
 
@@ -230,6 +231,7 @@ export class RewardsService {
     try {
       const loaded = await this._readPersistedState();
       this._state = loaded.state;
+      this._hashSessionsAtRest(this._state);
       this._persisted = loaded.persisted;
       this._legacyPresent = loaded.legacyPresent;
       if (!this._state.pool.reserveAddress && this.poolAddresses.reserveAddress) {
@@ -386,7 +388,9 @@ export class RewardsService {
       details,
     });
     if (state.auditLog.length > 500) {
-      state.auditLog = state.auditLog.slice(-500);
+      const retained = state.auditLog.filter((entry) => entry.retain === true);
+      const rest = state.auditLog.filter((entry) => entry.retain !== true);
+      state.auditLog = retained.concat(rest.slice(-500));
     }
   }
 
@@ -731,11 +735,24 @@ export class RewardsService {
     };
   }
 
+
+  _hashSessionsAtRest(state) {
+    const next = {};
+    for (const [key, session] of Object.entries(state.sessions || {})) {
+      if (!session || typeof session !== "object") continue;
+      const hashed = key.startsWith("sess_") ? sha256Hex(session.token || key) : key;
+      const copy = { ...session };
+      delete copy.token;
+      next[hashed] = copy;
+    }
+    state.sessions = next;
+  }
+
   _requireSession(state, app, sessionToken) {
     if (!sessionToken) {
       throw new ApiError(401, "invalid_session", "Builder session is required.");
     }
-    const sess = state.sessions[sessionToken];
+    const sess = state.sessions[sha256Hex(sessionToken)] || state.sessions[sessionToken];
     if (!sess || sess.app !== app || sess.expiresAtMs <= this.now()) {
       throw new ApiError(401, "invalid_session", "Builder session missing, expired, or issued to another app.");
     }
@@ -1006,8 +1023,7 @@ export class RewardsService {
         const token = `sess_${randomHex(24)}`;
         const expiresAtMs = nowMs + SESSION_TTL_MS;
         const expiresAt = new Date(expiresAtMs).toISOString();
-        state.sessions[token] = {
-          token,
+        state.sessions[sha256Hex(token)] = {
           app,
           builderId: builder.builderId,
           expiresAtMs,
@@ -2103,6 +2119,17 @@ export class RewardsService {
     return false;
   }
 
+
+  _attestationState(state, action, nowMs) {
+    const attKey = `${action.builderId}:${action.agentId}:${action.details?.projectFingerprint}`;
+    const att = state.attestations[attKey];
+    if (!att) return "missing";
+    if (att.denied) return "denied";
+    if (att.revoked) return "revoked";
+    if (att.expiresAtMs <= nowMs) return "expired";
+    return "valid";
+  }
+
   _checkAttestationAndDenylist(state, action, nowMs) {
     const builder = state.builders[action.builderId];
     if (!builder || builder.excluded) return false;
@@ -2217,9 +2244,9 @@ export class RewardsService {
           }
           const ruleDef = REWARD_RULES[r.rule];
           if (ruleDef.kind === "milestone") {
-            const ok =
-              r.review?.operatorAttestationOverride === true ||
-              this._checkAttestationAndDenylist(state, action, nowMs);
+            const attState = this._attestationState(state, action, nowMs);
+            const override = r.review?.operatorAttestationOverride === true;
+            const ok = override ? attState === "missing" || attState === "valid" : attState === "valid";
             if (!ok) {
               r.status = "held";
               r.reason = "attestation_or_denylist_failed";
@@ -2276,6 +2303,15 @@ export class RewardsService {
                 recipient,
                 amount: totalAmt.toString(),
                 nonce: nextNonce,
+                signedTx: {
+                  tx: signed.tx,
+                  to: signed.to,
+                  amount: signed.amount,
+                  nonce: signed.nonce,
+                  signatureHex: signed.signatureHex,
+                  verifyingKeyHex: signed.verifyingKeyHex,
+                  payloadHex: signed.payloadHex,
+                },
                 rewardIds: rewardList.map((r) => r.rewardId),
                 status: "paying",
                 onChainDebited: false,
@@ -2652,6 +2688,149 @@ export class RewardsService {
     });
   }
 
+
+  async _priorPayoutMayStillLand(state, reward) {
+    const batch = reward.payoutBatchId ? state.payoutBatches[reward.payoutBatchId] : null;
+    const tx = reward.payoutTx || batch?.tx || null;
+    if (!tx) return false;
+    if (reward.status === "paid" || batch?.status === "paid") return true;
+    const outcome = await this._classifyStalledPayout(batch || { tx, nonce: reward.payoutNonce });
+    return outcome.dead !== true;
+  }
+
+  async _classifyStalledPayout(batch) {
+    if (!this.signer?.address) {
+      throw new ApiError(503, "chain_unavailable", "Payout signer is not configured.", { retryable: true });
+    }
+    let txInfo;
+    let nonceInfo;
+    try {
+      txInfo = await this.chainClient.getTransaction(batch.tx);
+      nonceInfo = await this.chainClient.getNonce(this.signer.address);
+    } catch {
+      throw new ApiError(503, "chain_unavailable", "Could not read payout transaction or nonce.", {
+        retryable: true,
+      });
+    }
+    if (txInfo.included && !txInfo.failed && txInfo.finality === "NODE-CLAIMED FINAL") {
+      return { dead: false, paid: true, included: true };
+    }
+    const nonce = Number(batch.nonce);
+    if (
+      Number.isInteger(nonce) &&
+      nonceInfo.confirmed > nonce &&
+      txInfo.included !== true
+    ) {
+      return { dead: true, paid: false, included: false, reason: "nonce_consumed_by_different_final_tx" };
+    }
+    return { dead: false, paid: false, included: txInfo.included === true };
+  }
+
+  async adminRecoverBatch({ operatorId, batchId, body }) {
+    return this.enqueue(async () => {
+      assertAllowedKeys(body, new Set(["mode", "reason"]), "batch recovery");
+      if (body.mode !== "rebroadcast" && body.mode !== "release") {
+        throw new ApiError(400, "invalid_request", "mode must be rebroadcast or release.");
+      }
+      assertText(body.reason, "reason", 500);
+      const state = await this._loadState();
+      const batch = state.payoutBatches[batchId];
+      if (!batch) throw new ApiError(404, "not_found", "Payout batch not found.");
+      if (batch.status !== "paying") {
+        throw new ApiError(409, "invalid_state", "Only a batch stalled in paying can be recovered.");
+      }
+      const outcome = await this._classifyStalledPayout(batch);
+      if (outcome.paid) {
+        throw new ApiError(409, "invalid_state", "Payout transaction is already final.");
+      }
+      if (body.mode === "release") {
+        if (!outcome.dead) {
+          throw new ApiError(
+            409,
+            "invalid_state",
+            "The earlier payout transaction can still land; release is refused.",
+          );
+        }
+        batch.status = "released";
+        batch.releasedAt = new Date(this.now()).toISOString();
+        for (const rid of batch.rewardIds) {
+          const reward = state.rewards[rid];
+          if (reward && reward.status === "paying") {
+            reward.status = "approved";
+            reward.reason = "stalled_payout_released";
+            reward.payoutBatchId = null;
+            reward.payoutTx = null;
+          }
+        }
+        this._audit(state, `operator:${operatorId}`, "payout_batch_released", {
+          batchId,
+          tx: batch.tx,
+          reason: body.reason,
+          chainReason: outcome.reason,
+        });
+        await this._saveState(state);
+        return { batchId, status: batch.status, mode: "release" };
+      }
+
+      if (outcome.dead) {
+        throw new ApiError(
+          409,
+          "invalid_state",
+          "The earlier payout nonce was consumed by a different transaction; rebroadcast is refused.",
+        );
+      }
+      if (!this.broadcaster) {
+        throw new ApiError(503, "live_payout_disabled", "Payout broadcaster is not configured.");
+      }
+      let signed = batch.signedTx;
+      if (!signed?.signatureHex || !signed?.verifyingKeyHex) {
+        if (!this.signer) {
+          throw new ApiError(503, "chain_unavailable", "Cannot rebuild the stalled signed transaction.");
+        }
+        signed = this.signer.signTransfer({
+          to: batch.recipient,
+          amount: batch.amount,
+          nonce: batch.nonce,
+          networkId: PINNED_NETWORK_ID,
+          chainId: PINNED_CHAIN_ID,
+        });
+        if (signed.tx !== batch.tx) {
+          throw new ApiError(409, "invalid_state", "Rebuilt transaction id does not match the stalled payout.");
+        }
+        batch.signedTx = {
+          tx: signed.tx,
+          to: signed.to,
+          amount: signed.amount,
+          nonce: signed.nonce,
+          signatureHex: signed.signatureHex,
+          verifyingKeyHex: signed.verifyingKeyHex,
+          payloadHex: signed.payloadHex,
+        };
+      }
+      try {
+        await this.broadcaster.submitTransfer(signed);
+      } catch (err) {
+        this._audit(state, `operator:${operatorId}`, "payout_batch_rebroadcast_failed", {
+          batchId,
+          tx: batch.tx,
+          reason: body.reason,
+          error: err?.code || "broadcast_error",
+        });
+        await this._saveState(state);
+        throw new ApiError(503, err?.code || "broadcast_error", "Rebroadcast of the stalled payout did not complete.", {
+          retryable: true,
+        });
+      }
+      this._audit(state, `operator:${operatorId}`, "payout_batch_rebroadcast", {
+        batchId,
+        tx: batch.tx,
+        reason: body.reason,
+      });
+      await this._saveState(state);
+      return { batchId, status: batch.status, mode: "rebroadcast", tx: batch.tx };
+    });
+  }
+
   async adminReviewDecision({ operatorId, rewardId, body }) {
     return this.enqueue(async () => {
       assertAllowedKeys(
@@ -2701,6 +2880,13 @@ export class RewardsService {
         if (!reward.appealUsed || reward.appeal?.decision !== null) {
           throw new ApiError(409, "invalid_state", "No open appeal to uphold.");
         }
+        if (await this._priorPayoutMayStillLand(state, reward)) {
+          throw new ApiError(
+            409,
+            "invalid_state",
+            "An earlier payout transaction could still land; the appeal cannot be upheld yet.",
+          );
+        }
         const needReserve = reward.reservedAmount === "0";
         if (needReserve) {
           await this._refreshPoolBalancesLocked(state, nowMs);
@@ -2739,26 +2925,54 @@ export class RewardsService {
             );
           }
         }
-        const override = body.operatorAttestationOverride === true;
-        if (!override && !this._checkAttestationAndDenylist(state, action, nowMs)) {
+        if (this._isPartyDenylisted(state, action)) {
           throw new ApiError(
             409,
             "invalid_state",
-            "Trusted Agent BV attestation is missing/expired/denied, or builder/agent is denylisted.",
+            "Builder, sender, payout wallet, or agent is denylisted or excluded.",
+          );
+        }
+        const attState = this._attestationState(state, action, nowMs);
+        const override = body.operatorAttestationOverride === true;
+        if (override) {
+          assertText(body.reason, "reason", 500);
+          if (attState !== "missing") {
+            throw new ApiError(
+              409,
+              "invalid_state",
+              "Operator attestation override may only cover a missing attestation.",
+            );
+          }
+        } else if (attState !== "valid") {
+          throw new ApiError(
+            409,
+            "invalid_state",
+            "Trusted Agent BV attestation is missing, expired, denied, or revoked.",
           );
         }
         reward.review.decision = "approved";
         reward.review.operatorAttestationOverride = override;
+        reward.review.overrideReason = override ? body.reason : null;
+        reward.review.attestationStateAtDecision = attState;
         reward.status = "approved";
         reward.reason = null;
         reward.approvedAtMs = nowMs;
       }
 
-      this._audit(state, `operator:${operatorId}`, "review_decision", {
+      const auditDetails = {
         rewardId,
         decision: body.decision,
         status: reward.status,
-      });
+      };
+      if (body.decision === "approve") {
+        auditDetails.operatorAttestationOverride = reward.review?.operatorAttestationOverride === true;
+        auditDetails.reason = body.reason ?? null;
+        auditDetails.attestationState = reward.review?.attestationStateAtDecision ?? null;
+      }
+      this._audit(state, `operator:${operatorId}`, "review_decision", auditDetails);
+      if (body.decision === "approve" && reward.review?.operatorAttestationOverride === true) {
+        state.auditLog[state.auditLog.length - 1].retain = true;
+      }
       await this._saveState(state);
       return this._formatReward(reward);
     });

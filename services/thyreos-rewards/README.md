@@ -67,3 +67,17 @@ cd services/thyreos-rewards
 npm install
 npm test
 ```
+
+## Operator credentials
+
+Configure `REWARDS_OPERATOR_CREDENTIALS` as a Worker secret containing a JSON object that maps each operator id to its own secret, for example `{"reviewer-alice":"<secret>"}`. The whole secret must stay under 5 KB. A request is accepted only when `X-Rewards-Operator` names a configured operator and the HMAC was made with that operator's secret. The old shared `REWARDS_OPERATOR_SECRET` is not used, so one shared secret cannot choose an arbitrary operator id.
+
+Builder session tokens are stored under SHA-256 hashes. The session token returned by session completion is sealed in the idempotency record with a key derived from that app's HMAC secret, so a storage export does not contain the live token, while an idempotent replay can still return the original token.
+
+## Known testnet limit: plaintext TCP
+
+The payout broadcaster opens a plaintext TCP connection (`secureTransport: "off"`) to `5.222.133.241:19741`. The peer is not authenticated beyond echoing the pinned chain id. A network attacker could observe or alter plaintext replies. The transfer itself is ML-DSA-87 signed, so the recipient and amount cannot be changed without a new signature. This is a known testnet limit. Keep `LIVE_PAYOUT_ENABLED="false"` until that path is accepted or protected.
+
+## Stalled payout recovery
+
+`POST /v1/admin/batches/{batchId}/recover` with `{ "mode": "rebroadcast" | "release", "reason": "..." }` is an operator route. `rebroadcast` resubmits the same signed transaction while it can still land. `release` is allowed only when the chain shows that nonce was consumed by a different transaction and the original payout transaction is not included. Otherwise the batch stays in `paying`. An upheld appeal is refused while an earlier payout transaction could still land.

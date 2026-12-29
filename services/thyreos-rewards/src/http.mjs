@@ -83,7 +83,55 @@ async function readBoundedBody(request) {
   return { rawBody, json };
 }
 
-export function createRewardsHttpHandler({ service, appSecrets, operatorSecret }) {
+
+async function sessionWrapKey(secret) {
+  const material = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`thyreos-rewards/session-wrap/v1\n${secret}`),
+  );
+  return crypto.subtle.importKey("raw", material, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
+function bytesToB64(bytes) {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function b64ToBytes(text) {
+  const bin = atob(text);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function sealSessionToken(body, secret) {
+  if (!body || typeof body !== "object" || typeof body.sessionToken !== "string") return body;
+  const key = await sessionWrapKey(secret);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(body.sessionToken));
+  const copy = { ...body };
+  delete copy.sessionToken;
+  copy.sealedSessionToken = `${bytesToB64(iv)}.${bytesToB64(new Uint8Array(cipher))}`;
+  return copy;
+}
+
+async function unsealSessionToken(body, secret) {
+  if (!body || typeof body !== "object" || typeof body.sealedSessionToken !== "string") return body;
+  const [ivB64, cipherB64] = body.sealedSessionToken.split(".");
+  const key = await sessionWrapKey(secret);
+  const plain = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: b64ToBytes(ivB64) },
+    key,
+    b64ToBytes(cipherB64),
+  );
+  const copy = { ...body };
+  delete copy.sealedSessionToken;
+  copy.sessionToken = new TextDecoder().decode(plain);
+  return copy;
+}
+
+export function createRewardsHttpHandler({ service, appSecrets, operatorSecrets }) {
   async function handleAdmin(request, method, path, pathAndQuery, rawBody, json) {
     await service.enqueue(async () => {
       const state = await service._loadState();
@@ -92,7 +140,7 @@ export function createRewardsHttpHandler({ service, appSecrets, operatorSecret }
         method,
         pathAndQuery,
         rawBody,
-        operatorSecret,
+        operatorSecrets,
         usedNonces: state.usedNonces,
         nowMs: service.now(),
       });
@@ -137,6 +185,17 @@ export function createRewardsHttpHandler({ service, appSecrets, operatorSecret }
     }
     if (method === "POST" && path === "/v1/admin/tick") {
       return jsonResponse(200, await service.tick());
+    }
+    const recoverMatch = path.match(/^\/v1\/admin\/batches\/([A-Za-z0-9._:-]+)\/recover$/);
+    if (method === "POST" && recoverMatch) {
+      return jsonResponse(
+        200,
+        await service.adminRecoverBatch({
+          operatorId,
+          batchId: recoverMatch[1],
+          body: json,
+        }),
+      );
     }
     throw new ApiError(404, "not_found", "Admin route not found.");
   }
@@ -202,7 +261,7 @@ export function createRewardsHttpHandler({ service, appSecrets, operatorSecret }
           const state = await service._loadState();
           let builderScope = "_app";
           if (builderSession) {
-            const sess = state.sessions[builderSession];
+            const sess = state.sessions[sha256Hex(builderSession)] || state.sessions[builderSession];
             if (sess && sess.app === app) builderScope = sess.builderId;
           }
           const key = `${app}:${builderScope}:${idempotencyKey}`;
@@ -219,7 +278,8 @@ export function createRewardsHttpHandler({ service, appSecrets, operatorSecret }
                 "Idempotency-Key was already used with a different request.",
               );
             }
-            return { replay: existing, key };
+            const replayBody = await unsealSessionToken(existing.body, appSecrets[app]);
+            return { replay: { ...existing, body: replayBody }, key };
           }
           if (service._inFlightIdem.has(key)) {
             throw new ApiError(
@@ -290,7 +350,7 @@ export function createRewardsHttpHandler({ service, appSecrets, operatorSecret }
               path,
               contentHash,
               status: result.status,
-              body: result.body,
+              body: await sealSessionToken(result.body, appSecrets[app]),
               createdAt: new Date(service.now()).toISOString(),
             };
             await service._saveState(state);

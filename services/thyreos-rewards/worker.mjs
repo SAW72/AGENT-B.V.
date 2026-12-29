@@ -13,6 +13,23 @@ import { RewardsService } from "./src/ledger.mjs";
 import { createTestnetSignerFromSeed } from "./src/signer.mjs";
 import { DurableObjectStorageAdapter } from "./src/storage.mjs";
 
+function parseOperatorCredentials(raw) {
+  if (!raw || typeof raw !== "string" || raw.length > 5 * 1024) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out = {};
+    for (const [id, secret] of Object.entries(parsed)) {
+      if (!/^[A-Za-z0-9._:-]{1,64}$/.test(id)) continue;
+      if (typeof secret !== "string" || secret.length === 0 || secret.length > 5 * 1024) continue;
+      out[id] = secret;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 function buildServiceFromEnv(storage, env) {
   const chainClient = createThyreosChainClient({
     fetchImpl: globalThis.fetch.bind(globalThis),
@@ -49,7 +66,7 @@ function buildServiceFromEnv(storage, env) {
   const handler = createRewardsHttpHandler({
     service,
     appSecrets,
-    operatorSecret: env.REWARDS_OPERATOR_SECRET || "",
+    operatorSecrets: parseOperatorCredentials(env.REWARDS_OPERATOR_CREDENTIALS),
   });
   return { service, handler };
 }

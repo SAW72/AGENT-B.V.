@@ -159,11 +159,11 @@ export function verifyAdminAuth({
   method,
   pathAndQuery,
   rawBody,
-  operatorSecret,
+  operatorSecrets,
   usedNonces,
   nowMs,
 }) {
-  if (!operatorSecret || typeof operatorSecret !== "string") {
+  if (!operatorSecrets || typeof operatorSecrets !== "object") {
     throw new AuthError(401, "unauthorized", "Operator authentication is not configured.");
   }
   const operatorId = (headers.get("x-rewards-operator") || "").trim();
@@ -186,6 +186,10 @@ export function verifyAdminAuth({
   const providedSig = (headers.get("x-rewards-signature") || "").toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(providedSig)) {
     throw new AuthError(401, "unauthorized", "Missing or malformed X-Rewards-Signature.");
+  }
+  const operatorSecret = operatorSecrets[operatorId];
+  if (!operatorSecret || typeof operatorSecret !== "string") {
+    throw new AuthError(401, "unauthorized", "Operator authentication is not configured.");
   }
   const expectedSig = signAdminRequest(operatorSecret, {
     operatorId,
