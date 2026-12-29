@@ -129,10 +129,17 @@ function inRenewalWindow(record, now) {
   return expiresAt - now <= STAMP_RENEWAL_WINDOW_SECONDS;
 }
 
+function requireDenylist(denylist) {
+  if (!Array.isArray(denylist)) {
+    throw fail("bad_denylist", "denylist must be an array of fingerprints.");
+  }
+  return denylist;
+}
+
 function denylistHas(denylist, fingerprintHex) {
   if (!fingerprintHex) return false;
   const target = normalizeHex(fingerprintHex);
-  const items = Array.isArray(denylist) ? denylist : [];
+  const items = requireDenylist(denylist);
   return items.some((item) => normalizeHex(item) === target);
 }
 
@@ -265,6 +272,7 @@ export async function issueBotStamps({
   if (!store || typeof store.putRecord !== "function" || typeof store.loadStamp !== "function") {
     throw fail("bad_store", "A durable stamp store is required.");
   }
+  requireDenylist(denylist);
   const attestorVkHex = normalizeHex(attestorVerifyingKeyHex);
   if (attestorVkHex.length !== ML_DSA_87_PUBLIC_KEY_LEN * 2) {
     throw fail("bad_verifying_key", "Attestor verifying key must be 2592 bytes.");
@@ -566,6 +574,7 @@ export async function reinstateBotStamp({
   if (!store || typeof store.putRecord !== "function" || typeof store.loadStamp !== "function") {
     throw fail("bad_store", "A durable stamp store is required.");
   }
+  requireDenylist(denylist);
   const attestorVkHex = normalizeHex(attestorVerifyingKeyHex);
   if (attestorVkHex.length !== ML_DSA_87_PUBLIC_KEY_LEN * 2) {
     throw fail("bad_verifying_key", "Attestor verifying key must be 2592 bytes.");

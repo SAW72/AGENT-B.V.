@@ -5,7 +5,7 @@
  * Verify-only: secret key fields are refused.
  */
 
-import { writeFile } from "node:fs/promises";
+import { access, writeFile } from "node:fs/promises";
 import { assertVerifyOnly } from "./botIdentity.mjs";
 import {
   KV_LAYOUT_KEY,
@@ -26,10 +26,22 @@ export async function buildStampKvBulkFromStore(store) {
   return buildKvLayoutFromRecords(records);
 }
 
+async function requireExistingStoreFile(storePath) {
+  try {
+    await access(storePath);
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      refuse("stamp_store_missing", "Stamp store file is missing.");
+    }
+    throw err;
+  }
+}
+
 export async function exportStampStoreToKvBulkFile(storePath, outPath) {
   if (!storePath || !outPath) {
     refuse("bad_args", "A stamp store path and an output path are required.");
   }
+  await requireExistingStoreFile(storePath);
   const store = createFileStampStore(storePath);
   const built = await buildStampKvBulkFromStore(store);
   const bulk = built.entries.map((entry) => ({ key: entry.key, value: entry.value }));

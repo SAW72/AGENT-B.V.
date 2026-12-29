@@ -171,6 +171,9 @@ describe("durable stamp store", () => {
       async put(key, value) {
         kvData.set(key, value);
       },
+      async list() {
+        return { keys: [...kvData.keys()].map((name) => ({ name })), list_complete: true };
+      },
     };
     const kvStore = createKvStampStore(kv);
     await kvStore.putRecord({

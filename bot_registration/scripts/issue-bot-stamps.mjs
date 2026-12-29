@@ -5,7 +5,7 @@
  * Secret keys are never printed, logged, or written to the stamp store.
  */
 
-import { readFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import { createThyreosClient } from "../shared/thyreos-client/client.mjs";
 import {
@@ -26,11 +26,14 @@ function usage() {
   --attestor-vk-hex <hex> \\
   --store <file> \\
   [--dry-run] [--anchor] [--renew] [--allow-provisional-for-test] \\
-  [--denylist <file>] \\
+  [--denylist <file>] [--init-store] \\
   [--reinstate <profileId> --operator-confirm reinstating-<profileId>]
 
 Default is --dry-run. --anchor submits zero-amount Thyreos testnet anchors.
 Denied bots stay denied on rerun, --renew, expiry, and the renewal window.
+A missing --store file is refused unless --init-store is set, so a lost
+store cannot silently reissue denied bots. An existing empty, truncated, or
+unreadable store file is refused and left unchanged.
 Reinstatement is a separate operator action and never happens implicitly.
 Attestor signing uses ATTESTOR_SECRET_KEY_HEX in process memory only.
 Anchor submit uses THYREOS_ANCHOR_SECRET_KEY_HEX in process memory only.
@@ -42,6 +45,7 @@ function parseArgs(argv) {
     dryRun: true,
     renew: false,
     allowProvisionalForTest: false,
+    initStore: false,
     reinstate: null,
     operatorConfirm: null,
   };
@@ -54,6 +58,7 @@ function parseArgs(argv) {
       out.dryRun = false;
     } else if (arg === "--renew") out.renew = true;
     else if (arg === "--allow-provisional-for-test") out.allowProvisionalForTest = true;
+    else if (arg === "--init-store") out.initStore = true;
     else if (arg === "--reinstate") {
       const value = argv[i + 1];
       if (!value || value.startsWith("--")) {
@@ -127,6 +132,19 @@ async function main() {
     throw Object.assign(new Error("Denylist JSON must be an array of fingerprints."), {
       code: "bad_denylist",
     });
+  }
+  let storeExists = true;
+  try {
+    await access(args.store);
+  } catch (err) {
+    if (err && err.code === "ENOENT") storeExists = false;
+    else throw err;
+  }
+  if (!storeExists && !args.initStore) {
+    throw Object.assign(
+      new Error("Stamp store file is missing. Pass --init-store to create a new store."),
+      { code: "stamp_store_missing" },
+    );
   }
   const store = createFileStampStore(args.store);
 

@@ -53,7 +53,7 @@ A deployed Worker reaches the durable stamp store in one of two ways:
 
 ### KV layout
 
-`node bot_registration/scripts/sync-stamp-store-kv.mjs --store <file> --out <bulk.json>` reads the durable file store and writes a `wrangler kv bulk put` JSON array. The command does not deploy, does not run wrangler, and does not contact Cloudflare. An operator may later upload that file. The same layout is written by `createKvStampStore.putRecord`.
+`node bot_registration/scripts/sync-stamp-store-kv.mjs --store <file> --out <bulk.json>` reads the durable file store and writes a `wrangler kv bulk put` JSON array. The command does not deploy, does not run wrangler, and does not contact Cloudflare. A missing source store file is refused and is not exported as an empty roster. An operator may later upload that file. The same layout is written by `createKvStampStore.putRecord`.
 
 Keys:
 
@@ -65,6 +65,10 @@ Keys:
 Each `fp:`, `bot:`, and `addr:` value is a JSON envelope with `version`, `layout`, `generation`, `fingerprintHash`, `botId`, and the full `record`. An `addr:` envelope also stores `address` and `addressRole` (`current` or `history`). The Worker rejects an entry whose generation, key, or embedded address does not match.
 
 Human-route lookup reads the layout marker and the single `addr:<address>` key. It does not call KV `list()` and does not read a whole-store blob. A missing marker, unknown version, count mismatch, missing listed key, unlisted extra key, or address mismatch fails closed with `bot_key_lookup_failed`. An absent marker is not treated as an empty store. A valid empty roster still has a marker with `recordCount` 0.
+
+`createKvStampStore.putRecord` refuses to write when the layout is missing, inconsistent, or unreadable. It initializes a namespace only when the marker is absent and KV `list()` shows no `fp:`, `bot:`, `addr:`, or legacy `agentbv-stamp-store` keys. If `list()` is unavailable, the write is refused unless `allowInitialize` is set. A corrupt marker is refused. Per-request Worker reads still do not call `list()`.
+
+The file store treats a nonexistent path as a new store for the library API used by tests. An existing empty file, truncated JSON, or unrecognized structure is refused and left unchanged. `scripts/issue-bot-stamps.mjs` refuses a missing `--store` file unless `--init-store` is set, so deleting the issuer store cannot silently reissue denied bots.
 
 Cloudflare KV is eventually consistent. A bulk put is not atomic, and a Worker PoP may briefly see a new marker without every `addr:` key, or the reverse. The Worker fails closed on that inconsistency rather than treating a missing address as a human. After upload, wait for KV propagation before serving traffic. Two different bots that share one address cause sync to refuse.
 
@@ -190,7 +194,7 @@ Error codes include: `stamp_not_found`, `expired`, `denied`, `sequence_regressed
 
 When `verifyOnChain` is true, the gate reads only `https://testnet.thyreos.dev/v1/tx/<txHash>` and checks `included === true` plus the 32-byte commitment.
 
-Python independent source: `cross_chain/stamp_store.py` `DurableStampStore(path).load_stamp(fingerprint)` reads the same JSON file written by `bot_registration/src/stampStore.mjs` and can be passed as `source=` to `cross_chain.stamp_v1.verify_stamp`.
+Python independent source: `cross_chain/stamp_store.py` `DurableStampStore(path).load_stamp(fingerprint)` reads the same JSON file written by `bot_registration/src/stampStore.mjs` and can be passed as `source=` to `cross_chain.stamp_v1.verify_stamp`. A missing, empty, truncated, or shapeless store file is refused with `bad_store` rather than treated as an empty roster.
 
 ## Batch issuer CLI
 
@@ -202,10 +206,11 @@ node scripts/issue-bot-stamps.mjs \
   --bot-verifying-keys /path/to/bot-vks.json \
   --attestor-vk-hex <vk hex> \
   --store /tmp/agentbv-stamp-store.json \
+  --init-store \
   --dry-run
 ```
 
-Default is dry-run. `--anchor` submits zero-amount Thyreos testnet anchors through the shared client session path. `--broadcast` is refused. `--renew` does not reinstate a denied bot. Reinstate with `--reinstate <profileId> --operator-confirm reinstating-<profileId>`.
+Default is dry-run. `--anchor` submits zero-amount Thyreos testnet anchors through the shared client session path. `--broadcast` is refused. `--renew` does not reinstate a denied bot. Reinstate with `--reinstate <profileId> --operator-confirm reinstating-<profileId>`. Pass `--init-store` only when creating a new store file. A missing store without that flag is refused.
 
 The issuer is idempotent:
 

@@ -24,6 +24,33 @@ def test_durable_store_is_independent_source(tmp_path):
     assert store.load_stamp(bytes([0x11]) * 32) is None
 
 
+def test_durable_store_refuses_missing_empty_or_corrupt_files(tmp_path):
+    missing = tmp_path / "missing.json"
+    with pytest.raises(StampRejected) as missing_caught:
+        DurableStampStore(missing).load_stamp(bytes([0x11]) * 32)
+    assert missing_caught.value.code == "bad_store"
+
+    empty = tmp_path / "empty.json"
+    empty.write_text("", encoding="utf-8")
+    with pytest.raises(StampRejected) as empty_caught:
+        DurableStampStore(empty).load_stamp(bytes([0x11]) * 32)
+    assert empty_caught.value.code == "bad_store"
+    assert empty.read_text(encoding="utf-8") == ""
+
+    truncated = tmp_path / "truncated.json"
+    truncated.write_text("{", encoding="utf-8")
+    with pytest.raises(StampRejected) as truncated_caught:
+        DurableStampStore(truncated).load_stamp(bytes([0x11]) * 32)
+    assert truncated_caught.value.code == "bad_store"
+    assert truncated.read_text(encoding="utf-8") == "{"
+
+    shapeless = tmp_path / "shapeless.json"
+    shapeless.write_text(json.dumps({"version": 1}), encoding="utf-8")
+    with pytest.raises(StampRejected) as shapeless_caught:
+        DurableStampStore(shapeless).load_stamp(bytes([0x11]) * 32)
+    assert shapeless_caught.value.code == "bad_store"
+
+
 def test_refuses_secret_fields(tmp_path):
     path = tmp_path / "store.json"
     path.write_text(

@@ -115,11 +115,17 @@ function isSplitSubmitPath(pathname, method) {
 function parseDenylist(env) {
   if (!env?.AGENTBV_DENYLIST_JSON) return [];
   const parsed = JSON.parse(env.AGENTBV_DENYLIST_JSON);
-  return Array.isArray(parsed) ? parsed : [];
+  if (!Array.isArray(parsed)) {
+    throw Object.assign(new Error("Denylist JSON is invalid."), { code: "gate_unconfigured" });
+  }
+  return parsed;
 }
 
 function stampStoreConfigured(env = {}) {
-  return Boolean(env.AGENTBV_STAMP_STORE || env.AGENTBV_STAMP_STORE_JSON);
+  return Boolean(
+    env.AGENTBV_STAMP_STORE ||
+      (env.AGENTBV_STAMP_STORE_JSON != null && env.AGENTBV_STAMP_STORE_JSON !== ""),
+  );
 }
 
 export function enforceHumanBotKeyCheck(env = {}) {

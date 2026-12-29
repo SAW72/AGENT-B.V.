@@ -54,9 +54,27 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+function badStore(message) {
+  return Object.assign(new Error(message), { code: "bad_store" });
+}
+
 function parseState(raw) {
-  if (raw == null || raw === "") return emptyState();
-  const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  if (raw == null) {
+    throw badStore("Stamp store is missing.");
+  }
+  if (typeof raw === "string") {
+    if (raw.trim() === "") {
+      throw badStore("Stamp store JSON is empty.");
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw badStore("Stamp store JSON is unreadable.");
+    }
+    return parseState(parsed);
+  }
+  const parsed = raw;
   assertVerifyOnly(parsed);
   if (Array.isArray(parsed)) {
     const state = emptyState();
@@ -77,7 +95,7 @@ function parseState(raw) {
     }
     return state;
   }
-  throw Object.assign(new Error("Stamp store JSON is not a recognized snapshot."), { code: "bad_store" });
+  throw badStore("Stamp store JSON is not a recognized snapshot.");
 }
 
 function stampToJson(stamp) {
@@ -359,7 +377,10 @@ function parseLayoutMarker(raw) {
 }
 
 function parseKvEnvelope(raw, expected) {
-  if (raw == null || raw === "") return null;
+  if (raw == null) return null;
+  if (raw === "") {
+    throw layoutError("Stamp KV entry is unreadable.");
+  }
   let parsed;
   try {
     parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
@@ -542,7 +563,47 @@ function wrapStore(backend) {
 }
 
 export function createSnapshotStampStore(recordsOrJson) {
-  return wrapStore(createMemoryBackend(recordsOrJson ?? emptyState()));
+  const initial = arguments.length === 0 || recordsOrJson === undefined ? emptyState() : recordsOrJson;
+  return wrapStore(createMemoryBackend(initial));
+}
+
+function isRelevantStampKvKey(key) {
+  return (
+    key === KV_LAYOUT_KEY ||
+    key === KV_STORE_KEY ||
+    key.startsWith(KV_FP_PREFIX) ||
+    key.startsWith(KV_BOT_PREFIX) ||
+    key.startsWith(KV_ADDR_PREFIX)
+  );
+}
+
+async function listKvKeyNames(kvNamespace) {
+  if (!kvNamespace || typeof kvNamespace.list !== "function") return null;
+  const names = [];
+  let cursor;
+  for (let pageCount = 0; pageCount < 10000; pageCount += 1) {
+    let page;
+    try {
+      page = cursor ? await kvNamespace.list({ cursor }) : await kvNamespace.list();
+    } catch (err) {
+      throw layoutError(err?.message || "Stamp KV list failed.");
+    }
+    const keys = Array.isArray(page) ? page : page?.keys;
+    if (!Array.isArray(keys)) {
+      throw layoutError("Stamp KV list result is unreadable.");
+    }
+    for (const entry of keys) {
+      const name = typeof entry === "string" ? entry : entry?.name;
+      if (typeof name !== "string" || !name) {
+        throw layoutError("Stamp KV list entry is unreadable.");
+      }
+      names.push(name);
+    }
+    const complete = Array.isArray(page) || page?.list_complete !== false;
+    if (complete || !page?.cursor) return names;
+    cursor = page.cursor;
+  }
+  throw layoutError("Stamp KV list did not complete.");
 }
 
 async function kvGet(kvNamespace, key) {
@@ -553,15 +614,38 @@ async function kvGet(kvNamespace, key) {
   }
 }
 
-export function createKvStampStore(kvNamespace) {
+export function createKvStampStore(kvNamespace, options = {}) {
   if (!kvNamespace || typeof kvNamespace.get !== "function" || typeof kvNamespace.put !== "function") {
     throw Object.assign(new Error("A Cloudflare KV namespace with get and put is required."), {
       code: "bad_kv",
     });
   }
+  const allowInitialize = options?.allowInitialize === true;
 
   async function readLayout() {
     return parseLayoutMarker(await kvGet(kvNamespace, KV_LAYOUT_KEY));
+  }
+
+  async function loadRecordsForWrite(writeOptions = {}) {
+    const markerRaw = await kvGet(kvNamespace, KV_LAYOUT_KEY);
+    if (markerRaw != null && markerRaw !== "") {
+      return listRecordsFromLayout();
+    }
+    if (markerRaw === "") {
+      throw layoutError("Stamp KV layout marker is unreadable.");
+    }
+    const initialize = writeOptions.allowInitialize === true || allowInitialize;
+    const names = await listKvKeyNames(kvNamespace);
+    if (names == null) {
+      if (!initialize) {
+        throw layoutError("Cannot confirm the stamp KV namespace is a new empty store.");
+      }
+      return [];
+    }
+    if (names.some((name) => isRelevantStampKvKey(name))) {
+      throw layoutError("Stamp KV namespace has stamp keys but no layout marker.");
+    }
+    return [];
   }
 
   async function readEnvelope(key, expected) {
@@ -628,16 +712,10 @@ export function createKvStampStore(kvNamespace) {
       }
       return loadResult(loaded.record);
     },
-    async putRecord(record) {
+    async putRecord(record, writeOptions = {}) {
       assertVerifyOnly(record);
       const normalized = normalizeRecord(record);
-      let existing = [];
-      try {
-        existing = await listRecordsFromLayout();
-      } catch (err) {
-        if (err?.code !== "bot_key_lookup_failed") throw err;
-        existing = [];
-      }
+      const existing = await loadRecordsForWrite(writeOptions);
       const previous = existing.find((item) => item.fingerprintHash === normalized.fingerprintHash);
       if (previous && (!normalized.history || normalized.history.length === 0) && previous.history) {
         normalized.history = previous.history;

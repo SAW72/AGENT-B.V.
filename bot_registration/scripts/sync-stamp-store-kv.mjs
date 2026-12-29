@@ -14,8 +14,9 @@ Reads the batch issuer atomic JSON store and writes a wrangler kv bulk put
 JSON array with layout:agentbv-stamp-kv, fp:, bot:, and addr: keys.
 The layout marker is last in the file. This command does not upload to
 Cloudflare. After an operator later runs wrangler kv bulk put, wait for KV
-propagation before serving traffic. A missing or inconsistent marker fails
-closed on the Worker.`;
+propagation before serving traffic. A missing source store, empty file,
+truncated JSON, or inconsistent marker is refused. A missing source is not
+exported as an empty roster.`;
 }
 
 function parseArgs(argv) {

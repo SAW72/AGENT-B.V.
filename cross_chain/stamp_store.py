@@ -31,11 +31,14 @@ class DurableStampStore:
 
     def _read_state(self) -> dict:
         if not self.path.exists():
-            return {"version": 1, "records": {}}
+            raise StampRejected("bad_store")
         raw = self.path.read_text(encoding="utf-8")
         if not raw.strip():
-            return {"version": 1, "records": {}}
-        data = json.loads(raw)
+            raise StampRejected("bad_store")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise StampRejected("bad_store") from exc
         _assert_verify_only_tree(data)
         if isinstance(data, list):
             records = {}
@@ -46,7 +49,9 @@ class DurableStampStore:
             return {"version": 1, "records": records}
         if not isinstance(data, dict):
             raise StampRejected("bad_store")
-        records = data.get("records", {})
+        if "records" not in data:
+            raise StampRejected("bad_store")
+        records = data["records"]
         if isinstance(records, list):
             mapped = {}
             for record in records:

@@ -275,9 +275,13 @@ function stampFromRecord(record) {
 
 function denylistHas(denylist, fingerprintHex) {
   if (!denylist) return false;
+  if (!Array.isArray(denylist)) {
+    const err = new Error("Denylist must be an array of fingerprints.");
+    err.code = "gate_unconfigured";
+    throw err;
+  }
   const target = normalizeHex(fingerprintHex);
-  const items = Array.isArray(denylist) ? denylist : [];
-  return items.some((item) => normalizeHex(item) === target);
+  return denylist.some((item) => normalizeHex(item) === target);
 }
 
 async function maybe(value) {
@@ -421,8 +425,12 @@ export async function verifyRegisteredBot({
   if (Number(stamp.denied) !== 0) {
     return fail("denied", "Stamp is denied.");
   }
-  if (denylistHas(denylist, record.fingerprintHash)) {
-    return fail("denied", "Fingerprint is on the denylist.");
+  try {
+    if (denylistHas(denylist, record.fingerprintHash)) {
+      return fail("denied", "Fingerprint is on the denylist.");
+    }
+  } catch (err) {
+    return fail(err.code || "gate_unconfigured", err.message || "Denylist is unreadable.");
   }
   if (record.priorSequence != null && !(Number(stamp.sequence) > Number(record.priorSequence))) {
     return fail("sequence_regressed", "Stamp sequence must be greater than priorSequence.");
@@ -576,7 +584,7 @@ export async function resolveGateStore(env = {}) {
     const { createKvStampStore } = await import("./stampStore.mjs");
     return createKvStampStore(env.AGENTBV_STAMP_STORE);
   }
-  if (env.AGENTBV_STAMP_STORE_JSON) {
+  if (env.AGENTBV_STAMP_STORE_JSON != null && env.AGENTBV_STAMP_STORE_JSON !== "") {
     const { createSnapshotStampStore } = await import("./stampStore.mjs");
     return createSnapshotStampStore(env.AGENTBV_STAMP_STORE_JSON);
   }
@@ -585,7 +593,16 @@ export async function resolveGateStore(env = {}) {
 
 export async function handleAgentBvGateVerify(request, env = {}, { fetchImpl, replayStore } = {}) {
   const trusted = String(env.TRUSTED_ATTESTOR_VK_HEX || "").trim();
-  const store = await resolveGateStore(env);
+  let store;
+  try {
+    store = await resolveGateStore(env);
+  } catch {
+    return jsonResponse(503, {
+      ok: false,
+      code: "gate_unconfigured",
+      error: "Registered-bot gate store is unreadable.",
+    });
+  }
   if (!trusted || !store) {
     return jsonResponse(503, {
       ok: false,
@@ -598,6 +615,13 @@ export async function handleAgentBvGateVerify(request, env = {}, { fetchImpl, re
     try {
       denylist = JSON.parse(env.AGENTBV_DENYLIST_JSON);
     } catch {
+      return jsonResponse(503, {
+        ok: false,
+        code: "gate_unconfigured",
+        error: "Denylist JSON is invalid.",
+      });
+    }
+    if (!Array.isArray(denylist)) {
       return jsonResponse(503, {
         ok: false,
         code: "gate_unconfigured",
