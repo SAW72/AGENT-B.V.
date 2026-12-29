@@ -38,7 +38,9 @@ import {
   canonicalJson,
   computeActionCommitment,
   computeDetailsHash,
+  computeTransferTxId,
   deriveThyreosAddress,
+  hexToBytes,
   isAllZeroHex,
   normalizeHex,
   randomHex,
@@ -2471,6 +2473,8 @@ export class RewardsService {
                 signerAddress: this.signer.address,
                 signedTx: {
                   tx: signed.tx,
+                  networkId: PINNED_NETWORK_ID,
+                  chainId: PINNED_CHAIN_ID,
                   to: signed.to,
                   amount: signed.amount,
                   nonce: signed.nonce,
@@ -2958,6 +2962,43 @@ export class RewardsService {
     return { dead: false, paid: false, included: txInfo.included === true || finalityInfo.included === true };
   }
 
+  _assertRebroadcastPinned(batch, signed) {
+    let payload = null;
+    if (typeof signed?.payloadHex === "string" && /^[0-9a-fA-F]{240}$/.test(signed.payloadHex)) {
+      payload = hexToBytes(signed.payloadHex);
+    }
+    const fail = (code, message) => {
+      throw new ApiError(409, code, message, { retryable: false });
+    };
+    if (!payload) {
+      fail("invalid_state", "Stored payout payload is missing or invalid; rebroadcast is refused.");
+    }
+    if (
+      signed.payloadHex.slice(0, 64).toLowerCase() !== PINNED_CHAIN_ID ||
+      (signed.chainId !== undefined && signed.chainId !== PINNED_CHAIN_ID) ||
+      (signed.networkId !== undefined && signed.networkId !== PINNED_NETWORK_ID)
+    ) {
+      fail("wrong_network", "Stored payout does not match the pinned Thyreos testnet; rebroadcast is refused.");
+    }
+    const txId = computeTransferTxId(payload);
+    if (txId !== batch.tx || signed.tx !== batch.tx) {
+      fail("tx_mismatch", "Stored payout transaction id does not match its payload; rebroadcast is refused.");
+    }
+    const readLe = (bytes) => {
+      let value = 0n;
+      for (let i = bytes.length - 1; i >= 0; i -= 1) value = (value << 8n) | BigInt(bytes[i]);
+      return value;
+    };
+    const to = signed.payloadHex.slice(128, 192).toLowerCase();
+    if (
+      signed.to !== to ||
+      String(signed.amount) !== readLe(payload.slice(96, 112)).toString() ||
+      String(signed.nonce) !== readLe(payload.slice(112, 120)).toString()
+    ) {
+      fail("tx_mismatch", "Stored payout transfer fields do not match its payload; rebroadcast is refused.");
+    }
+  }
+
   async adminRecoverBatch({ operatorId, batchId, body }) {
     return this.enqueue(async () => {
       assertAllowedKeys(body, new Set(["mode", "reason"]), "batch recovery");
@@ -3060,6 +3101,8 @@ export class RewardsService {
         }
         batch.signedTx = {
           tx: signed.tx,
+          networkId: PINNED_NETWORK_ID,
+          chainId: PINNED_CHAIN_ID,
           to: signed.to,
           amount: signed.amount,
           nonce: signed.nonce,
@@ -3068,6 +3111,13 @@ export class RewardsService {
           payloadHex: signed.payloadHex,
         };
       }
+      this._assertRebroadcastPinned(batch, signed);
+      signed = {
+        ...signed,
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+      };
+      batch.signedTx = signed;
       try {
         await this.broadcaster.submitTransfer(signed);
       } catch (err) {

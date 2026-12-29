@@ -2673,3 +2673,162 @@ test("restored repeat reward blocks the same underlying action with duplicate_ac
   assert.equal(c.status, 409, JSON.stringify(c.body));
   assert.equal(c.body.error?.code || c.body.code, "duplicate_action");
 });
+
+test("TCP rebroadcast sends stored, legacy, and rebuilt stalled payouts unchanged", async () => {
+  const { createTcpLineBroadcaster } = await import("../src/broadcaster.mjs");
+  for (const mode of ["stored", "legacy", "rebuilt"]) {
+    const h = createHarness();
+    await h.openFundedSeason("80000", "20000");
+    const routine = await approvedRoutine(h, "proj-tcp-" + mode);
+    h.setFailNextBroadcastUncertain(true);
+    await h.service.tick();
+    let state = await h.service._loadState();
+    let batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+    assert.ok(batch);
+    const originalTx = batch.tx;
+    assert.equal(batch.signedTx.networkId, PINNED_NETWORK_ID);
+    assert.equal(batch.signedTx.chainId, PINNED_CHAIN_ID);
+    if (mode === "legacy") {
+      delete batch.signedTx.networkId;
+      delete batch.signedTx.chainId;
+    } else if (mode === "rebuilt") {
+      batch.signedTx = null;
+    }
+    await h.service._saveState(state);
+    h.service._state = null;
+
+    const commands = [];
+    const submits = [];
+    h.service.broadcaster = createTcpLineBroadcaster({
+      signer: h.signer,
+      liveEnabled: true,
+      timeoutMs: 2000,
+      connectTcp: () => createFakeRebroadcastSocket((line) => {
+        const parts = line.split(" ");
+        commands.push(parts[0]);
+        if (parts[0] === "CHAIN") return "CHAIN " + PINNED_CHAIN_ID;
+        if (parts[0] === "CHALLENGE") return "CHALLENGE " + "ab".repeat(32);
+        if (parts[0] === "AUTH") return "ADMIT sess1 tok1";
+        if (parts[0] === "SUBMIT") {
+          submits.push(parts.slice(1, 6));
+          return "OK " + originalTx;
+        }
+        return "ERR unknown";
+      }),
+    });
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const res = await h.callAdmin({
+        method: "POST",
+        path: "/v1/admin/batches/" + batch.batchId + "/recover",
+        body: { mode: "rebroadcast", reason: "retry stalled payout" },
+      });
+      assert.equal(res.status, 200, mode + " " + JSON.stringify(res.body));
+      assert.equal(res.body.tx, originalTx);
+      h.service._state = null;
+    }
+    assert.deepEqual(commands, [
+      "CHAIN", "CHALLENGE", "AUTH", "SUBMIT",
+      "CHAIN", "CHALLENGE", "AUTH", "SUBMIT",
+    ]);
+    state = await h.service._loadState();
+    batch = state.payoutBatches[batch.batchId];
+    assert.equal(batch.signedTx.networkId, PINNED_NETWORK_ID);
+    assert.equal(batch.signedTx.chainId, PINNED_CHAIN_ID);
+    assert.deepEqual(submits[0], [
+      h.broadcasts[0].to,
+      h.broadcasts[0].amount,
+      String(h.broadcasts[0].nonce),
+      batch.signedTx.signatureHex,
+      h.broadcasts[0].verifyingKeyHex,
+    ]);
+    if (mode !== "rebuilt") assert.equal(submits[0][3], h.broadcasts[0].signatureHex);
+    assert.deepEqual(submits[1], submits[0]);
+    assert.equal(Object.keys(state.payoutBatches).length, 1);
+    assert.equal(state.rewards[routine.rewardId].status, "paying");
+  }
+});
+
+function createFakeRebroadcastSocket(handleCommand) {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let controllerRef;
+  const readable = new ReadableStream({
+    start(controller) {
+      controllerRef = controller;
+    },
+  });
+  const writable = new WritableStream({
+    write(chunk) {
+      const reply = handleCommand(decoder.decode(chunk).trim());
+      controllerRef.enqueue(encoder.encode(reply + "\n"));
+    },
+  });
+  return {
+    opened: Promise.resolve(),
+    readable,
+    writable,
+    async close() {
+      controllerRef.close();
+    },
+  };
+}
+
+test("rebroadcast refuses stored payouts whose payload or transaction id do not match", async () => {
+  const { createTcpLineBroadcaster } = await import("../src/broadcaster.mjs");
+  const { computeTransferTxId, hexToBytes } = await import("../src/crypto.mjs");
+  const cases = [
+    ["other chain", "wrong_network", (b) => {
+      b.signedTx.payloadHex = "11".repeat(32) + b.signedTx.payloadHex.slice(64);
+      const id = computeTransferTxId(hexToBytes(b.signedTx.payloadHex));
+      b.tx = id;
+      b.signedTx.tx = id;
+    }],
+    ["batch tx id", "tx_mismatch", (b) => { b.tx = "22".repeat(32); }],
+    ["signed tx id", "tx_mismatch", (b) => { b.signedTx.tx = "33".repeat(32); }],
+    ["altered payload", "tx_mismatch", (b) => {
+      b.signedTx.payloadHex = b.signedTx.payloadHex.slice(0, 238) +
+        (b.signedTx.payloadHex.endsWith("01") ? "02" : "01");
+    }],
+    ["missing payload", "invalid_state", (b) => { delete b.signedTx.payloadHex; }],
+    ["other network id", "wrong_network", (b) => { b.signedTx.networkId = 1; }],
+    ["other chain id", "wrong_network", (b) => { b.signedTx.chainId = "44".repeat(32); }],
+    ["altered recipient", "tx_mismatch", (b) => { b.signedTx.to = "55".repeat(32); }],
+  ];
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-tcp-refuse");
+  h.setFailNextBroadcastUncertain(true);
+  await h.service.tick();
+  const initial = await h.service._loadState();
+  const original = structuredClone(Object.values(initial.payoutBatches).find((b) => b.status === "paying"));
+  let connections = 0;
+  h.service.broadcaster = createTcpLineBroadcaster({
+    signer: h.signer,
+    liveEnabled: true,
+    connectTcp: () => {
+      connections += 1;
+      throw new Error("must not connect");
+    },
+  });
+  for (const [name, code, mutate] of cases) {
+    const state = await h.service._loadState();
+    const batch = structuredClone(original);
+    delete batch.signedTx.networkId;
+    delete batch.signedTx.chainId;
+    mutate(batch);
+    state.payoutBatches[batch.batchId] = batch;
+    await h.service._saveState(state);
+    const res = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "rebroadcast", reason: "retry stalled payout" },
+    });
+    assert.equal(res.status, 409, name + " " + JSON.stringify(res.body));
+    assert.equal(res.body.error?.code, code, name);
+    const after = await h.service._loadState();
+    assert.deepEqual(after.payoutBatches[batch.batchId].signedTx, batch.signedTx, name);
+    assert.equal(after.rewards[routine.rewardId].status, "paying", name);
+  }
+  assert.equal(connections, 0);
+});
