@@ -33,6 +33,9 @@ import {
   SESSION_TTL_MS,
   SHARED_LIMITS,
   TERMINAL_REWARD_STATUSES,
+  PAYOUT_SUBMIT_MIN_INTERVAL_MS,
+  PAYOUT_SUBMIT_MAX_PER_CYCLE,
+  PAYOUT_SUBMIT_BACKOFF_MS,
 } from "./constants.mjs";
 import {
   canonicalJson,
@@ -126,6 +129,7 @@ function defaultState() {
     denylist: {},
     payoutBatches: {},
     signerNextNonce: 0,
+    payoutSubmit: { lastSubmitAtMs: 0, backoffUntilMs: 0 },
     usedNonces: {},
     idempotency: {},
     auditLog: [],
@@ -2428,6 +2432,41 @@ export class RewardsService {
           byRecipient.set(action.payoutWallet, list);
         }
 
+        let submitsThisCycle = 0;
+        let stopSubmits = false;
+        const retryable = Object.values(state.payoutBatches)
+          .filter((b) => b.status === "paying" && b.submitRetryLater === true && b.signedTx)
+          .sort((a, b) => a.nonce - b.nonce);
+        for (const batch of retryable) {
+          if (stopSubmits || submitsThisCycle >= PAYOUT_SUBMIT_MAX_PER_CYCLE) break;
+          if (this._submitGate(state, nowMs)) break;
+          const signedRetry = {
+            ...batch.signedTx,
+            networkId: PINNED_NETWORK_ID,
+            chainId: PINNED_CHAIN_ID,
+          };
+          try {
+            this._assertRebroadcastPinned(batch, signedRetry);
+            this._noteSubmitAttempt(state, nowMs);
+            submitsThisCycle += 1;
+            await this.broadcaster.submitTransfer(signedRetry);
+            batch.submitRetryLater = false;
+            summary.batchesBroadcast += 1;
+          } catch (err) {
+            if (err?.code === "live_payout_disabled") {
+              summary.livePayoutDisabled = true;
+              stopSubmits = true;
+              break;
+            }
+            if (err?.retryLater) {
+              this._noteSubmitThrottle(state, nowMs, err);
+              batch.submitRetryLater = true;
+              stopSubmits = true;
+              break;
+            }
+          }
+        }
+
         if (byRecipient.size > 0) {
           let chainNonce;
           try {
@@ -2438,8 +2477,9 @@ export class RewardsService {
           if (chainNonce !== null) {
             let nextNonce = Math.max(chainNonce.next, state.signerNextNonce || 0);
             let availableHot = this._poolMetrics(state).availableHot;
-
             for (const [recipient, groupedRewards] of byRecipient.entries()) {
+              if (stopSubmits || submitsThisCycle >= PAYOUT_SUBMIT_MAX_PER_CYCLE) break;
+              if (this._submitGate(state, nowMs)) break;
               const rewardList = [];
               for (const r of groupedRewards) {
                 const action = state.actions[r.actionId];
@@ -2499,6 +2539,8 @@ export class RewardsService {
               await this._saveState(state);
 
               try {
+                this._noteSubmitAttempt(state, nowMs);
+                submitsThisCycle += 1;
                 await this.broadcaster.submitTransfer(signed);
                 availableHot -= totalAmt;
                 nextNonce += 1;
@@ -2524,11 +2566,17 @@ export class RewardsService {
                   break;
                 }
                 nextNonce += 1;
+                if (err?.retryLater) {
+                  batch.submitRetryLater = true;
+                  this._noteSubmitThrottle(state, nowMs, err);
+                  stopSubmits = true;
+                }
                 this._audit(state, "system", "payout_batch_uncertain", {
                   batchId,
                   tx: signed.tx,
                   error: err?.code || "broadcast_error",
                 });
+                if (stopSubmits) break;
               }
             }
           }
@@ -2911,13 +2959,41 @@ export class RewardsService {
   }
 
 
-  async _priorPayoutMayStillLand(state, reward) {
+
+  _submitGate(state, nowMs) {
+    const gate = state.payoutSubmit || { lastSubmitAtMs: 0, backoffUntilMs: 0 };
+    if (nowMs < (gate.backoffUntilMs || 0)) return "backoff";
+    if (gate.lastSubmitAtMs && nowMs - gate.lastSubmitAtMs < PAYOUT_SUBMIT_MIN_INTERVAL_MS) return "paced";
+    return null;
+  }
+
+  _noteSubmitAttempt(state, nowMs) {
+    state.payoutSubmit = state.payoutSubmit || { lastSubmitAtMs: 0, backoffUntilMs: 0 };
+    state.payoutSubmit.lastSubmitAtMs = nowMs;
+  }
+
+  _noteSubmitThrottle(state, nowMs, err) {
+    state.payoutSubmit = state.payoutSubmit || { lastSubmitAtMs: 0, backoffUntilMs: 0 };
+    const wait = Number(err?.retryAfterMs) > 0 ? Number(err.retryAfterMs) : PAYOUT_SUBMIT_BACKOFF_MS;
+    state.payoutSubmit.backoffUntilMs = nowMs + wait;
+  }
+
+  async _priorPayoutMayStillLand(state, reward, replacementTx) {
     const batch = reward.payoutBatchId ? state.payoutBatches[reward.payoutBatchId] : null;
     const tx = reward.payoutTx || batch?.tx || null;
     if (!tx) return false;
     if (reward.status === "paid" || batch?.status === "paid") return true;
-    const outcome = await this._classifyStalledPayout(batch || { tx, nonce: reward.payoutNonce });
-    return outcome.dead !== true;
+    if (batch) await this._classifyStalledPayout(batch);
+    const candidate = replacementTx || batch?.replacementProof?.replacementTx;
+    if (!candidate || !batch) return true;
+    try {
+      const proof = await this._verifyReplacementConsumer(batch, candidate);
+      batch.replacementProof = proof;
+      return false;
+    } catch (err) {
+      if (err?.status === 503 || err?.code === "chain_unavailable") throw err;
+      return true;
+    }
   }
 
   async _classifyStalledPayout(batch) {
@@ -2948,18 +3024,60 @@ export class RewardsService {
     if (txInfo.included && !txInfo.failed && txInfo.finality === "NODE-CLAIMED FINAL") {
       return { dead: false, paid: true, included: true };
     }
-    const txAbsent = txInfo.includedExplicit === true && txInfo.included === false;
-    const finalityAbsent = finalityInfo.includedExplicit === true && finalityInfo.included === false;
-    const nonce = Number(batch.nonce);
-    if (
-      Number.isInteger(nonce) &&
-      nonceInfo.confirmed > nonce &&
-      txAbsent &&
-      finalityAbsent
-    ) {
-      return { dead: true, paid: false, included: false, reason: "nonce_consumed_by_different_final_tx" };
+    // included:false, even with an advanced nonce, is not proof that this payout
+    // cannot still land. A different transaction must be verified on chain.
+    return {
+      dead: false,
+      paid: false,
+      included: txInfo.included === true || finalityInfo.included === true,
+      nonceConfirmed: nonceInfo.confirmed,
+    };
+  }
+
+  async _verifyReplacementConsumer(batch, replacementTx) {
+    const candidate = normalizeHex(replacementTx, 32);
+    if (!candidate) {
+      throw new ApiError(400, "invalid_request", "replacementTx must be a 32-byte transaction id.");
     }
-    return { dead: false, paid: false, included: txInfo.included === true || finalityInfo.included === true };
+    if (candidate === normalizeHex(batch.tx, 32)) {
+      throw new ApiError(409, "invalid_state", "replacementTx must be a different transaction from the stalled payout.");
+    }
+    let txInfo;
+    let finalityInfo;
+    try {
+      txInfo = await this.chainClient.getTransaction(candidate);
+      finalityInfo = await this.chainClient.getFinality(candidate);
+    } catch {
+      throw new ApiError(503, "chain_unavailable", "Could not read the replacement transaction.", { retryable: true });
+    }
+    const payload = typeof txInfo.payload === "string" && /^[0-9a-fA-F]{240}$/.test(txInfo.payload)
+      ? txInfo.payload.toLowerCase()
+      : null;
+    const sender = txInfo.sender || (payload ? payload.slice(64, 128) : null);
+    let nonce = Number.isInteger(txInfo.nonce) ? txInfo.nonce : null;
+    if (nonce === null && payload) {
+      const bytes = hexToBytes(payload.slice(224, 240));
+      let value = 0n;
+      for (let i = bytes.length - 1; i >= 0; i -= 1) value = (value << 8n) | BigInt(bytes[i]);
+      nonce = Number(value);
+    }
+    const finalLabel = txInfo.finality || finalityInfo.label || "";
+    const included = txInfo.included === true || finalityInfo.included === true;
+    const finalized = finalLabel === "NODE-CLAIMED FINAL" || finalityInfo.label === "NODE-CLAIMED FINAL";
+    if (
+      !included ||
+      txInfo.failed ||
+      !finalized ||
+      sender !== batch.signerAddress ||
+      nonce !== Number(batch.nonce)
+    ) {
+      throw new ApiError(
+        409,
+        "invalid_state",
+        "replacementTx is not a confirmed different transaction from the same sender at the same nonce.",
+      );
+    }
+    return { replacementTx: candidate, sender, nonce };
   }
 
   _assertRebroadcastPinned(batch, signed) {
@@ -3001,7 +3119,7 @@ export class RewardsService {
 
   async adminRecoverBatch({ operatorId, batchId, body }) {
     return this.enqueue(async () => {
-      assertAllowedKeys(body, new Set(["mode", "reason"]), "batch recovery");
+      assertAllowedKeys(body, new Set(["mode", "reason", "replacementTx"]), "batch recovery");
       if (body.mode !== "rebroadcast" && body.mode !== "release") {
         throw new ApiError(400, "invalid_request", "mode must be rebroadcast or release.");
       }
@@ -3017,13 +3135,15 @@ export class RewardsService {
         throw new ApiError(409, "invalid_state", "Payout transaction is already final.");
       }
       if (body.mode === "release") {
-        if (!outcome.dead) {
+        if (body.replacementTx === undefined) {
           throw new ApiError(
             409,
             "invalid_state",
-            "The earlier payout transaction can still land; release is refused.",
+            "included:false is not proof the payout failed. Release needs a replacementTx that the chain confirms used this nonce.",
           );
         }
+        const proof = await this._verifyReplacementConsumer(batch, body.replacementTx);
+        batch.replacementProof = proof;
         batch.status = "released";
         batch.releasedAt = new Date(this.now()).toISOString();
         for (const rid of batch.rewardIds) {
@@ -3046,11 +3166,11 @@ export class RewardsService {
         return { batchId, status: batch.status, mode: "release" };
       }
 
-      if (outcome.dead) {
+      if (batch.replacementProof) {
         throw new ApiError(
           409,
           "invalid_state",
-          "The earlier payout nonce was consumed by a different transaction; rebroadcast is refused.",
+          "A different confirmed transaction already used this payout nonce; rebroadcast is refused.",
         );
       }
       if (state.paused) {
@@ -3118,9 +3238,21 @@ export class RewardsService {
         chainId: PINNED_CHAIN_ID,
       };
       batch.signedTx = signed;
+      const gateNow = this.now();
+      if (this._submitGate(state, gateNow)) {
+        throw new ApiError(503, "rate_limited", "Payout submissions are paced; retry the rebroadcast later.", {
+          retryable: true,
+        });
+      }
       try {
+        this._noteSubmitAttempt(state, gateNow);
         await this.broadcaster.submitTransfer(signed);
+        batch.submitRetryLater = false;
       } catch (err) {
+        if (err?.retryLater) {
+          batch.submitRetryLater = true;
+          this._noteSubmitThrottle(state, gateNow, err);
+        }
         this._audit(state, `operator:${operatorId}`, "payout_batch_rebroadcast_failed", {
           batchId,
           tx: batch.tx,
@@ -3146,7 +3278,7 @@ export class RewardsService {
     return this.enqueue(async () => {
       assertAllowedKeys(
         body,
-        new Set(["decision", "reason", "operatorAttestationOverride"]),
+        new Set(["decision", "reason", "operatorAttestationOverride", "replacementTx"]),
         "admin review",
       );
       if (!["approve", "reject", "hold", "cancel_abuse", "uphold_appeal"].includes(body.decision)) {
@@ -3203,7 +3335,7 @@ export class RewardsService {
         if (!reward.appealUsed || reward.appeal?.decision !== null) {
           throw new ApiError(409, "invalid_state", "No open appeal to uphold.");
         }
-        if (await this._priorPayoutMayStillLand(state, reward)) {
+        if (await this._priorPayoutMayStillLand(state, reward, body.replacementTx)) {
           throw new ApiError(
             409,
             "invalid_state",

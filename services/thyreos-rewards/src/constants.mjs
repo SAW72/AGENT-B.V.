@@ -9,8 +9,9 @@ export const PINNED_NETWORK_ID = 19741;
 export const PINNED_CHAIN_ID =
   "c3ff89762ecd12ba98d671d70ba0972139f4d56d1d2de29e43618d6b6689aee6";
 export const PINNED_HTTP_BASE = "https://testnet.thyreos.dev";
-export const PINNED_TCP_HOST = "5.222.133.241";
-export const PINNED_TCP_PORT = 19741;
+export const PAYOUT_SUBMIT_MIN_INTERVAL_MS = 10_000;
+export const PAYOUT_SUBMIT_MAX_PER_CYCLE = 3;
+export const PAYOUT_SUBMIT_BACKOFF_MS = 60_000;
 
 export const DISCLAIMER =
   "Testnet only. These tokens have no monetary value. No conversion to a future mainnet token is promised.";

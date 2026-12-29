@@ -8,21 +8,21 @@ Pinned network (fail closed on any mismatch):
 - Network id: `19741`
 - Chain id: `c3ff89762ecd12ba98d671d70ba0972139f4d56d1d2de29e43618d6b6689aee6`
 - Read endpoint allowlist: `https://testnet.thyreos.dev` only
-- TCP payout line endpoint allowlist: `5.222.133.241:19741` only (used only when `LIVE_PAYOUT_ENABLED="true"`)
+- HTTPS payout submit: `POST https://testnet.thyreos.dev/v1/submit` only (used only when `LIVE_PAYOUT_ENABLED="true"`)
 
 ## Architecture
 
 - **Cloudflare Worker + Durable Object** (`worker.mjs`, `wrangler.jsonc`): single-writer `RewardsLedgerDO` serializes all reservations, limit checks, nonces, and payout state transitions, with a 10-minute `alarm()` for verification, expiration sweeps, live pool refresh, and batched payouts.
 - **On-chain pool solvency** (`src/ledger.mjs`, `src/chainClient.mjs`): reserve and payout wallet balances are read live from `GET https://testnet.thyreos.dev/v1/balance/{address}` before opening a season, before every reservation, before appeal re-reservation, and before every payout batch. Operator-typed balances are not accepted. In-flight `paying` batches are checked against `/v1/tx/{tx}` during refresh so tokens already debited on chain are neither double-counted nor under-counted, while uncertain reads stay conservative.
 - **70/30 season split and 20% low-pool alert**: 70% of season funding is reserved for Agent BV and agent-driven/milestone rewards (`priority70`), and 30% for other manual/bonus rewards (`other30`). `lowPoolAlert: true` triggers whenever available unreserved funds drop below 20% of `seasonFunding`.
-- **Testnet TCP line broadcaster** (`src/broadcaster.mjs`, `src/signer.mjs`): speaks the pinned Thyreos testnet line protocol on a single TCP connection via `cloudflare:sockets` (`CHAIN` -> `CHALLENGE` -> ML-DSA-87 `AUTH` with context `l1f/p2p/v1` -> `SUBMIT <to> <amount> <nonce> <transferSig> <publicKey> <sessionId> <token>` -> `OK <tx>`), checks that the returned tx id matches the locally computed `l1f/tx-id/v1` hash, enforces bounded timeouts, and closes the socket in `finally`. Transfer signing (`l1f/tx/v1` over the 120-byte payload, 1:1 whole-integer u128 token units) is verified against live testnet tx `ebe8b063ad1cd728fa6d2ce56cce83de01e465fe2de0977a4b5294fbc43e7b35`.
-- **Offline tests**: `npm test` runs `node --test test/*.test.mjs` completely offline using throwaway generated ML-DSA-87 keys, a fake TCP line server, and a mock chain client.
+- **Testnet HTTPS payout broadcaster** (`src/broadcaster.mjs`): posts the stored signed transfer to the pinned `https://testnet.thyreos.dev/v1/submit` with `to` (64 lowercase hex), `amount` (decimal string), `nonce` (number, the nonce already stored on that signed transfer), `signature`, and `verifyingKey`. It checks `/v1/height` for the pinned network and chain, refuses redirects, uses a timeout, and treats only HTTP 2xx with `admitted: true` and a matching tx id as admitted. HTTP 429 and `admitted: false` with reason `cap` stay held and back off. Submissions are paced at least 10 seconds apart, at most 3 per cycle. Recovery and rebroadcast reuse the same stored signed transfer.
+- **Offline tests**: `npm test` runs `node --test test/*.test.mjs` completely offline using throwaway generated ML-DSA-87 keys, a fake HTTPS gateway, and a mock chain client.
 
 ## Safety defaults (all active out of the box)
 
 1. **Paused by default**: starts with `paused: true` and `season.status: "closed"`.
 2. **POS and migration disabled by default**: `pos` and `migration` stay disabled until an operator records verification that those apps produce Thyreos testnet transactions and enables them via `POST /v1/admin/apps`.
-3. **Live payout broadcast disabled by default**: `LIVE_PAYOUT_ENABLED` defaults to `"false"` in `wrangler.jsonc`. `createTcpLineBroadcaster` refuses to open any TCP socket or broadcast until an operator explicitly sets `LIVE_PAYOUT_ENABLED="true"`.
+3. **Live payout broadcast disabled by default**: `LIVE_PAYOUT_ENABLED` defaults to `"false"` in `wrangler.jsonc`. `createHttpsSubmitBroadcaster` refuses to submit until an operator explicitly sets `LIVE_PAYOUT_ENABLED="true"`.
 4. **No keys in repo**: signer keys and HMAC secrets are injected via Cloudflare Worker secrets (`wrangler secret put`) and never logged.
 
 ## Value-at-Risk List
@@ -55,7 +55,7 @@ Nothing is funded by this repository. Do not add minting; fund strictly from an 
 1. Provision two dedicated Thyreos testnet ML-DSA-87 wallets (no mainnet use, no shared keys): an **operator reserve wallet** and a **service payout wallet**.
 2. Fund the operator reserve wallet from an existing Thyreos testnet allocation (for example via the operator-approved builder grant route) and confirm on `GET https://testnet.thyreos.dev/v1/balance/{reserveAddress}`.
 3. Transfer an initial hot tranche from the reserve wallet to the service payout wallet and confirm `NODE-CLAIMED FINAL` on `https://testnet.thyreos.dev`.
-4. Store the 32-byte payout signer seed as `THYREOS_PAYOUT_SIGNER_SEED_HEX` and the HMAC secrets via `wrangler secret put` (never committed or logged). Optionally pin `THYREOS_PAYOUT_EXPECTED_ADDRESS`. Do not store expanded ML-DSA-87 key hex: the public key is 5184 characters and the secret key is 9792 characters, above the 5 KB Worker secret limit. Keep `LIVE_PAYOUT_ENABLED="false"` until ready to enable live TCP broadcasts.
+4. Store the 32-byte payout signer seed as `THYREOS_PAYOUT_SIGNER_SEED_HEX` and the HMAC secrets via `wrangler secret put` (never committed or logged). Optionally pin `THYREOS_PAYOUT_EXPECTED_ADDRESS`. Do not store expanded ML-DSA-87 key hex: the public key is 5184 characters and the secret key is 9792 characters, above the 5 KB Worker secret limit. Keep `LIVE_PAYOUT_ENABLED="false"` until ready to enable live HTTPS broadcasts.
 5. Call `POST /v1/admin/season` with `reserveAddress`, `payoutWalletAddress`, `maxFeePerPayout` (`"0"` currently observed), and `status: "open"`. The service reads both balances live from `https://testnet.thyreos.dev/v1/balance` and sets `seasonFunding` from that verified on-chain total.
 6. Call `POST /v1/admin/pause` with `{"paused": false, "reason": "season_01_open"}` when ready to accept pre-registrations.
 7. When `hotWalletNeedsTopUp` or `lowPoolAlert` triggers, transfer another tranche on chain; the next live balance refresh automatically reflects it. Withdraw surplus tokens from the reserve wallet only while the service is paused. Before withdrawing, call `POST /v1/admin/pool/withdrawal-check` to confirm `maxSafeWithdrawal` and that the service is paused.
@@ -74,14 +74,8 @@ Configure `REWARDS_OPERATOR_CREDENTIALS` as a Worker secret containing a JSON ob
 
 Builder session tokens are stored under SHA-256 hashes. Every request hashes the presented token before lookup; presenting a stored hash does not authenticate a session or scope an idempotent replay. The session token returned by session completion is sealed in the idempotency record with a key derived from that app's HMAC secret, so a storage export does not contain the live token, while an idempotent replay can still return the original token.
 
-## Known testnet limit: plaintext TCP
+## Stalled payout release
 
-The payout broadcaster opens a plaintext TCP connection (`secureTransport: "off"`) to `5.222.133.241:19741`. The peer is not authenticated beyond echoing the pinned chain id. A network attacker could observe or alter plaintext replies. The transfer itself is ML-DSA-87 signed, so the recipient and amount cannot be changed without a new signature. This is a known testnet limit. Keep `LIVE_PAYOUT_ENABLED="false"` until that path is accepted or protected.
+`included: false` on `/v1/tx` or `/v1/finality`, even when the signer nonce has advanced, is not proof that a payout failed. Release and appeal uphold stay refused unless the operator supplies `replacementTx`, and the service verifies that id on chain: a different transaction, same sender, same nonce, included and `NODE-CLAIMED FINAL`. The chain API used here cannot list transactions by sender and nonce, so the service cannot discover that replacement by itself. Without a verified replacement, the payout stays held.
 
-## Stalled payout recovery
-
-`POST /v1/admin/batches/{batchId}/recover` with `{ "mode": "rebroadcast" | "release", "reason": "..." }` is an operator route. `rebroadcast` resubmits the same signed transaction while it can still land. `release` is allowed only when the chain shows that nonce was consumed by a different transaction and the original payout transaction is not included. Otherwise the batch stays in `paying`. An upheld appeal is refused while an earlier payout transaction could still land.
-
-## Known limit: failed on-chain payouts
-
-If the node reports a payout transaction as included and failed, the batch is marked `failed` and its rewards are held with reason `payout_tx_failed`. These failed on-chain payouts cannot currently be repaid automatically or through the service. Batch recovery only handles batches in `paying`, an appeal on such a reward cannot be upheld, and holding it again does not create a new payout. This is intentional for now, to avoid paying twice while it is uncertain whether the earlier transaction could still land. Any future repayment path requires a separate decision.
+Keep `LIVE_PAYOUT_ENABLED="false"`.

@@ -135,6 +135,7 @@ export function createThyreosChainClient({
       confirmations: body.confirmations !== undefined ? Number(body.confirmations) : 0,
       finality: String(body.finality || body.label || ""),
       commitment,
+      payload: typeof body.payload === "string" ? body.payload : null,
       failed: body.status === "failed" || body.reverted === true,
     };
   }
