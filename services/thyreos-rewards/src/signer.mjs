@@ -1,14 +1,20 @@
 /**
- * Testnet-only Thyreos ML-DSA-87 transfer signer.
+ * Testnet-only Thyreos ML-DSA-87 transfer and handshake signer.
  * Verified against live Thyreos testnet transfer tx ebe8b063...43e7b35:
  *   payload (120 bytes) = chainId(32) || sender(32) || to(32) || amount_u128le(16) || nonce_u64le(8)
  *   txId = taggedSha3("l1f/tx-id/v1", payload)
  *   signature = ML-DSA-87(payload, context="l1f/tx/v1")
+ * Handshake matches apps/thyreos-test-app/shared/thyreos-client/wallet.mjs:
+ *   message (73 bytes) = utf8("challenge") || chainId(32) || challengeNonce(32)
+ *   signature = ML-DSA-87(message, context="l1f/p2p/v1")
  *
  * No keys live in this repo. Keys are never logged or serialized.
  */
 
 import {
+  HANDSHAKE_CONTEXT,
+  HANDSHAKE_MESSAGE_LEN,
+  HANDSHAKE_PREFIX,
   ML_DSA_87_PUBLIC_KEY_LEN,
   ML_DSA_87_SECRET_KEY_LEN,
   PINNED_CHAIN_ID,
@@ -29,6 +35,29 @@ import {
   u64le,
   verifyMlDsa87,
 } from "./crypto.mjs";
+
+const textEncoder = new TextEncoder();
+
+export function buildHandshakeMessage({ chainId = PINNED_CHAIN_ID, challengeNonce }) {
+  const chainHex = normalizeHex(chainId, 32);
+  if (chainHex !== PINNED_CHAIN_ID) {
+    throw Object.assign(new Error("Refusing to build handshake for non-pinned chainId."), {
+      code: "wrong_network",
+    });
+  }
+  const nonceHex = normalizeHex(challengeNonce, 32);
+  if (!nonceHex) {
+    throw Object.assign(new Error("Challenge nonce must be 32 bytes hex."), {
+      code: "invalid_challenge",
+    });
+  }
+  const prefix = textEncoder.encode(HANDSHAKE_PREFIX);
+  const message = new Uint8Array(HANDSHAKE_MESSAGE_LEN);
+  message.set(prefix, 0);
+  message.set(hexToBytes(chainHex), prefix.length);
+  message.set(hexToBytes(nonceHex), prefix.length + 32);
+  return message;
+}
 
 export function buildTransferPayload({ chainId, sender, to, amount, nonce }) {
   const chainHex = normalizeHex(chainId, 32);
@@ -89,6 +118,17 @@ export function createTestnetSigner({
     chainId: PINNED_CHAIN_ID,
     address,
     publicKeyHex,
+    signHandshake({ challengeNonce, chainId: reqChain = PINNED_CHAIN_ID }) {
+      const message = buildHandshakeMessage({ chainId: reqChain, challengeNonce });
+      const signature = signMlDsa87(sk, pk, message, HANDSHAKE_CONTEXT);
+      if (!verifyMlDsa87(pk, message, signature, HANDSHAKE_CONTEXT)) {
+        throw new Error("Handshake signature failed self-verification.");
+      }
+      return {
+        message,
+        signatureHex: bytesToHex(signature),
+      };
+    },
     signTransfer({ to, amount, nonce, networkId: reqNet = PINNED_NETWORK_ID, chainId: reqChain = PINNED_CHAIN_ID }) {
       if (Number(reqNet) !== PINNED_NETWORK_ID || normalizeHex(reqChain, 32) !== PINNED_CHAIN_ID) {
         throw Object.assign(new Error("Refusing to sign transfer outside pinned Thyreos testnet."), {
@@ -126,18 +166,12 @@ export function createTestnetSigner({
   });
 }
 
-/**
- * Default live broadcaster: intentionally disabled until the HTTP /v1/submit JSON schema
- * is verified against testnet.thyreos.dev and LIVE_PAYOUT_ENABLED is explicitly enabled.
- */
 export function createDisabledLiveBroadcaster() {
   return Object.freeze({
     liveEnabled: false,
     async submitTransfer() {
       throw Object.assign(
-        new Error(
-          "Live payout broadcast is disabled until /v1/submit wire format is verified and LIVE_PAYOUT_ENABLED is enabled.",
-        ),
+        new Error("Live payout broadcast is disabled (LIVE_PAYOUT_ENABLED is false)."),
         { code: "live_payout_disabled", retryable: false },
       );
     },

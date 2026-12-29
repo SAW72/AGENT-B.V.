@@ -9,12 +9,17 @@ export const PINNED_NETWORK_ID = 19741;
 export const PINNED_CHAIN_ID =
   "c3ff89762ecd12ba98d671d70ba0972139f4d56d1d2de29e43618d6b6689aee6";
 export const PINNED_HTTP_BASE = "https://testnet.thyreos.dev";
+export const PINNED_TCP_HOST = "5.222.133.241";
+export const PINNED_TCP_PORT = 19741;
 
 export const DISCLAIMER =
   "Testnet only. These tokens have no monetary value. No conversion to a future mainnet token is promised.";
 
 export const ADDR_DOMAIN = "l1f/addr/v1";
 export const TX_ID_DOMAIN = "l1f/tx-id/v1";
+export const HANDSHAKE_CONTEXT = "l1f/p2p/v1";
+export const HANDSHAKE_PREFIX = "challenge";
+export const HANDSHAKE_MESSAGE_LEN = 73;
 export const TRANSFER_CONTEXT = "l1f/tx/v1";
 export const REWARDS_SIGN_CONTEXT = "thyreos/rewards/v1";
 export const STAMP_DOMAIN = "abv/stamp/v1";
@@ -40,6 +45,7 @@ export const ROLLING_30D_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const MILESTONE_MIN_CONFIRMATIONS = 100;
 export const LOW_POOL_ALERT_RATIO = 0.2;
+export const PRIORITY_BUCKET_PERCENT = 70n;
 export const AGENT_BV_SAMPLE_FINGERPRINT = "22".repeat(32);
 
 export const ALLOWED_APPS = Object.freeze(["agent-bv", "pos", "migration"]);

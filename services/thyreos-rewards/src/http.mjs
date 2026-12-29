@@ -109,6 +109,9 @@ export function createRewardsHttpHandler({ service, appSecrets, operatorSecret }
     if (method === "POST" && path === "/v1/admin/season") {
       return jsonResponse(200, await service.adminUpdateSeasonAndPool({ operatorId, body: json }));
     }
+    if (method === "POST" && path === "/v1/admin/pool/withdrawal-check") {
+      return jsonResponse(200, await service.adminCheckWithdrawal({ body: json }));
+    }
     if (method === "POST" && path === "/v1/admin/apps") {
       return jsonResponse(200, await service.adminSetAppEnabled({ operatorId, body: json }));
     }

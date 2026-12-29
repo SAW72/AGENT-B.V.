@@ -1,7 +1,8 @@
 /**
  * Durable Thyreos testnet rewards ledger and payout state machine.
  * All mutations run inside a single serialized queue so concurrent requests cannot double-reserve,
- * double-pay, or race on nonces. Fails closed on storage corruption, chain errors, or pause.
+ * double-pay, or race on nonces. Pool solvency is always read live from /v1/balance on the pinned
+ * Thyreos testnet. Fails closed on storage corruption, chain errors, or pause.
  */
 
 import {
@@ -14,11 +15,11 @@ import {
   CHALLENGE_TTL_MS,
   CLIENT_ID_RE,
   DISCLAIMER,
-  LOW_POOL_ALERT_RATIO,
   MILESTONE_MIN_CONFIRMATIONS,
   OUTSTANDING_REWARD_STATUSES,
   PINNED_CHAIN_ID,
   PINNED_NETWORK_ID,
+  PRIORITY_BUCKET_PERCENT,
   REFUSED_SOURCE_CHAIN_IDS,
   RESERVATION_TTL_MS,
   REVIEW_HOLD_MS,
@@ -58,19 +59,21 @@ export class ApiError extends Error {
 
 function defaultState() {
   return {
-    version: 1,
+    version: 2,
     paused: true,
     pauseReason: "initial_closed_state",
     season: {
       id: "season_01",
       status: "closed",
-      budget: "0",
       openedAt: null,
       closedAt: null,
     },
     pool: {
+      reserveAddress: null,
+      payoutWalletAddress: null,
       reserveBalance: "0",
       payoutWalletBalance: "0",
+      lastRefreshedAt: null,
       maxFeePerPayout: "0",
       seasonFunding: "0",
     },
@@ -158,18 +161,27 @@ function normalizeRevisionHash(value) {
   return clean;
 }
 
+export function classifyRewardBucket(app, tier) {
+  if (app === "agent-bv" || tier === "agent_evidenced" || tier === "milestone") {
+    return "priority70";
+  }
+  return "other30";
+}
+
 export class RewardsService {
   constructor({
     storage,
     chainClient,
     signer = null,
     broadcaster = null,
+    poolAddresses = null,
     now = () => Date.now(),
   }) {
     this.storage = storage;
     this.chainClient = chainClient;
     this.signer = signer;
     this.broadcaster = broadcaster;
+    this.poolAddresses = poolAddresses || {};
     this.now = now;
     this._queue = Promise.resolve();
     this._inFlightIdem = new Set();
@@ -190,8 +202,14 @@ export class RewardsService {
     try {
       const saved = await this.storage.get(STATE_KEY);
       this._state = saved ? saved : defaultState();
+      if (!this._state.pool.reserveAddress && this.poolAddresses.reserveAddress) {
+        this._state.pool.reserveAddress = normalizeHex(this.poolAddresses.reserveAddress, 32);
+      }
+      if (!this._state.pool.payoutWalletAddress && this.poolAddresses.payoutWalletAddress) {
+        this._state.pool.payoutWalletAddress = normalizeHex(this.poolAddresses.payoutWalletAddress, 32);
+      }
       return this._state;
-    } catch (err) {
+    } catch {
       throw new ApiError(503, "service_paused", "Durable ledger storage is unavailable or corrupted.", {
         retryable: false,
       });
@@ -220,33 +238,221 @@ export class RewardsService {
     return `${prefix}_${String(state.seq[kind]).padStart(6, "0")}`;
   }
 
-  _poolMetrics(state) {
-    const reserve = BigInt(state.pool.reserveBalance);
-    const hot = BigInt(state.pool.payoutWalletBalance);
-    const funded = reserve + hot;
-    let outstandingRewards = 0n;
-    let outstandingFees = 0n;
-    for (const r of Object.values(state.rewards)) {
-      if (OUTSTANDING_REWARD_STATUSES.has(r.status)) {
-        outstandingRewards += BigInt(r.reservedAmount);
-        outstandingFees += BigInt(r.reservedMaxFee || "0");
+  /**
+   * Reconcile in-flight ("paying") payout batches against the chain so tokens that have
+   * already left the on-chain payout wallet are neither double-counted nor under-counted.
+   */
+  async _reconcilePayingBatchesLocked(state, nowMs) {
+    let reconciledPaid = 0;
+    for (const batch of Object.values(state.payoutBatches)) {
+      if (batch.status !== "paying") continue;
+      try {
+        const txInfo = await this.chainClient.getTransaction(batch.tx);
+        if (!txInfo.included) {
+          batch.onChainDebited = false;
+          continue;
+        }
+        if (txInfo.failed) {
+          batch.status = "failed";
+          batch.onChainDebited = false;
+          for (const rid of batch.rewardIds) {
+            const r = state.rewards[rid];
+            if (r && r.status === "paying") {
+              r.status = "held";
+              r.reason = "payout_tx_failed";
+            }
+          }
+          this._audit(state, "system", "payout_batch_failed", { batchId: batch.batchId, tx: batch.tx });
+        } else if (txInfo.finality === "NODE-CLAIMED FINAL") {
+          batch.status = "paid";
+          batch.onChainDebited = true;
+          batch.paidAt = new Date(nowMs).toISOString();
+          for (const rid of batch.rewardIds) {
+            const r = state.rewards[rid];
+            if (r && r.status === "paying") {
+              r.status = "paid";
+              r.payoutTx = batch.tx;
+              r.paidAtMs = nowMs;
+              r.reason = null;
+              r.reservedAmount = "0";
+              r.reservedMaxFee = "0";
+            }
+          }
+          reconciledPaid += 1;
+          this._audit(state, "system", "payout_batch_paid", {
+            batchId: batch.batchId,
+            tx: batch.tx,
+            amount: batch.amount,
+            rewardCount: batch.rewardIds.length,
+          });
+        } else {
+          // Included in a block, so tokens have already left the on-chain payout wallet balance,
+          // even while awaiting NODE-CLAIMED FINAL.
+          batch.onChainDebited = true;
+        }
+      } catch {
+        // Fail closed: keep onChainDebited false so available balance is never overstated.
+        batch.onChainDebited = false;
       }
     }
-    const totalOutstanding = outstandingRewards + outstandingFees;
-    const available = funded > totalOutstanding ? funded - totalOutstanding : 0n;
+    return reconciledPaid;
+  }
+
+  /**
+   * Read live on-chain balances for the configured reserve and payout wallets from /v1/balance.
+   * Fails closed if addresses are missing or either chain read fails.
+   */
+  async _refreshPoolBalancesLocked(state, nowMs) {
+    const reserveAddr = state.pool.reserveAddress;
+    const payoutAddr = state.pool.payoutWalletAddress || this.signer?.address || null;
+    if (!reserveAddr || !payoutAddr) {
+      throw new ApiError(
+        503,
+        "pool_insufficient",
+        "Pool reserveAddress and payoutWalletAddress must be configured before checking solvency.",
+      );
+    }
+    if (this.signer && payoutAddr !== this.signer.address) {
+      throw new ApiError(
+        503,
+        "service_paused",
+        "Configured payoutWalletAddress does not match the active testnet signer address.",
+      );
+    }
+
+    const reconciledPaid = await this._reconcilePayingBatchesLocked(state, nowMs);
+
+    let reserveBal;
+    let hotBal;
+    try {
+      if (reserveAddr === payoutAddr) {
+        const single = await this.chainClient.getBalance(payoutAddr);
+        reserveBal = 0n;
+        hotBal = single.amount;
+      } else {
+        const [rInfo, hInfo] = await Promise.all([
+          this.chainClient.getBalance(reserveAddr),
+          this.chainClient.getBalance(payoutAddr),
+        ]);
+        reserveBal = rInfo.amount;
+        hotBal = hInfo.amount;
+      }
+    } catch {
+      throw new ApiError(
+        503,
+        "chain_unavailable",
+        "Unable to read live pool wallet balances from Thyreos testnet.",
+        { retryable: true },
+      );
+    }
+
+    state.pool.reserveBalance = reserveBal.toString();
+    state.pool.payoutWalletBalance = hotBal.toString();
+    state.pool.lastRefreshedAt = new Date(nowMs).toISOString();
+
+    if (state.season.status === "open") {
+      const paidThisSeason = Object.values(state.rewards)
+        .filter((r) => r.seasonId === state.season.id && r.status === "paid")
+        .reduce((sum, r) => sum + BigInt(r.amount), 0n);
+      const debitedPayingThisSeason = Object.values(state.rewards)
+        .filter((r) => {
+          if (r.seasonId !== state.season.id || r.status !== "paying") return false;
+          const b = r.payoutBatchId ? state.payoutBatches[r.payoutBatchId] : null;
+          return Boolean(b?.onChainDebited);
+        })
+        .reduce((sum, r) => sum + BigInt(r.amount), 0n);
+      const observedTotal = reserveBal + hotBal + paidThisSeason + debitedPayingThisSeason;
+      if (observedTotal > BigInt(state.pool.seasonFunding || "0")) {
+        state.pool.seasonFunding = observedTotal.toString();
+      }
+    }
+
+    return { reserveBal, hotBal, reconciledPaid };
+  }
+
+  _poolMetrics(state) {
+    const reserve = BigInt(state.pool.reserveBalance || "0");
+    const hot = BigInt(state.pool.payoutWalletBalance || "0");
+    const funded = reserve + hot;
+
+    let totalOutstandingRewards = 0n;
+    let totalOutstandingFees = 0n;
+    let effectiveOutstandingRewards = 0n;
+    let effectiveOutstandingFees = 0n;
+    let unDebitedPayingHot = 0n;
+
+    let priority70Used = 0n;
+    let other30Used = 0n;
+
+    for (const r of Object.values(state.rewards)) {
+      const bucket = classifyRewardBucket(r.app, r.tier);
+      if (r.seasonId === state.season.id) {
+        if (r.status === "paid") {
+          const amt = BigInt(r.amount);
+          if (bucket === "priority70") priority70Used += amt;
+          else other30Used += amt;
+        } else if (OUTSTANDING_REWARD_STATUSES.has(r.status)) {
+          const amt = BigInt(r.reservedAmount);
+          if (bucket === "priority70") priority70Used += amt;
+          else other30Used += amt;
+        }
+      }
+
+      if (OUTSTANDING_REWARD_STATUSES.has(r.status)) {
+        const rAmt = BigInt(r.reservedAmount);
+        const rFee = BigInt(r.reservedMaxFee || "0");
+        totalOutstandingRewards += rAmt;
+        totalOutstandingFees += rFee;
+
+        const batch = r.status === "paying" && r.payoutBatchId ? state.payoutBatches[r.payoutBatchId] : null;
+        if (r.status === "paying" && batch?.onChainDebited) {
+          // Already deducted from on-chain payoutWalletBalance; do not subtract a second time.
+        } else {
+          effectiveOutstandingRewards += rAmt;
+          effectiveOutstandingFees += rFee;
+          if (r.status === "paying") {
+            unDebitedPayingHot += rAmt;
+          }
+        }
+      }
+    }
+
+    const effectiveTotalOutstanding = effectiveOutstandingRewards + effectiveOutstandingFees;
+    const available = funded > effectiveTotalOutstanding ? funded - effectiveTotalOutstanding : 0n;
+    const availableHot = hot > unDebitedPayingHot ? hot - unDebitedPayingHot : 0n;
     const seasonFunding = BigInt(state.pool.seasonFunding || "0");
-    const lowPoolAlert =
-      seasonFunding > 0n &&
-      Number(available) / Number(seasonFunding) < LOW_POOL_ALERT_RATIO;
+    const lowPoolAlert = seasonFunding > 0n && available * 100n < seasonFunding * 20n;
+
+    const priority70Cap = (seasonFunding * PRIORITY_BUCKET_PERCENT) / 100n;
+    const other30Cap = seasonFunding - priority70Cap;
+    const priority70Remaining = priority70Cap > priority70Used ? priority70Cap - priority70Used : 0n;
+    const other30Remaining = other30Cap > other30Used ? other30Cap - other30Used : 0n;
+
     return {
       reserve,
       hot,
       funded,
-      outstandingRewards,
-      outstandingFees,
-      totalOutstanding,
+      totalOutstandingRewards,
+      totalOutstandingFees,
+      effectiveOutstandingRewards,
+      effectiveOutstandingFees,
+      effectiveTotalOutstanding,
       available,
+      availableHot,
+      seasonFunding,
       lowPoolAlert,
+      buckets: {
+        priority70: {
+          cap: priority70Cap,
+          used: priority70Used,
+          remaining: priority70Remaining,
+        },
+        other30: {
+          cap: other30Cap,
+          used: other30Used,
+          remaining: other30Remaining,
+        },
+      },
     };
   }
 
@@ -845,7 +1051,6 @@ export class RewardsService {
         throw new ApiError(400, "invalid_request", "Milestones B1 to B4 require a registered agentId.");
       }
 
-      // Check first_action_in_progress
       const activeFirst = Object.values(state.rewards).find(
         (r) =>
           r.builderId === builder.builderId &&
@@ -869,7 +1074,6 @@ export class RewardsService {
       const routineRuleId = paidFirst ? cfg.repeatRule : cfg.firstRule;
       const routineRule = REWARD_RULES[routineRuleId];
 
-      // Validate app-specific details
       const details = body.details;
       let underlyingKey;
       let underlyingId;
@@ -918,7 +1122,6 @@ export class RewardsService {
             projectId: details.reusedProject.projectId,
           };
         }
-        // For A2, if same projectId was already rewarded/active, require changeDescription
         const sameProjectPrior = Object.values(state.actions).find(
           (a) =>
             a.app === "agent-bv" &&
@@ -1028,7 +1231,6 @@ export class RewardsService {
         };
       }
 
-      // Duplicate underlying action check
       const existingUnderlying = state.underlyingKeys[underlyingKey];
       if (existingUnderlying) {
         const prevAct = state.actions[existingUnderlying];
@@ -1040,7 +1242,6 @@ export class RewardsService {
         }
       }
 
-      // Compute builder limits
       const nowMs = this.now();
       const al = this._computeAllowance(state, builder, app, nowMs);
       if (routineRuleId === cfg.repeatRule && al.repeatRemaining <= 0) {
@@ -1097,7 +1298,6 @@ export class RewardsService {
           manualRoutineAmount < availableRoutine ? manualRoutineAmount : availableRoutine;
       }
 
-      // Resolve milestones (at most one of B1/B2/B3 per project; pick largest if multiple requested)
       const plannedRewards = [
         {
           rule: routineRuleId,
@@ -1156,7 +1356,6 @@ export class RewardsService {
         });
       }
 
-      // Automatic B5 check: first qualifying action in all three apps
       if (routineRuleId === cfg.firstRule) {
         const alreadyHasB5 = Object.values(state.rewards).some(
           (r) => r.builderId === builder.builderId && r.rule === "B5" && this._countsTowardLimit(r),
@@ -1183,7 +1382,6 @@ export class RewardsService {
         }
       }
 
-      // Verify total planned rewards fit in season limit
       const totalPlannedAmount = plannedRewards.reduce((sum, p) => sum + p.amount, 0n);
       if (totalPlannedAmount > al.seasonRemaining) {
         throw new ApiError(409, "cap_reached", "Planned rewards exceed remaining builder season allowance.", {
@@ -1195,16 +1393,42 @@ export class RewardsService {
         });
       }
 
-      // Solvency check against funded pool
+      // Refresh live on-chain pool balances & reconcile paying batches before solvency check
+      await this._refreshPoolBalancesLocked(state, nowMs);
       const maxFeePerPayout = BigInt(state.pool.maxFeePerPayout || "0");
       const totalPlannedFees = maxFeePerPayout * BigInt(plannedRewards.length);
       const metrics = this._poolMetrics(state);
-      if (metrics.totalOutstanding + totalPlannedAmount + totalPlannedFees > metrics.funded) {
+
+      if (metrics.effectiveTotalOutstanding + totalPlannedAmount + totalPlannedFees > metrics.funded) {
         throw new ApiError(
           503,
           "pool_insufficient",
-          "Reward pool cannot cover this reservation and its maximum payout fees.",
+          "Funded on-chain reward pool cannot cover this reservation and its maximum payout fees.",
           { retryable: false },
+        );
+      }
+
+      // Enforce 70% Agent BV / agent-driven vs 30% other season split
+      let plannedPriority70 = 0n;
+      let plannedOther30 = 0n;
+      for (const p of plannedRewards) {
+        if (classifyRewardBucket(app, p.tier) === "priority70") plannedPriority70 += p.amount;
+        else plannedOther30 += p.amount;
+      }
+      if (plannedPriority70 > metrics.buckets.priority70.remaining) {
+        throw new ApiError(
+          503,
+          "pool_insufficient",
+          "The 70% Agent BV and agent-driven reward allocation cannot cover this reservation.",
+          { retryable: false, details: { bucket: "priority70" } },
+        );
+      }
+      if (plannedOther30 > metrics.buckets.other30.remaining) {
+        throw new ApiError(
+          503,
+          "pool_insufficient",
+          "The 30% non-Agent-BV manual reward allocation cannot cover this reservation.",
+          { retryable: false, details: { bucket: "other30" } },
         );
       }
 
@@ -1601,7 +1825,6 @@ export class RewardsService {
       }
       finalityInfo = await this.chainClient.getFinality(action.tx);
     } catch {
-      // Fail closed: keep pending on chain read failure
       return;
     }
 
@@ -1666,7 +1889,6 @@ export class RewardsService {
             r.reason = "awaiting_agent_evidence";
             continue;
           }
-          // Fall back to manual amount and release the difference
           r.tier = "manual";
           r.amount = r.fallbackAmount;
           r.reservedAmount = r.fallbackAmount;
@@ -1723,6 +1945,7 @@ export class RewardsService {
         livePayoutDisabled: false,
         hotWalletNeedsTopUp: false,
         lowPoolAlert: false,
+        poolRefreshFailed: false,
       };
 
       // 1. Expiration sweep for unused reservations (> 1 hour)
@@ -1762,54 +1985,20 @@ export class RewardsService {
         await this._verifyActionLocked(state, action, nowMs);
       }
 
-      // 3. Reconcile in-flight ("paying") payout batches before broadcasting new ones
-      for (const batch of Object.values(state.payoutBatches)) {
-        if (batch.status !== "paying") continue;
-        try {
-          const txInfo = await this.chainClient.getTransaction(batch.tx);
-          if (!txInfo.included) continue;
-          if (txInfo.failed) {
-            batch.status = "failed";
-            for (const rid of batch.rewardIds) {
-              const r = state.rewards[rid];
-              if (r && r.status === "paying") {
-                r.status = "held";
-                r.reason = "payout_tx_failed";
-              }
-            }
-            this._audit(state, "system", "payout_batch_failed", { batchId: batch.batchId, tx: batch.tx });
-          } else if (txInfo.finality === "NODE-CLAIMED FINAL") {
-            batch.status = "paid";
-            batch.paidAt = new Date(nowMs).toISOString();
-            const hot = BigInt(state.pool.payoutWalletBalance);
-            const amt = BigInt(batch.amount);
-            state.pool.payoutWalletBalance = (hot >= amt ? hot - amt : 0n).toString();
-            for (const rid of batch.rewardIds) {
-              const r = state.rewards[rid];
-              if (r && r.status === "paying") {
-                r.status = "paid";
-                r.payoutTx = batch.tx;
-                r.paidAtMs = nowMs;
-                r.reason = null;
-                r.reservedAmount = "0";
-                r.reservedMaxFee = "0";
-              }
-            }
-            summary.reconciledPaid += 1;
-            this._audit(state, "system", "payout_batch_paid", {
-              batchId: batch.batchId,
-              tx: batch.tx,
-              amount: batch.amount,
-              rewardCount: batch.rewardIds.length,
-            });
-          }
-        } catch {
-          // Keep paying until chain read succeeds
-        }
+      // 3. Reconcile paying batches & refresh live on-chain pool balances (fail closed on error)
+      let poolRefreshed = false;
+      try {
+        const ref = await this._refreshPoolBalancesLocked(state, nowMs);
+        summary.reconciledPaid += ref.reconciledPaid;
+        poolRefreshed = true;
+      } catch {
+        summary.poolRefreshFailed = true;
+        // Still attempt reconciliation of paying batches if addresses weren't set yet
+        summary.reconciledPaid += await this._reconcilePayingBatchesLocked(state, nowMs);
       }
 
-      // 4. Batched payouts (only if unpaused, season open, signer & broadcaster present)
-      if (!state.paused && state.season.status === "open" && this.signer && this.broadcaster) {
+      // 4. Batched payouts (only if pool refreshed, unpaused, season open, signer & broadcaster present)
+      if (poolRefreshed && !state.paused && state.season.status === "open" && this.signer && this.broadcaster) {
         const globalPaidOrPaying24h = Object.values(state.payoutBatches)
           .filter((b) => (b.status === "paid" || b.status === "paying") && nowMs - b.createdAtMs < ROLLING_24H_MS)
           .reduce((sum, b) => sum + BigInt(b.amount), 0n);
@@ -1822,7 +2011,6 @@ export class RewardsService {
         const approved = Object.values(state.rewards)
           .filter((r) => r.status === "approved")
           .sort((a, b) => {
-            // Prioritize Agent BV actions first within a batch (plan section 4)
             const aPrio = a.app === "agent-bv" ? 0 : 1;
             const bPrio = b.app === "agent-bv" ? 0 : 1;
             if (aPrio !== bPrio) return aPrio - bPrio;
@@ -1835,7 +2023,6 @@ export class RewardsService {
           if (!action) continue;
           const ruleDef = REWARD_RULES[r.rule];
           if (ruleDef.kind === "milestone") {
-            // Re-check denylist/attestation immediately before paying
             const ok =
               !state.denylist[action.builderId] &&
               !state.denylist[action.sender] &&
@@ -1864,7 +2051,7 @@ export class RewardsService {
           }
           if (chainNonce !== null) {
             let nextNonce = Math.max(chainNonce.next, state.signerNextNonce || 0);
-            let availableHot = BigInt(state.pool.payoutWalletBalance);
+            let availableHot = this._poolMetrics(state).availableHot;
 
             for (const [recipient, rewardList] of byRecipient.entries()) {
               const totalAmt = rewardList.reduce((s, r) => s + BigInt(r.amount), 0n);
@@ -1888,11 +2075,11 @@ export class RewardsService {
                 nonce: nextNonce,
                 rewardIds: rewardList.map((r) => r.rewardId),
                 status: "paying",
+                onChainDebited: false,
                 createdAtMs: nowMs,
                 createdAt: new Date(nowMs).toISOString(),
                 paidAt: null,
               };
-              // Write-ahead persistence BEFORE broadcast
               state.payoutBatches[batchId] = batch;
               state.signerNextNonce = nextNonce + 1;
               for (const r of rewardList) {
@@ -1916,7 +2103,6 @@ export class RewardsService {
                 });
               } catch (err) {
                 if (err?.code === "live_payout_disabled") {
-                  // Clean rollback: nothing was broadcast
                   delete state.payoutBatches[batchId];
                   state.signerNextNonce = nextNonce;
                   for (const r of rewardList) {
@@ -1928,7 +2114,6 @@ export class RewardsService {
                   await this._saveState(state);
                   break;
                 }
-                // Uncertain broadcast failure: KEEP paying so next tick reconciles against chain
                 nextNonce += 1;
                 this._audit(state, "system", "payout_batch_uncertain", {
                   batchId,
@@ -1953,9 +2138,19 @@ export class RewardsService {
   async adminGetStatus() {
     return this.enqueue(async () => {
       const state = await this._loadState();
+      let chainReadOk = false;
+      if (state.pool.reserveAddress && (state.pool.payoutWalletAddress || this.signer?.address)) {
+        try {
+          await this._refreshPoolBalancesLocked(state, this.now());
+          await this._saveState(state);
+          chainReadOk = true;
+        } catch {
+          chainReadOk = false;
+        }
+      }
       const m = this._poolMetrics(state);
       const reviewCount = Object.values(state.rewards).filter(
-        (r) => r.status === "review" || r.status === "held" || r.appeal?.decision === null && r.appealUsed,
+        (r) => r.status === "review" || r.status === "held" || (r.appealUsed && r.appeal?.decision === null),
       ).length;
       return {
         networkId: PINNED_NETWORK_ID,
@@ -1965,14 +2160,32 @@ export class RewardsService {
         season: state.season,
         apps: state.apps,
         pool: {
+          reserveAddress: state.pool.reserveAddress,
+          payoutWalletAddress: state.pool.payoutWalletAddress,
           reserveBalance: m.reserve.toString(),
           payoutWalletBalance: m.hot.toString(),
           fundedTotal: m.funded.toString(),
-          outstandingRewards: m.outstandingRewards.toString(),
-          outstandingFees: m.outstandingFees.toString(),
+          seasonFunding: m.seasonFunding.toString(),
+          lastRefreshedAt: state.pool.lastRefreshedAt,
+          chainReadOk,
+          outstandingRewards: m.totalOutstandingRewards.toString(),
+          effectiveOutstandingRewards: m.effectiveOutstandingRewards.toString(),
+          outstandingFees: m.effectiveOutstandingFees.toString(),
           available: m.available.toString(),
           maxFeePerPayout: state.pool.maxFeePerPayout,
           lowPoolAlert: m.lowPoolAlert,
+          buckets: {
+            priority70: {
+              cap: m.buckets.priority70.cap.toString(),
+              used: m.buckets.priority70.used.toString(),
+              remaining: m.buckets.priority70.remaining.toString(),
+            },
+            other30: {
+              cap: m.buckets.other30.cap.toString(),
+              used: m.buckets.other30.used.toString(),
+              remaining: m.buckets.other30.remaining.toString(),
+            },
+          },
         },
         signerAddress: this.signer?.address ?? null,
         livePayoutEnabled: Boolean(this.broadcaster?.liveEnabled),
@@ -2006,47 +2219,28 @@ export class RewardsService {
         new Set([
           "seasonId",
           "status",
-          "reserveBalance",
-          "payoutWalletBalance",
+          "reserveAddress",
+          "payoutWalletAddress",
           "maxFeePerPayout",
-          "withdrawAmount",
         ]),
         "admin season",
       );
       const state = await this._loadState();
-      const mBefore = this._poolMetrics(state);
 
-      let nextReserve = BigInt(state.pool.reserveBalance);
-      let nextHot = BigInt(state.pool.payoutWalletBalance);
-      if (body.reserveBalance !== undefined) nextReserve = toBigIntSafe(body.reserveBalance);
-      if (body.payoutWalletBalance !== undefined) nextHot = toBigIntSafe(body.payoutWalletBalance);
-      if (body.withdrawAmount !== undefined) {
-        const w = toBigIntSafe(body.withdrawAmount);
-        if (nextReserve + nextHot - w < mBefore.totalOutstanding) {
-          throw new ApiError(
-            409,
-            "invalid_state",
-            "Withdrawal would reduce funded pool below outstanding rewards and maximum fees.",
-          );
+      if (body.reserveAddress !== undefined) {
+        const addr = normalizeHex(body.reserveAddress, 32);
+        if (!addr || isAllZeroHex(addr)) {
+          throw new ApiError(400, "invalid_request", "reserveAddress must be a 64-char hex Thyreos address.");
         }
-        if (w <= nextReserve) {
-          nextReserve -= w;
-        } else {
-          const rem = w - nextReserve;
-          nextReserve = 0n;
-          nextHot -= rem;
+        state.pool.reserveAddress = addr;
+      }
+      if (body.payoutWalletAddress !== undefined) {
+        const addr = normalizeHex(body.payoutWalletAddress, 32);
+        if (!addr || isAllZeroHex(addr)) {
+          throw new ApiError(400, "invalid_request", "payoutWalletAddress must be a 64-char hex Thyreos address.");
         }
+        state.pool.payoutWalletAddress = addr;
       }
-      if (nextReserve + nextHot < mBefore.totalOutstanding) {
-        throw new ApiError(
-          409,
-          "invalid_state",
-          "Funded pool cannot be set below outstanding rewards and maximum fees.",
-        );
-      }
-
-      state.pool.reserveBalance = nextReserve.toString();
-      state.pool.payoutWalletBalance = nextHot.toString();
       if (body.maxFeePerPayout !== undefined) {
         state.pool.maxFeePerPayout = toBigIntSafe(body.maxFeePerPayout).toString();
       }
@@ -2054,17 +2248,26 @@ export class RewardsService {
         assertClientId(body.seasonId, "seasonId");
         state.season.id = body.seasonId;
       }
+
+      // Always read live balances from the pinned Thyreos testnet
+      const { reserveBal, hotBal } = await this._refreshPoolBalancesLocked(state, this.now());
+      const liveFunded = reserveBal + hotBal;
+
       if (body.status !== undefined) {
         if (!["open", "closed"].includes(body.status)) {
           throw new ApiError(400, "invalid_request", "season status must be open or closed.");
         }
-        if (body.status === "open" && nextReserve + nextHot <= 0n) {
-          throw new ApiError(409, "pool_insufficient", "Cannot open a season with zero funded pool balance.");
+        if (body.status === "open" && liveFunded <= 0n) {
+          throw new ApiError(
+            409,
+            "pool_insufficient",
+            "Cannot open a season with zero on-chain funded pool balance.",
+          );
         }
         state.season.status = body.status;
         if (body.status === "open") {
           state.season.openedAt = new Date(this.now()).toISOString();
-          state.pool.seasonFunding = (nextReserve + nextHot).toString();
+          state.pool.seasonFunding = liveFunded.toString();
         } else {
           state.season.closedAt = new Date(this.now()).toISOString();
         }
@@ -2072,10 +2275,38 @@ export class RewardsService {
 
       this._audit(state, `operator:${operatorId}`, "season_pool_updated", {
         season: state.season,
-        pool: state.pool,
+        reserveAddress: state.pool.reserveAddress,
+        payoutWalletAddress: state.pool.payoutWalletAddress,
+        liveFunded: liveFunded.toString(),
       });
       await this._saveState(state);
       return { season: state.season, pool: state.pool };
+    });
+  }
+
+  /**
+   * Read-only accounting check before an operator moves tokens out of the reserve wallet on chain.
+   * This service never executes reserve withdrawals itself.
+   */
+  async adminCheckWithdrawal({ body }) {
+    return this.enqueue(async () => {
+      assertAllowedKeys(body, new Set(["amount"]), "withdrawal check");
+      const requested = toBigIntSafe(body.amount);
+      const state = await this._loadState();
+      await this._refreshPoolBalancesLocked(state, this.now());
+      await this._saveState(state);
+      const m = this._poolMetrics(state);
+      const allowed = requested <= m.available;
+      return {
+        allowed,
+        requestedAmount: requested.toString(),
+        maxSafeWithdrawal: m.available.toString(),
+        fundedTotal: m.funded.toString(),
+        effectiveOutstanding: m.effectiveTotalOutstanding.toString(),
+        reserveBalance: m.reserve.toString(),
+        payoutWalletBalance: m.hot.toString(),
+        note: "Accounting check only. This service does not execute on-chain reserve withdrawals.",
+      };
     });
   }
 
@@ -2269,11 +2500,16 @@ export class RewardsService {
         }
         const needReserve = reward.reservedAmount === "0";
         if (needReserve) {
+          await this._refreshPoolBalancesLocked(state, nowMs);
           const metrics = this._poolMetrics(state);
           const amt = BigInt(reward.amount);
           const fee = BigInt(state.pool.maxFeePerPayout || "0");
-          if (metrics.totalOutstanding + amt + fee > metrics.funded) {
-            throw new ApiError(503, "pool_insufficient", "Pool cannot re-reserve funds for this appeal.");
+          if (metrics.effectiveTotalOutstanding + amt + fee > metrics.funded) {
+            throw new ApiError(503, "pool_insufficient", "On-chain pool cannot re-reserve funds for this appeal.");
+          }
+          const bucket = classifyRewardBucket(reward.app, reward.tier);
+          if (amt > metrics.buckets[bucket].remaining) {
+            throw new ApiError(503, "pool_insufficient", "Season bucket cannot re-reserve funds for this appeal.");
           }
           reward.reservedAmount = amt.toString();
           reward.reservedMaxFee = fee.toString();

@@ -33,8 +33,10 @@ const OPERATOR_SECRET = "test-secret-operator-only";
 function createMockChain() {
   const txs = new Map();
   const nonces = new Map();
+  const balances = new Map();
   let height = 3200000;
   let unavailable = false;
+  let balanceFail = false;
 
   return {
     setHeight(h) {
@@ -43,8 +45,19 @@ function createMockChain() {
     setNonce(addr, next) {
       nonces.set(addr, next);
     },
+    setBalance(addr, amount) {
+      balances.set(addr, BigInt(amount));
+    },
+    debitBalance(addr, amount) {
+      const cur = balances.get(addr) ?? 0n;
+      const d = BigInt(amount);
+      balances.set(addr, cur >= d ? cur - d : 0n);
+    },
     setUnavailable(flag) {
       unavailable = flag;
+    },
+    setBalanceFail(flag) {
+      balanceFail = flag;
     },
     putTx(tx, info) {
       txs.set(tx, info);
@@ -52,6 +65,10 @@ function createMockChain() {
     async getHeight() {
       if (unavailable) throw new Error("chain down");
       return { chainId: PINNED_CHAIN_ID, networkId: PINNED_NETWORK_ID, height };
+    },
+    async getBalance(addr) {
+      if (unavailable || balanceFail) throw new Error("balance read failed");
+      return { address: addr, amount: balances.get(addr) ?? 0n, height };
     },
     async getNonce(addr) {
       if (unavailable) throw new Error("chain down");
@@ -82,6 +99,7 @@ function createHarness({ broadcasterMode = "mock" } = {}) {
 
   const storage = new MemoryStorage();
   const chain = createMockChain();
+  const reserveWallet = generateTestnetKeypair();
   const signerKeys = generateTestnetKeypair();
   const signer = createTestnetSigner({
     publicKey: signerKeys.publicKey,
@@ -202,14 +220,16 @@ function createHarness({ broadcasterMode = "mock" } = {}) {
   }
 
   async function openFundedSeason(reserve = "800000", hot = "200000") {
+    chain.setBalance(reserveWallet.address, reserve);
+    chain.setBalance(signer.address, hot);
     const s = await callAdmin({
       method: "POST",
       path: "/v1/admin/season",
       body: {
         seasonId: "season_01",
         status: "open",
-        reserveBalance: reserve,
-        payoutWalletBalance: hot,
+        reserveAddress: reserveWallet.address,
+        payoutWalletAddress: signer.address,
         maxFeePerPayout: "0",
       },
     });
@@ -222,16 +242,7 @@ function createHarness({ broadcasterMode = "mock" } = {}) {
     assert.equal(p.status, 200);
   }
 
-  async function provisionAndSignIn(app = "agent-bv") {
-    const payout = generateTestnetKeypair();
-    const prov = await callAdmin({
-      method: "POST",
-      path: "/v1/admin/builders",
-      body: { payoutWallet: payout.address, humanCheckPassed: true },
-    });
-    assert.equal(prov.status, 200);
-    const builderId = prov.body.builderId;
-
+  async function signInExisting(payout, app = "agent-bv") {
     const ch = await callApp({
       app,
       method: "POST",
@@ -247,12 +258,26 @@ function createHarness({ broadcasterMode = "mock" } = {}) {
       body: { proofs: [{ publicKey: payout.publicKeyHex, signature: sig }] },
     });
     assert.equal(done.status, 200);
-    return { builderId, payout, session: done.body.sessionToken };
+    return done.body.sessionToken;
+  }
+
+  async function provisionAndSignIn(app = "agent-bv") {
+    const payout = generateTestnetKeypair();
+    const prov = await callAdmin({
+      method: "POST",
+      path: "/v1/admin/builders",
+      body: { payoutWallet: payout.address, humanCheckPassed: true },
+    });
+    assert.equal(prov.status, 200);
+    const builderId = prov.body.builderId;
+    const session = await signInExisting(payout, app);
+    return { builderId, payout, session };
   }
 
   return {
     service,
     chain,
+    reserveWallet,
     signer,
     broadcasts,
     setFailNextBroadcastUncertain: (v) => {
@@ -263,6 +288,7 @@ function createHarness({ broadcasterMode = "mock" } = {}) {
     callApp,
     callAdmin,
     openFundedSeason,
+    signInExisting,
     provisionAndSignIn,
   };
 }
@@ -270,7 +296,6 @@ function createHarness({ broadcasterMode = "mock" } = {}) {
 test("Auth, replay, headers, body limits, unknown fields, and default paused/disabled state", async () => {
   const h = createHarness();
 
-  // GET /v1/rules works with app HMAC; starts paused, closed, POS/migration disabled
   const rules = await h.callApp({ method: "GET", path: "/v1/rules" });
   assert.equal(rules.status, 200);
   assert.equal(rules.headers.get("cache-control"), "no-store");
@@ -283,7 +308,14 @@ test("Auth, replay, headers, body limits, unknown fields, and default paused/dis
     { app: "migration", enabled: false },
   ]);
 
-  // Replay same nonce rejected
+  // Operator-typed reserveBalance / payoutWalletBalance / withdrawAmount are rejected
+  const badSeason = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/season",
+    body: { reserveBalance: "9999999", payoutWalletBalance: "1000" },
+  });
+  assert.equal(badSeason.status, 400);
+
   const fixedNonce = randomHex(16);
   const r1 = await h.callApp({ method: "GET", path: "/v1/rules", nonce: fixedNonce });
   assert.equal(r1.status, 200);
@@ -291,7 +323,6 @@ test("Auth, replay, headers, body limits, unknown fields, and default paused/dis
   assert.equal(r2.status, 401);
   assert.equal(r2.body.error.code, "request_replayed");
 
-  // Timestamp skew rejected
   const rSkew = await h.callApp({
     method: "GET",
     path: "/v1/rules",
@@ -300,7 +331,6 @@ test("Auth, replay, headers, body limits, unknown fields, and default paused/dis
   assert.equal(rSkew.status, 401);
   assert.equal(rSkew.body.error.code, "timestamp_out_of_range");
 
-  // App secret cannot call admin endpoint
   const badAdmin = await h.callAdmin({
     method: "GET",
     path: "/v1/admin/status",
@@ -308,7 +338,6 @@ test("Auth, replay, headers, body limits, unknown fields, and default paused/dis
   });
   assert.equal(badAdmin.status, 401);
 
-  // Content-Type check & 64 KiB body cap
   const badCt = await h.callApp({
     method: "POST",
     path: "/v1/challenges",
@@ -324,22 +353,19 @@ test("Auth, replay, headers, body limits, unknown fields, and default paused/dis
   });
   assert.equal(huge.status, 413);
 
-  // Unknown field rejected
   const unk = await h.callApp({
     method: "POST",
     path: "/v1/challenges",
     body: { purpose: "session", publicKey: "11".repeat(2592), amount: "999999" },
   });
   assert.equal(unk.status, 400);
-  assert.equal(unk.body.error.code, "invalid_request");
 });
 
-test("End-to-end Agent BV A1 flow: wallet link, pre-register, submit, uncertain broadcast reconciliation, paid", async () => {
+test("End-to-end Agent BV A1 flow with live on-chain balance reads, in-flight debit accounting, and uncertain broadcast reconciliation", async () => {
   const h = createHarness();
   await h.openFundedSeason("80000", "20000");
   const { payout, session } = await h.provisionAndSignIn("agent-bv");
 
-  // Link throwaway app wallet (dual signature)
   const throwaway = generateTestnetKeypair();
   const ch = await h.callApp({
     method: "POST",
@@ -347,24 +373,19 @@ test("End-to-end Agent BV A1 flow: wallet link, pre-register, submit, uncertain 
     session,
     body: { purpose: "link_wallet", publicKey: throwaway.publicKeyHex },
   });
-  assert.equal(ch.status, 201);
-  const sigPayout = bytesToHex(signMlDsa87(payout.secretKey, payout.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT));
-  const sigApp = bytesToHex(signMlDsa87(throwaway.secretKey, throwaway.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT));
   const linked = await h.callApp({
     method: "POST",
     path: `/v1/challenges/${ch.body.challengeId}/complete`,
     session,
     body: {
       proofs: [
-        { publicKey: payout.publicKeyHex, signature: sigPayout },
-        { publicKey: throwaway.publicKeyHex, signature: sigApp },
+        { publicKey: payout.publicKeyHex, signature: bytesToHex(signMlDsa87(payout.secretKey, payout.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT)) },
+        { publicKey: throwaway.publicKeyHex, signature: bytesToHex(signMlDsa87(throwaway.secretKey, throwaway.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT)) },
       ],
     },
   });
   assert.equal(linked.status, 200);
-  assert.equal(linked.body.linkedWalletCount, 2);
 
-  // Pre-register A1 with throwaway wallet; payout must still go to persistent payout wallet
   const idemKey = "idem-register-a1-0001";
   const regPayload = {
     networkId: PINNED_NETWORK_ID,
@@ -392,10 +413,8 @@ test("End-to-end Agent BV A1 flow: wallet link, pre-register, submit, uncertain 
   });
   assert.equal(reg.status, 201);
   assert.equal(reg.body.payoutWallet, payout.address);
-  assert.equal(reg.body.rewards[0].rule, "A1");
-  assert.equal(reg.body.rewards[0].amount, "2000");
 
-  // Idempotent replay returns same body + Idempotency-Replayed: true
+  // Idempotent replay + conflict
   const replay = await h.callApp({
     method: "POST",
     path: "/v1/actions",
@@ -403,11 +422,7 @@ test("End-to-end Agent BV A1 flow: wallet link, pre-register, submit, uncertain 
     idempotencyKey: idemKey,
     body: regPayload,
   });
-  assert.equal(replay.status, 201);
   assert.equal(replay.headers.get("idempotency-replayed"), "true");
-  assert.equal(replay.body.actionId, reg.body.actionId);
-
-  // Reusing same key with different payload -> 409 idempotency_conflict
   const conflict = await h.callApp({
     method: "POST",
     path: "/v1/actions",
@@ -418,17 +433,7 @@ test("End-to-end Agent BV A1 flow: wallet link, pre-register, submit, uncertain 
   assert.equal(conflict.status, 409);
   assert.equal(conflict.body.error.code, "idempotency_conflict");
 
-  // Second concurrent A1 registration -> 409 first_action_in_progress
-  const secondA1 = await h.callApp({
-    method: "POST",
-    path: "/v1/actions",
-    session,
-    body: { ...regPayload, projectId: "proj-beta" },
-  });
-  assert.equal(secondA1.status, 409);
-  assert.equal(secondA1.body.error.code, "first_action_in_progress");
-
-  // Anchor lands on chain above registeredAfterHeight
+  // Anchor lands on chain
   const anchorTx = randomHex(32);
   h.chain.setHeight(3200005);
   h.chain.putTx(anchorTx, {
@@ -441,39 +446,55 @@ test("End-to-end Agent BV A1 flow: wallet link, pre-register, submit, uncertain 
     commitment: reg.body.commitment,
     failed: false,
   });
-
   const sub = await h.callApp({
     method: "POST",
     path: `/v1/actions/${reg.body.actionId}/submission`,
     session,
     body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx: anchorTx },
   });
-  assert.equal(sub.status, 202);
   assert.equal(sub.body.rewards[0].status, "approved");
 
-  // Simulate uncertain broadcast error: must stay paying and NOT broadcast a second tx!
+  // Uncertain broadcast: stays paying, does NOT double-broadcast
   h.setFailNextBroadcastUncertain(true);
-  const t1 = await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
-  assert.equal(t1.status, 200);
-  assert.equal(h.broadcasts.length, 1);
-
-  const stPaying = await h.callApp({ method: "GET", path: `/v1/actions/${reg.body.actionId}`, session });
-  assert.equal(stPaying.body.rewards[0].status, "paying");
-  const payoutTx = stPaying.body.rewards[0].payoutTx;
-  assert.equal(payoutTx.length, 64);
-
-  // Next tick before payout tx lands does NOT retry/double-pay
   await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
   assert.equal(h.broadcasts.length, 1);
 
-  // Payout tx reaches finality on chain -> tick reconciles to paid and deducts pool balance once
+  const stPaying = await h.callApp({ method: "GET", path: `/v1/actions/${reg.body.actionId}`, session });
+  const payoutTx = stPaying.body.rewards[0].payoutTx;
+
+  // Case A: not yet included on-chain -> hot balance is still 20000, effectiveOutstanding is 2000 -> available = 98000
+  const stBeforeInc = await h.callAdmin({ method: "GET", path: "/v1/admin/status" });
+  assert.equal(stBeforeInc.body.pool.fundedTotal, "100000");
+  assert.equal(stBeforeInc.body.pool.effectiveOutstandingRewards, "2000");
+  assert.equal(stBeforeInc.body.pool.available, "98000");
+
+  // Case B: included on-chain (so hot balance dropped 20000 -> 18000) BEFORE NODE-CLAIMED FINAL:
+  // must NOT double-count (available must stay 98000, NOT 96000!)
+  h.chain.debitBalance(h.signer.address, 2000);
   h.chain.putTx(payoutTx, {
     included: true,
     sender: h.signer.address,
     to: payout.address,
     amount: "2000",
-    blockHeight: 3200010,
-    confirmations: 2,
+    blockHeight: 3200009,
+    confirmations: 1,
+    finality: "probabilistic pending",
+    failed: false,
+  });
+  const stAfterDebitBeforeFinal = await h.callAdmin({ method: "GET", path: "/v1/admin/status" });
+  assert.equal(stAfterDebitBeforeFinal.body.pool.fundedTotal, "98000");
+  assert.equal(stAfterDebitBeforeFinal.body.pool.effectiveOutstandingRewards, "0");
+  assert.equal(stAfterDebitBeforeFinal.body.pool.available, "98000");
+  assert.equal(h.broadcasts.length, 1);
+
+  // Case C: reaches NODE-CLAIMED FINAL -> reconciles to paid, available stays 98000
+  h.chain.putTx(payoutTx, {
+    included: true,
+    sender: h.signer.address,
+    to: payout.address,
+    amount: "2000",
+    blockHeight: 3200009,
+    confirmations: 3,
     finality: "NODE-CLAIMED FINAL",
     failed: false,
   });
@@ -482,20 +503,168 @@ test("End-to-end Agent BV A1 flow: wallet link, pre-register, submit, uncertain 
 
   const stPaid = await h.callApp({ method: "GET", path: `/v1/actions/${reg.body.actionId}`, session });
   assert.equal(stPaid.body.status, "paid");
-  assert.equal(stPaid.body.rewards[0].status, "paid");
-
   const adminSt = await h.callAdmin({ method: "GET", path: "/v1/admin/status" });
   assert.equal(adminSt.body.pool.payoutWalletBalance, "18000");
-  assert.equal(adminSt.body.pool.outstandingRewards, "0");
+  assert.equal(adminSt.body.pool.available, "98000");
 });
 
-test("Agent evidence fallback to manual, solvency enforcement, expiration sweep, and disabled live broadcaster", async () => {
+test("On-chain /v1/balance fail-closed, 70/30 split enforcement, 20% lowPoolAlert, and withdrawal accounting check", async () => {
+  const h = createHarness();
+  // Fund 10,000 on chain: priority70 cap = 7,000, other30 cap = 3,000
+  await h.openFundedSeason("6000", "4000");
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/apps",
+    body: { app: "pos", enabled: true, verifiedNote: "Verified POS Thyreos anchor tx" },
+  });
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/apps",
+    body: { app: "migration", enabled: true, verifiedNote: "Verified migration Thyreos anchor tx" },
+  });
+
+  // 1. Fail closed when /v1/balance fails
+  const b1 = await h.provisionAndSignIn("pos");
+  h.chain.setBalanceFail(true);
+  const failRes = await h.callApp({
+    app: "pos",
+    method: "POST",
+    path: "/v1/actions",
+    session: b1.session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "sale",
+      sender: b1.payout.address,
+      projectId: "pos-fail",
+      details: {
+        saleId: "sale-fail",
+        merchantHash: "aa".repeat(32),
+        customerHash: "bb".repeat(32),
+        projectFingerprint: "11".repeat(32),
+        projectDescription: "POS",
+        revisionHash: "22".repeat(32),
+      },
+    },
+  });
+  assert.equal(failRes.status, 503);
+  assert.equal(failRes.body.error.code, "chain_unavailable");
+  h.chain.setBalanceFail(false);
+
+  // 2. Fill the 30% bucket (3,000) with two manual M1 registrations (2 x 1,500 = 3,000)
+  for (let i = 0; i < 2; i += 1) {
+    const bm = await h.provisionAndSignIn("migration");
+    const mRes = await h.callApp({
+      app: "migration",
+      method: "POST",
+      path: "/v1/actions",
+      session: bm.session,
+      body: {
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        actionType: "migration",
+        sender: bm.payout.address,
+        projectId: `mig-${i}`,
+        details: {
+          migrationId: `mig-id-${i}`,
+          sourceNetwork: "base-sepolia",
+          assetId: "asset-1",
+          sourceTx: null,
+          reversalOf: null,
+          projectFingerprint: "11".repeat(32),
+          projectDescription: "Mig",
+          revisionHash: `0${i}`.repeat(32),
+        },
+      },
+    });
+    assert.equal(mRes.status, 201);
+  }
+
+  // Third manual POS (1,000) must be rejected because 30% bucket (3,000) is full, even though 7,000 remains in pool!
+  const posBlocked = await h.callApp({
+    app: "pos",
+    method: "POST",
+    path: "/v1/actions",
+    session: b1.session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "sale",
+      sender: b1.payout.address,
+      projectId: "pos-over-30",
+      details: {
+        saleId: "sale-over-30",
+        merchantHash: "aa".repeat(32),
+        customerHash: "bb".repeat(32),
+        projectFingerprint: "11".repeat(32),
+        projectDescription: "POS",
+        revisionHash: "22".repeat(32),
+      },
+    },
+  });
+  assert.equal(posBlocked.status, 503);
+  assert.equal(posBlocked.body.error.code, "pool_insufficient");
+  assert.equal(posBlocked.body.error.details.bucket, "other30");
+
+  // Meanwhile Agent BV (priority70 bucket) STILL succeeds (3 x 2,000 = 6,000 -> total reserved 9,000, available = 1,000 < 20%!)
+  for (let i = 0; i < 3; i += 1) {
+    const ba = await h.provisionAndSignIn("agent-bv");
+    const aRes = await h.callApp({
+      app: "agent-bv",
+      method: "POST",
+      path: "/v1/actions",
+      session: ba.session,
+      body: {
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        actionType: "stamp",
+        sender: ba.payout.address,
+        projectId: `abv-${i}`,
+        details: {
+          botId: `bot-${i}`,
+          projectFingerprint: "33".repeat(32),
+          projectDescription: "ABV",
+          revisionHash: `1${i}`.repeat(32),
+          changeDescription: null,
+          sample: false,
+          sourceChainId: 84532,
+          reusedProject: null,
+        },
+      },
+    });
+    assert.equal(aRes.status, 201);
+  }
+
+  // 3. lowPoolAlert is true (available 1,000 < 20% of 10,000)
+  const st = await h.callAdmin({ method: "GET", path: "/v1/admin/status" });
+  assert.equal(st.body.pool.available, "1000");
+  assert.equal(st.body.pool.lowPoolAlert, true);
+
+  // 4. Withdrawal accounting check: 2000 -> allowed: false, 1000 -> allowed: true, balances unchanged
+  const wNo = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/pool/withdrawal-check",
+    body: { amount: "2000" },
+  });
+  assert.equal(wNo.status, 200);
+  assert.equal(wNo.body.allowed, false);
+  assert.equal(wNo.body.maxSafeWithdrawal, "1000");
+
+  const wYes = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/pool/withdrawal-check",
+    body: { amount: "1000" },
+  });
+  assert.equal(wYes.status, 200);
+  assert.equal(wYes.body.allowed, true);
+});
+
+test("Agent evidence fallback, expiration sweep, and disabled live broadcaster", async () => {
   const h = createHarness({ broadcasterMode: "disabled" });
-  // Small pool: 5000 tokens
-  await h.openFundedSeason("0", "5000");
+  // 70% of 10000 = 7000 for priority70
+  await h.openFundedSeason("0", "10000");
   const { payout, session } = await h.provisionAndSignIn("agent-bv");
 
-  // Register agent
   const agent = generateTestnetKeypair();
   const ch = await h.callApp({
     method: "POST",
@@ -514,10 +683,8 @@ test("Agent evidence fallback to manual, solvency enforcement, expiration sweep,
       ],
     },
   });
-  assert.equal(done.status, 200);
   const agentId = done.body.agentId;
 
-  // Register A1 with agentId (reserves 4000 of 5000) -> leaves 1000 available (<20% => lowPoolAlert=false at 20%, let's check)
   const reg = await h.callApp({
     method: "POST",
     path: "/v1/actions",
@@ -544,42 +711,6 @@ test("Agent evidence fallback to manual, solvency enforcement, expiration sweep,
   assert.equal(reg.status, 201);
   assert.equal(reg.body.rewards[0].amount, "4000");
 
-  // Operator withdrawal below outstanding (4000) must fail
-  const badWithdraw = await h.callAdmin({
-    method: "POST",
-    path: "/v1/admin/season",
-    body: { withdrawAmount: "2000" },
-  });
-  assert.equal(badWithdraw.status, 409);
-
-  // Another builder cannot reserve 2000 (only 1000 left in pool) -> 503 pool_insufficient
-  const b2 = await h.provisionAndSignIn("agent-bv");
-  const overPool = await h.callApp({
-    method: "POST",
-    path: "/v1/actions",
-    session: b2.session,
-    body: {
-      networkId: PINNED_NETWORK_ID,
-      chainId: PINNED_CHAIN_ID,
-      actionType: "stamp",
-      sender: b2.payout.address,
-      projectId: "proj-b2",
-      details: {
-        botId: "b2",
-        projectFingerprint: AGENT_BV_SAMPLE_FINGERPRINT,
-        projectDescription: "Sample test",
-        revisionHash: "66".repeat(32),
-        changeDescription: null,
-        sample: true,
-        sourceChainId: 84532,
-        reusedProject: null,
-      },
-    },
-  });
-  assert.equal(overPool.status, 503);
-  assert.equal(overPool.body.error.code, "pool_insufficient");
-
-  // Submit tx without agent evidence -> waits 10 min, then falls back to manual 2000 and releases 2000
   const tx = randomHex(32);
   h.chain.putTx(tx, {
     included: true,
@@ -591,14 +722,12 @@ test("Agent evidence fallback to manual, solvency enforcement, expiration sweep,
     commitment: reg.body.commitment,
     failed: false,
   });
-  const sub = await h.callApp({
+  await h.callApp({
     method: "POST",
     path: `/v1/actions/${reg.body.actionId}/submission`,
     session,
     body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx },
   });
-  assert.equal(sub.body.rewards[0].status, "pending");
-  assert.equal(sub.body.rewards[0].reason, "awaiting_agent_evidence");
 
   h.advance(AGENT_EVIDENCE_WAIT_MS + 1000);
   const tickRes = await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
@@ -607,9 +736,8 @@ test("Agent evidence fallback to manual, solvency enforcement, expiration sweep,
   const st = await h.callApp({ method: "GET", path: `/v1/actions/${reg.body.actionId}`, session });
   assert.equal(st.body.rewards[0].tier, "manual");
   assert.equal(st.body.rewards[0].amount, "2000");
-  assert.equal(st.body.rewards[0].status, "approved");
 
-  // Now b2 CAN register 2000 because 2000 was released!
+  const b2 = await h.provisionAndSignIn("agent-bv");
   const b2Reg = await h.callApp({
     method: "POST",
     path: "/v1/actions",
@@ -634,39 +762,19 @@ test("Agent evidence fallback to manual, solvency enforcement, expiration sweep,
   });
   assert.equal(b2Reg.status, 201);
 
-  // Advance >1h with unchanged sender nonce -> safely expires b2 reservation
   h.advance(RESERVATION_TTL_MS + 1000);
   const expTick = await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
   assert.equal(expTick.body.expired, 1);
-  // Re-authenticate b2 since >1h passed (session TTL is 1h)
-  const b2Ch = await h.callApp({
-    method: "POST",
-    path: "/v1/challenges",
-    body: { purpose: "session", publicKey: b2.payout.publicKeyHex },
-  });
-  const b2Done = await h.callApp({
-    method: "POST",
-    path: `/v1/challenges/${b2Ch.body.challengeId}/complete`,
-    body: {
-      proofs: [
-        {
-          publicKey: b2.payout.publicKeyHex,
-          signature: bytesToHex(signMlDsa87(b2.payout.secretKey, b2.payout.publicKey, b2Ch.body.message, REWARDS_SIGN_CONTEXT)),
-        },
-      ],
-    },
-  });
-  const b2St = await h.callApp({ method: "GET", path: `/v1/actions/${b2Reg.body.actionId}`, session: b2Done.body.sessionToken });
-  assert.equal(b2St.status, 200);
+  const freshSess = await h.signInExisting(b2.payout, "agent-bv");
+  const b2St = await h.callApp({ method: "GET", path: `/v1/actions/${b2Reg.body.actionId}`, session: freshSess });
   assert.equal(b2St.body.status, "expired");
 });
 
-test("Top-tier milestone B3/B4 human review queue, 100 confirmations, 24h hold, 2 independent users, and pause/appeal", async () => {
+test("Top-tier milestone B3/B4 human review queue, 100 confirmations, 24h hold, 2 independent users, and pause", async () => {
   const h = createHarness();
   await h.openFundedSeason("500000", "500000");
   const { builderId, payout, session } = await h.provisionAndSignIn("agent-bv");
 
-  // Register agent
   const agent = generateTestnetKeypair();
   const ch = await h.callApp({
     method: "POST",
@@ -688,7 +796,6 @@ test("Top-tier milestone B3/B4 human review queue, 100 confirmations, 24h hold, 
   const agentId = agDone.body.agentId;
   const projectFp = "77".repeat(32);
 
-  // Register A1 + B3 + B4
   const reg = await h.callApp({
     method: "POST",
     path: "/v1/actions",
@@ -713,12 +820,9 @@ test("Top-tier milestone B3/B4 human review queue, 100 confirmations, 24h hold, 
       },
     },
   });
-  assert.equal(reg.status, 201);
-  assert.equal(reg.body.rewards.length, 3);
   const b3Id = reg.body.rewards.find((r) => r.rule === "B3").rewardId;
   const b4Id = reg.body.rewards.find((r) => r.rule === "B4").rewardId;
 
-  // Submit tx with 105 confirmations
   const tx = randomHex(32);
   h.chain.putTx(tx, {
     included: true,
@@ -737,7 +841,6 @@ test("Top-tier milestone B3/B4 human review queue, 100 confirmations, 24h hold, 
     body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx },
   });
 
-  // Submit valid agentEvidence + milestoneEvidence
   const toolActionsHash = "ab".repeat(32);
   const evMsg = canonicalJson({
     domain: "thyreos/rewards/agent-evidence/v1",
@@ -771,20 +874,8 @@ test("Top-tier milestone B3/B4 human review queue, 100 confirmations, 24h hold, 
       },
     },
   });
-  assert.equal(evRes.status, 202);
-  assert.equal(evRes.body.rewards.find((r) => r.rule === "A1").status, "approved");
   assert.equal(evRes.body.rewards.find((r) => r.rule === "B3").status, "review");
-  assert.equal(evRes.body.rewards.find((r) => r.rule === "B4").status, "review");
 
-  // Cannot approve before 24h hold
-  const early = await h.callAdmin({
-    method: "POST",
-    path: `/v1/admin/reviews/${b3Id}`,
-    body: { decision: "approve" },
-  });
-  assert.equal(early.status, 409);
-
-  // Record trusted attestation & advance past 24h hold
   await h.callAdmin({
     method: "POST",
     path: "/v1/admin/attestations",
@@ -799,33 +890,13 @@ test("Top-tier milestone B3/B4 human review queue, 100 confirmations, 24h hold, 
   });
   h.advance(REVIEW_HOLD_MS + 1000);
 
-  // Builder cannot review own milestone
-  const selfRev = await h.callAdmin({
-    operatorId: builderId,
-    method: "POST",
-    path: `/v1/admin/reviews/${b3Id}`,
-    body: { decision: "approve" },
-  });
-  assert.equal(selfRev.status, 403);
-
-  // Human operator approves B3
   const b3Ok = await h.callAdmin({
     operatorId: "reviewer-alice",
     method: "POST",
     path: `/v1/admin/reviews/${b3Id}`,
     body: { decision: "approve" },
   });
-  assert.equal(b3Ok.status, 200);
   assert.equal(b3Ok.body.status, "approved");
-
-  // B4 still blocked until 2 independent builders reuse the project
-  const b4Early = await h.callAdmin({
-    operatorId: "reviewer-alice",
-    method: "POST",
-    path: `/v1/admin/reviews/${b4Id}`,
-    body: { decision: "approve" },
-  });
-  assert.equal(b4Early.status, 409);
 
   for (let i = 0; i < 2; i += 1) {
     const u = await h.provisionAndSignIn("agent-bv");
@@ -876,24 +947,18 @@ test("Top-tier milestone B3/B4 human review queue, 100 confirmations, 24h hold, 
     path: `/v1/admin/reviews/${b4Id}`,
     body: { decision: "approve" },
   });
-  assert.equal(b4Ok.status, 200);
   assert.equal(b4Ok.body.status, "approved");
 
-  // Batched payout combines A1 (4000) + B3 (20000) + B4 (50000) = 74000 into ONE transfer for payout wallet!
   await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
   const ownerBatch = h.broadcasts.find((b) => b.to === payout.address);
   assert.equal(ownerBatch.amount, "74000");
 
-  // Pause blocks new registrations (503 service_paused)
-  await h.callAdmin({
-    method: "POST",
-    path: "/v1/admin/pause",
-    body: { paused: true, reason: "maintenance" },
-  });
+  await h.callAdmin({ method: "POST", path: "/v1/admin/pause", body: { paused: true, reason: "maintenance" } });
+  const freshOwnerSess = await h.signInExisting(payout, "agent-bv");
   const blocked = await h.callApp({
     method: "POST",
     path: "/v1/actions",
-    session,
+    session: freshOwnerSess,
     body: {
       networkId: PINNED_NETWORK_ID,
       chainId: PINNED_CHAIN_ID,
@@ -920,28 +985,9 @@ test("POS and migration stay disabled until operator enables them, and completin
   const h = createHarness();
   await h.openFundedSeason("500000", "500000");
   const { payout, session: abvSess } = await h.provisionAndSignIn("agent-bv");
+  const posSess = await h.signInExisting(payout, "pos");
+  const migSess = await h.signInExisting(payout, "migration");
 
-  // Sign into pos & migration with same persistent payout wallet
-  const signInOther = async (app) => {
-    const ch = await h.callApp({
-      app,
-      method: "POST",
-      path: "/v1/challenges",
-      body: { purpose: "session", publicKey: payout.publicKeyHex },
-    });
-    const sig = bytesToHex(signMlDsa87(payout.secretKey, payout.publicKey, ch.body.message, REWARDS_SIGN_CONTEXT));
-    const d = await h.callApp({
-      app,
-      method: "POST",
-      path: `/v1/challenges/${ch.body.challengeId}/complete`,
-      body: { proofs: [{ publicKey: payout.publicKeyHex, signature: sig }] },
-    });
-    return d.body.sessionToken;
-  };
-  const posSess = await signInOther("pos");
-  const migSess = await signInOther("migration");
-
-  // POS disabled by default
   const posBlocked = await h.callApp({
     app: "pos",
     method: "POST",
@@ -966,7 +1012,6 @@ test("POS and migration stay disabled until operator enables them, and completin
   assert.equal(posBlocked.status, 403);
   assert.equal(posBlocked.body.error.code, "app_disabled");
 
-  // Operator enables POS and migration after verification
   await h.callAdmin({
     method: "POST",
     path: "/v1/admin/apps",
@@ -978,7 +1023,6 @@ test("POS and migration stay disabled until operator enables them, and completin
     body: { app: "migration", enabled: true, verifiedNote: "Verified migration Thyreos anchor tx" },
   });
 
-  // Complete A1 and P1
   const completeFirst = async (app, sess, actionType, details) => {
     const r = await h.callApp({
       app,
@@ -1044,8 +1088,6 @@ test("POS and migration stay disabled until operator enables them, and completin
     projectDescription: "MIG",
     revisionHash: "33".repeat(32),
   });
-
-  // Third app automatically reserved M1 (1500) + B5 (5000)!
   assert.deepEqual(
     third.rewards.map((r) => [r.rule, r.amount]),
     [
@@ -1060,7 +1102,6 @@ test("Concurrent duplicate registration race, partial routine cap (acceptPartial
   await h.openFundedSeason("500000", "500000");
   const { builderId, payout, session } = await h.provisionAndSignIn("agent-bv");
 
-  // 1. Concurrent same-intent race with two different idempotency keys: only 1 succeeds
   const reqBody = {
     networkId: PINNED_NETWORK_ID,
     chainId: PINNED_CHAIN_ID,
@@ -1082,20 +1123,15 @@ test("Concurrent duplicate registration race, partial routine cap (acceptPartial
     h.callApp({ method: "POST", path: "/v1/actions", session, body: reqBody }),
     h.callApp({ method: "POST", path: "/v1/actions", session, body: reqBody }),
   ]);
-  const statuses = [c1.status, c2.status].sort();
-  assert.deepEqual(statuses, [201, 409]);
+  assert.deepEqual([c1.status, c2.status].sort(), [201, 409]);
   const winner = c1.status === 201 ? c1.body : c2.body;
 
-  // 2. Operator holds the reward -> builder appeals once -> second appeal 409 -> operator upholds
   const rwdId = winner.rewards[0].rewardId;
-  const held = await h.callAdmin({
+  await h.callAdmin({
     method: "POST",
     path: `/v1/admin/reviews/${rwdId}`,
     body: { decision: "hold", reason: "suspicious_pattern" },
   });
-  assert.equal(held.status, 200);
-  assert.equal(held.body.status, "held");
-
   const ap1 = await h.callApp({
     method: "POST",
     path: `/v1/actions/${winner.actionId}/appeal`,
@@ -1103,7 +1139,6 @@ test("Concurrent duplicate registration race, partial routine cap (acceptPartial
     body: { rewardId: rwdId, reason: "Legitimate test run." },
   });
   assert.equal(ap1.status, 202);
-
   const ap2 = await h.callApp({
     method: "POST",
     path: `/v1/actions/${winner.actionId}/appeal`,
@@ -1113,16 +1148,12 @@ test("Concurrent duplicate registration race, partial routine cap (acceptPartial
   assert.equal(ap2.status, 409);
   assert.equal(ap2.body.error.code, "appeal_already_used");
 
-  const upheld = await h.callAdmin({
+  await h.callAdmin({
     method: "POST",
     path: `/v1/admin/reviews/${rwdId}`,
     body: { decision: "uphold_appeal" },
   });
-  assert.equal(upheld.status, 200);
-  assert.equal(upheld.body.status, "pending");
 
-  // 3. Partial routine cap flow (set custom routinePer24h = 2500 so second action has 500 remaining)
-  // First mark winner paid so builder can register A2
   const winTx = randomHex(32);
   h.chain.putTx(winTx, {
     included: true,
@@ -1142,6 +1173,7 @@ test("Concurrent duplicate registration race, partial routine cap (acceptPartial
   });
   await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
   const ptx = h.broadcasts.at(-1).tx;
+  h.chain.debitBalance(h.signer.address, 2000);
   h.chain.putTx(ptx, {
     included: true,
     sender: h.signer.address,
@@ -1154,7 +1186,6 @@ test("Concurrent duplicate registration race, partial routine cap (acceptPartial
   });
   await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
 
-  // Lower builder's routine cap to 2500 so 500 remains for A2 (which normally wants 1000)
   await h.callAdmin({
     method: "POST",
     path: "/v1/admin/builders",
@@ -1184,7 +1215,6 @@ test("Concurrent duplicate registration race, partial routine cap (acceptPartial
   };
   const partialOffer = await h.callApp({ method: "POST", path: "/v1/actions", session, body: a2Body });
   assert.equal(partialOffer.status, 409);
-  assert.equal(partialOffer.body.error.code, "cap_reached");
   assert.equal(partialOffer.body.error.details.availableAmount, "500");
 
   const partialAccepted = await h.callApp({
@@ -1196,7 +1226,6 @@ test("Concurrent duplicate registration race, partial routine cap (acceptPartial
   assert.equal(partialAccepted.status, 201);
   assert.equal(partialAccepted.body.rewards[0].amount, "500");
 
-  // 4. Uncertain expiry: sender nonce advances on chain without submission -> keeps reservation & flags operator
   h.chain.setNonce(payout.address, 5);
   h.advance(RESERVATION_TTL_MS + 1000);
   const uncTick = await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });

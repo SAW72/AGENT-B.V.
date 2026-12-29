@@ -1,14 +1,16 @@
 /**
  * Cloudflare Worker + Durable Object entrypoint for the Thyreos testnet rewards payout service.
  * Single-writer Durable Object serializes all ledger mutations, reservations, and nonce updates.
- * Testnet only. Live payout broadcast stays disabled until /v1/submit wire format is verified.
+ * Testnet only. Live TCP payout broadcast stays off unless env.LIVE_PAYOUT_ENABLED === "true".
  */
 
-import { BATCH_INTERVAL_MS, PINNED_CHAIN_ID, PINNED_NETWORK_ID } from "./src/constants.mjs";
+import { connect } from "cloudflare:sockets";
+import { createTcpLineBroadcaster } from "./src/broadcaster.mjs";
 import { createThyreosChainClient } from "./src/chainClient.mjs";
+import { BATCH_INTERVAL_MS, PINNED_CHAIN_ID, PINNED_NETWORK_ID } from "./src/constants.mjs";
 import { createRewardsHttpHandler } from "./src/http.mjs";
 import { RewardsService } from "./src/ledger.mjs";
-import { createDisabledLiveBroadcaster, createTestnetSigner } from "./src/signer.mjs";
+import { createTestnetSigner } from "./src/signer.mjs";
 import { DurableObjectStorageAdapter } from "./src/storage.mjs";
 
 function buildServiceFromEnv(storage, env) {
@@ -24,12 +26,20 @@ function buildServiceFromEnv(storage, env) {
       chainId: PINNED_CHAIN_ID,
     });
   }
-  const broadcaster = createDisabledLiveBroadcaster();
+  const broadcaster = createTcpLineBroadcaster({
+    connectTcp: (address, options) => connect(address, options),
+    signer,
+    liveEnabled: env.LIVE_PAYOUT_ENABLED === "true",
+  });
   const service = new RewardsService({
     storage,
     chainClient,
     signer,
     broadcaster,
+    poolAddresses: {
+      reserveAddress: env.THYREOS_POOL_RESERVE_ADDRESS || null,
+      payoutWalletAddress: env.THYREOS_POOL_PAYOUT_ADDRESS || signer?.address || null,
+    },
   });
   const appSecrets = {
     "agent-bv": env.REWARDS_APP_SECRET_AGENT_BV || "",
