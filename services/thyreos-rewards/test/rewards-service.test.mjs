@@ -2355,3 +2355,139 @@ test("upholding an appeal refuses a restored reward that would exceed the builde
   assert.equal(after.rewards[rewardId].status, "rejected");
   assert.equal(after.rewards[rewardId].reservedAmount, "0");
 });
+
+async function storedMeta(h) {
+  const listed = await h.service.storage.list("rewards:v2:");
+  return listed["rewards:v2:meta"] || listed[Object.keys(listed).find((k) => k.endsWith(":meta"))];
+}
+
+test("failed season updates leave no partial fee, address, or season changes", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("8000", "2000");
+  const routine = await approvedRoutine(h, "proj-fee-partial");
+  const before = await h.service._loadState();
+  const reserveBefore = before.pool.reserveAddress;
+  const seasonBefore = before.season.id;
+  const reservedFeeBefore = before.rewards[routine.rewardId].reservedMaxFee;
+
+  h.chain.setBalanceFail(true);
+  const failedRead = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/season",
+    body: { maxFeePerPayout: "100000" },
+  });
+  assert.equal(failedRead.status, 503, JSON.stringify(failedRead.body));
+  const afterFailedRead = await h.service._loadState();
+  assert.equal(afterFailedRead.pool.maxFeePerPayout, "0");
+  h.chain.setBalanceFail(false);
+
+  const retry = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/season",
+    body: { maxFeePerPayout: "100000" },
+  });
+  assert.equal(retry.status, 503, JSON.stringify(retry.body));
+  const afterRetry = await h.service._loadState();
+  assert.equal(afterRetry.pool.maxFeePerPayout, "0");
+  assert.equal(afterRetry.rewards[routine.rewardId].reservedMaxFee, reservedFeeBefore);
+
+  const invalidStatus = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/season",
+    body: { maxFeePerPayout: "100", status: "invalid" },
+  });
+  assert.equal(invalidStatus.status, 400, JSON.stringify(invalidStatus.body));
+  const afterInvalid = await h.service._loadState();
+  assert.equal(afterInvalid.pool.maxFeePerPayout, "0");
+  assert.equal(afterInvalid.rewards[routine.rewardId].reservedMaxFee, reservedFeeBefore);
+
+  const otherReserve = "ab".repeat(32);
+  const withReserve = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/season",
+    body: { maxFeePerPayout: "100000", reserveAddress: otherReserve, seasonId: "season_leaked" },
+  });
+  assert.equal(withReserve.status, 503, JSON.stringify(withReserve.body));
+  const afterReserve = await h.service._loadState();
+  assert.equal(afterReserve.pool.maxFeePerPayout, "0");
+  assert.equal(afterReserve.pool.reserveAddress, reserveBefore);
+  assert.equal(afterReserve.season.id, seasonBefore);
+
+  const mismatched = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/season",
+    body: { maxFeePerPayout: "100000", payoutWalletAddress: otherReserve },
+  });
+  assert.equal(mismatched.status, 503, JSON.stringify(mismatched.body));
+  const afterMismatch = await h.service._loadState();
+  assert.equal(afterMismatch.pool.maxFeePerPayout, "0");
+  assert.equal(afterMismatch.pool.payoutWalletAddress, before.pool.payoutWalletAddress);
+});
+
+test("failed attestation update does not keep a denylist change", async () => {
+  const h = createHarness();
+  await h.openFundedSeason();
+  const res = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: {
+      denylistTarget: "builder-partial",
+      denied: true,
+      builderId: "bld_x",
+      agentId: "agt_x",
+      projectFingerprint: "not-hex",
+      expiresAt: "2026-12-30T00:00:00Z",
+    },
+  });
+  assert.equal(res.status, 400, JSON.stringify(res.body));
+  const state = await h.service._loadState();
+  assert.equal(state.denylist["builder-partial"], undefined);
+});
+
+test("failed rebroadcast keeps its saved audit entry", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  await approvedRoutine(h, "proj-rebroadcast-audit");
+  h.setFailNextBroadcastUncertain(true);
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  assert.ok(batch);
+  const original = h.service.broadcaster.submitTransfer.bind(h.service.broadcaster);
+  h.service.broadcaster.submitTransfer = async () => {
+    throw Object.assign(new Error("rebroadcast failed"), { code: "broadcast_error" });
+  };
+  const res = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/batches/${batch.batchId}/recover`,
+    body: { mode: "rebroadcast", reason: "retry" },
+  });
+  h.service.broadcaster.submitTransfer = original;
+  assert.equal(res.status, 503, JSON.stringify(res.body));
+  const after = await h.service._loadState();
+  assert.ok(after.auditLog.some((e) => e.action === "payout_batch_rebroadcast_failed"));
+  const listed = await h.service.storage.list("rewards:v2:");
+  const audit = listed["rewards:v2:auditLog"] || Object.values(listed).find((v) => Array.isArray(v) && v.some?.((e) => e.action === "payout_batch_rebroadcast_failed"));
+  assert.ok(JSON.stringify(listed).includes("payout_batch_rebroadcast_failed"));
+  assert.equal(after.payoutBatches[batch.batchId].status, "paying");
+});
+
+test("write-ahead payout record survives a later failure in the same tick", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-writeahead");
+  const originalSave = h.service._saveState.bind(h.service);
+  let saves = 0;
+  h.service._saveState = async (state) => {
+    saves += 1;
+    const paying = Object.values(state.payoutBatches || {}).some((b) => b.status === "paying");
+    if (paying && saves > 1) throw new Error("later save failed");
+    return originalSave(state);
+  };
+  await assert.rejects(() => h.service.tick());
+  h.service._saveState = originalSave;
+  const after = await h.service._loadState();
+  const batch = Object.values(after.payoutBatches).find((b) => b.status === "paying");
+  assert.ok(batch, "write-ahead paying batch should remain");
+  assert.equal(after.rewards[routine.rewardId].status, "paying");
+});

@@ -215,4 +215,5 @@ test("a failed atomic commit does not leave a partial ledger write", async () =>
   const listed = await storage.list("rewards:v2:");
   assert.ok(listed["rewards:v2:builders:bld_000001"]);
   assert.equal(listed["rewards:v2:builders:bld_000002"], undefined);
+  assert.equal(service._state, null);
 });

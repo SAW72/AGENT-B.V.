@@ -218,12 +218,33 @@ export class RewardsService {
   }
 
   enqueue(fn) {
-    const run = this._queue.then(fn, fn);
+    const run = this._queue.then(
+      () => this._runQueued(fn),
+      () => this._runQueued(fn),
+    );
     this._queue = run.then(
       () => undefined,
       () => undefined,
     );
     return run;
+  }
+
+  async _runQueued(fn) {
+    try {
+      return await fn();
+    } catch (err) {
+      // Drop unsaved in-memory mutations. The next load reads storage, which
+      // still contains writes that were committed before the error, including
+      // write-ahead payout records and the audit entry for a failed rebroadcast.
+      this._discardCachedState();
+      throw err;
+    }
+  }
+
+  _discardCachedState() {
+    this._state = null;
+    this._persisted = null;
+    this._legacyPresent = false;
   }
 
   async _loadState() {
@@ -1159,6 +1180,16 @@ export class RewardsService {
         throw new ApiError(401, "invalid_proof", "Target wallet or agent signature is required.");
       }
 
+      if (ch.purpose === "link_wallet") {
+        const existingOwner = state.walletToBuilder[ch.targetAddress];
+        if (existingOwner && existingOwner !== builder.builderId) {
+          throw new ApiError(409, "link_conflict", "Wallet is already linked to another builder.");
+        }
+        if (!builder.wallets.includes(ch.targetAddress) && builder.wallets.length >= SHARED_LIMITS.linkedWallets) {
+          throw new ApiError(409, "wallet_limit_reached", "Builder already has 3 linked wallets.");
+        }
+      }
+
       ch.used = true;
 
       if (ch.purpose === "session") {
@@ -1887,13 +1918,16 @@ export class RewardsService {
         if (action.details.sourceTx && action.details.sourceTx !== body.sourceTx) {
           throw new ApiError(409, "submission_conflict", "sourceTx does not match the registered value.");
         }
-        action.details.sourceTx = body.sourceTx;
       }
 
       const txKey = `${PINNED_CHAIN_ID}:${tx}`;
       const existingTxAction = state.txToAction[txKey];
       if (existingTxAction && existingTxAction !== actionId) {
         throw new ApiError(409, "duplicate_action", "This transaction hash is already registered to another action.");
+      }
+
+      if (app === "migration" && body.sourceTx !== undefined && body.sourceTx !== null) {
+        action.details.sourceTx = body.sourceTx;
       }
 
       action.tx = tx;
@@ -1931,6 +1965,7 @@ export class RewardsService {
         throw new ApiError(409, "invalid_state", "Submit the transaction before submitting evidence.");
       }
       const nowMs = this.now();
+      let pendingAgentEvidence = null;
 
       if (body.agentEvidence) {
         if (!action.agentId || !action.agentTask) {
@@ -1980,7 +2015,7 @@ export class RewardsService {
         if (!ok) {
           throw new ApiError(401, "invalid_proof", "Agent evidence ML-DSA-87 signature is invalid.");
         }
-        action.agentEvidence = {
+        pendingAgentEvidence = {
           verified: true,
           taskId: ev.taskId,
           toolActionsHash: toolHash,
@@ -1988,6 +2023,7 @@ export class RewardsService {
         };
       }
 
+      let pendingMilestoneEvidence = null;
       if (body.milestoneEvidence) {
         const me = body.milestoneEvidence;
         assertAllowedKeys(
@@ -2002,7 +2038,7 @@ export class RewardsService {
           throw new ApiError(400, "invalid_request", "demoUrl must be an http or https URL.");
         }
         assertText(me.changeSummary, "changeSummary", 1000);
-        action.milestoneEvidence = {
+        pendingMilestoneEvidence = {
           artifactHash: artHash,
           demoUrl: me.demoUrl,
           changeSummary: me.changeSummary,
@@ -2010,6 +2046,9 @@ export class RewardsService {
           submittedAt: new Date(nowMs).toISOString(),
         };
       }
+
+      if (pendingAgentEvidence) action.agentEvidence = pendingAgentEvidence;
+      if (pendingMilestoneEvidence) action.milestoneEvidence = pendingMilestoneEvidence;
 
       this._audit(state, builder.builderId, "evidence_submitted", {
         actionId,
@@ -2571,40 +2610,54 @@ export class RewardsService {
         ]),
         "admin season",
       );
-      const state = await this._loadState();
 
+      let nextReserveAddress;
       if (body.reserveAddress !== undefined) {
-        const addr = normalizeHex(body.reserveAddress, 32);
-        if (!addr || isAllZeroHex(addr)) {
+        nextReserveAddress = normalizeHex(body.reserveAddress, 32);
+        if (!nextReserveAddress || isAllZeroHex(nextReserveAddress)) {
           throw new ApiError(400, "invalid_request", "reserveAddress must be a 64-char hex Thyreos address.");
         }
-        state.pool.reserveAddress = addr;
       }
+      let nextPayoutWalletAddress;
       if (body.payoutWalletAddress !== undefined) {
-        const addr = normalizeHex(body.payoutWalletAddress, 32);
-        if (!addr || isAllZeroHex(addr)) {
+        nextPayoutWalletAddress = normalizeHex(body.payoutWalletAddress, 32);
+        if (!nextPayoutWalletAddress || isAllZeroHex(nextPayoutWalletAddress)) {
           throw new ApiError(400, "invalid_request", "payoutWalletAddress must be a 64-char hex Thyreos address.");
         }
-        state.pool.payoutWalletAddress = addr;
       }
-      const previousMaxFee = state.pool.maxFeePerPayout;
+      let nextMaxFee;
       if (body.maxFeePerPayout !== undefined) {
-        state.pool.maxFeePerPayout = toBigIntSafe(body.maxFeePerPayout).toString();
+        nextMaxFee = toBigIntSafe(body.maxFeePerPayout).toString();
       }
       if (body.seasonId) {
         assertClientId(body.seasonId, "seasonId");
-        state.season.id = body.seasonId;
+      }
+      if (body.status !== undefined && !["open", "closed"].includes(body.status)) {
+        throw new ApiError(400, "invalid_request", "season status must be open or closed.");
       }
 
-      // Always read live balances from the pinned Thyreos testnet
-      const { reserveBal, hotBal } = await this._refreshPoolBalancesLocked(state, this.now());
+      const state = await this._loadState();
+      const previousMaxFee = state.pool.maxFeePerPayout;
+      const previousReserve = state.pool.reserveAddress;
+      const previousPayout = state.pool.payoutWalletAddress;
+
+      // Read live balances for the addresses this request would use, before applying any change.
+      if (nextReserveAddress !== undefined) state.pool.reserveAddress = nextReserveAddress;
+      if (nextPayoutWalletAddress !== undefined) state.pool.payoutWalletAddress = nextPayoutWalletAddress;
+      let reserveBal;
+      let hotBal;
+      try {
+        ({ reserveBal, hotBal } = await this._refreshPoolBalancesLocked(state, this.now()));
+      } finally {
+        state.pool.reserveAddress = previousReserve;
+        state.pool.payoutWalletAddress = previousPayout;
+      }
       const liveFunded = reserveBal + hotBal;
 
-      if (
-        body.maxFeePerPayout !== undefined &&
-        BigInt(state.pool.maxFeePerPayout) > BigInt(previousMaxFee || "0")
-      ) {
-        const nextFee = BigInt(state.pool.maxFeePerPayout);
+      const raisingFee =
+        nextMaxFee !== undefined && BigInt(nextMaxFee) > BigInt(previousMaxFee || "0");
+      if (raisingFee) {
+        const nextFee = BigInt(nextMaxFee);
         let reservedRewards = 0n;
         let outstandingCount = 0n;
         for (const r of Object.values(state.rewards)) {
@@ -2613,7 +2666,6 @@ export class RewardsService {
           reservedRewards += BigInt(r.reservedAmount || "0");
         }
         if (reservedRewards + nextFee * outstandingCount > liveFunded) {
-          state.pool.maxFeePerPayout = previousMaxFee;
           throw new ApiError(
             503,
             "pool_insufficient",
@@ -2621,24 +2673,27 @@ export class RewardsService {
             { retryable: false },
           );
         }
+      }
+      if (body.status === "open" && liveFunded <= 0n) {
+        throw new ApiError(
+          409,
+          "pool_insufficient",
+          "Cannot open a season with zero on-chain funded pool balance.",
+        );
+      }
+
+      if (nextReserveAddress !== undefined) state.pool.reserveAddress = nextReserveAddress;
+      if (nextPayoutWalletAddress !== undefined) state.pool.payoutWalletAddress = nextPayoutWalletAddress;
+      if (nextMaxFee !== undefined) state.pool.maxFeePerPayout = nextMaxFee;
+      if (body.seasonId) state.season.id = body.seasonId;
+      if (raisingFee) {
         for (const r of Object.values(state.rewards)) {
           if (OUTSTANDING_REWARD_STATUSES.has(r.status)) {
-            r.reservedMaxFee = nextFee.toString();
+            r.reservedMaxFee = nextMaxFee;
           }
         }
       }
-
       if (body.status !== undefined) {
-        if (!["open", "closed"].includes(body.status)) {
-          throw new ApiError(400, "invalid_request", "season status must be open or closed.");
-        }
-        if (body.status === "open" && liveFunded <= 0n) {
-          throw new ApiError(
-            409,
-            "pool_insufficient",
-            "Cannot open a season with zero on-chain funded pool balance.",
-          );
-        }
         state.season.status = body.status;
         if (body.status === "open") {
           state.season.openedAt = new Date(this.now()).toISOString();
@@ -2723,14 +2778,15 @@ export class RewardsService {
       }
       const state = await this._loadState();
       const existingOwner = state.walletToBuilder[payoutWallet];
-      let builderId = body.builderId || existingOwner || this._nextId(state, "builder", "bld");
+      let builderId = body.builderId || existingOwner || null;
       if (existingOwner && existingOwner !== builderId) {
         throw new ApiError(409, "link_conflict", "payoutWallet is already assigned to another builder.");
       }
-      const existing = state.builders[builderId];
+      const existing = builderId ? state.builders[builderId] : null;
       if (!existing && body.humanCheckPassed !== true) {
         throw new ApiError(400, "invalid_request", "humanCheckPassed must be true when provisioning a builder.");
       }
+      if (!builderId) builderId = this._nextId(state, "builder", "bld");
       const builder = existing || {
         builderId,
         payoutWallet,
@@ -2770,6 +2826,14 @@ export class RewardsService {
         new Set(["builderId", "agentId", "projectFingerprint", "expiresAt", "denied", "revoked", "denylistTarget"]),
         "admin attestation",
       );
+      let fp = null;
+      let expMs = null;
+      if (body.builderId && body.agentId && body.projectFingerprint) {
+        fp = normalizeHex(body.projectFingerprint, 32);
+        if (!fp) throw new ApiError(400, "invalid_request", "Invalid projectFingerprint.");
+        expMs = Date.parse(body.expiresAt);
+        if (!Number.isFinite(expMs)) throw new ApiError(400, "invalid_request", "Invalid expiresAt.");
+      }
       const state = await this._loadState();
       if (body.denylistTarget) {
         const key = String(body.denylistTarget).toLowerCase();
@@ -2777,10 +2841,6 @@ export class RewardsService {
         else state.denylist[key] = { at: new Date(this.now()).toISOString(), by: operatorId };
       }
       if (body.builderId && body.agentId && body.projectFingerprint) {
-        const fp = normalizeHex(body.projectFingerprint, 32);
-        if (!fp) throw new ApiError(400, "invalid_request", "Invalid projectFingerprint.");
-        const expMs = Date.parse(body.expiresAt);
-        if (!Number.isFinite(expMs)) throw new ApiError(400, "invalid_request", "Invalid expiresAt.");
         const key = `${body.builderId}:${body.agentId}:${fp}`;
         state.attestations[key] = {
           builderId: body.builderId,
