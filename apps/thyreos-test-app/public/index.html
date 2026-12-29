@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent BV Thyreos Testnet</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="top">
+      <p class="kicker">Testnet only. Tokens have no value.</p>
+      <h1>Agent BV stamp on Thyreos</h1>
+      <p class="lede">
+        Create a throwaway wallet, get free test tokens, and anchor a 32-byte stamp
+        commitment on the Thyreos testnet. Nothing here uses mainnet.
+      </p>
+    </header>
+
+    <ol class="progress" id="progress" aria-label="Progress">
+      <li data-step="1" class="current">1. Wallet</li>
+      <li data-step="2">2. Stamp</li>
+      <li data-step="3">3. Receipt</li>
+      <li data-step="4">4. Look up</li>
+    </ol>
+
+    <p id="status" class="status" role="status">Next: create a throwaway wallet.</p>
+    <p id="error" class="error" role="alert" hidden></p>
+
+    <main>
+      <section class="card next" id="step-1" aria-labelledby="step-1-title">
+        <h2 id="step-1-title">Step 1. Create a throwaway wallet</h2>
+        <p>
+          This page makes a new ML-DSA-87 key in browser memory only. The key is not
+          saved, downloaded, or sent to a server. Closing or refreshing the page
+          discards it.
+        </p>
+        <button type="button" id="create-wallet" class="primary">Create throwaway wallet</button>
+        <div id="wallet-box" hidden>
+          <label>Your testnet address</label>
+          <div class="copy-row">
+            <code id="wallet-address"></code>
+            <button type="button" class="copy" data-copy="wallet-address">Copy</button>
+          </div>
+          <button type="button" id="faucet" class="primary">Get free test tokens</button>
+          <p class="balance">Balance: <strong id="balance">not loaded</strong></p>
+        </div>
+      </section>
+
+      <section class="card" id="step-2" aria-labelledby="step-2-title">
+        <h2 id="step-2-title">Step 2. Anchor a stamp</h2>
+        <p>
+          On chain, Thyreos stores only a 32-byte <code>abv/stamp/v1</code> SHA3-256
+          commitment as a zero-amount anchor. The stamp preimage (Bot ID, fingerprint,
+          times, and attestor) stays off chain in this browser session.
+        </p>
+        <label for="bot-id">Bot ID</label>
+        <input id="bot-id" name="bot-id" maxlength="64" autocomplete="off" placeholder="example-bot" />
+
+        <label for="fingerprint">Fingerprint (64 hex characters)</label>
+        <div class="copy-row">
+          <input id="fingerprint" name="fingerprint" autocomplete="off" spellcheck="false" />
+          <button type="button" id="fill-sample">Fill sample</button>
+        </div>
+
+        <label for="source-chain">Source chain</label>
+        <select id="source-chain">
+          <option value="84532" selected>Base Sepolia (84532)</option>
+          <option value="1">Ethereum Mainnet (1), refused</option>
+          <option value="8453">Base Mainnet (8453), refused</option>
+        </select>
+        <p id="chain-note" class="hint">Base Sepolia is the allowed test source chain.</p>
+
+        <button type="button" id="anchor" class="primary" disabled>Anchor stamp on Thyreos</button>
+        <p id="anchor-progress" class="hint" hidden></p>
+      </section>
+
+      <section class="card" id="step-3" aria-labelledby="step-3-title">
+        <h2 id="step-3-title">Step 3. Receipt</h2>
+        <div id="receipt-empty" class="hint">A receipt appears here after a stamp is anchored.</div>
+        <div id="receipt" hidden>
+          <label>Transaction hash</label>
+          <div class="copy-row">
+            <code id="receipt-tx"></code>
+            <button type="button" class="copy" data-copy="receipt-tx">Copy</button>
+          </div>
+          <p>Block height: <strong id="receipt-height"></strong></p>
+          <p>Confirmations: <strong id="receipt-confirmations"></strong></p>
+          <p>Finality: <strong id="receipt-finality"></strong></p>
+          <label>On-chain 32-byte commitment</label>
+          <div class="copy-row">
+            <code id="receipt-commitment"></code>
+            <button type="button" class="copy" data-copy="receipt-commitment">Copy</button>
+          </div>
+          <p>
+            <a id="receipt-link" href="https://testnet.thyreos.dev" target="_blank" rel="noopener noreferrer">
+              Open transaction on the testnet API
+            </a>
+          </p>
+        </div>
+      </section>
+
+      <section class="card" id="step-4" aria-labelledby="step-4-title">
+        <h2 id="step-4-title">Step 4. Look up a past stamp</h2>
+        <p>
+          Session history stays in this browser. Secret keys are never stored. You can
+          also paste a transaction hash and the stamp preimage to recompute the commitment.
+        </p>
+        <h3>Stamps from this session</h3>
+        <ul id="session-list" class="session-list"></ul>
+
+        <label for="lookup-tx">Transaction hash</label>
+        <input id="lookup-tx" autocomplete="off" spellcheck="false" />
+
+        <label for="lookup-json">Stamp preimage JSON</label>
+        <textarea id="lookup-json" rows="6" spellcheck="false" placeholder='{"botId":"example-bot","fingerprint":"..."}'></textarea>
+
+        <label for="lookup-bot">Or Bot ID</label>
+        <input id="lookup-bot" autocomplete="off" />
+        <label for="lookup-fingerprint">And fingerprint</label>
+        <input id="lookup-fingerprint" autocomplete="off" spellcheck="false" />
+
+        <button type="button" id="lookup" class="primary">Look up stamp</button>
+        <p id="lookup-result" class="lookup-result" hidden></p>
+      </section>
+    </main>
+
+    <footer>
+      <p>Thyreos testnet only. No mainnet submit path. No private key leaves this page.</p>
+    </footer>
+    <script type="module" src="./app.bundle.js"></script>
+  </body>
+</html>

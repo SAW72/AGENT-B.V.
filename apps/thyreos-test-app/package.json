@@ -1,0 +1,23 @@
+{
+  "name": "thyreos-test-app",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Agent BV Thyreos testnet web app with a reusable shared browser client.",
+  "scripts": {
+    "build": "esbuild src/browserApp.mjs --bundle --outfile=public/app.bundle.js --format=esm --platform=browser --alias:@noble/hashes/sha3=./node_modules/@noble/hashes/sha3.js --alias:@noble/hashes/sha3.js=./node_modules/@noble/hashes/sha3.js",
+    "prestart": "npm run build",
+    "start": "node server.mjs",
+    "test": "node --import ./test/register-noble.mjs --test test/stamp_parity.test.mjs test/shared_client.test.mjs test/server.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.5.1",
+    "@noble/post-quantum": "0.8.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.12"
+  }
+}
