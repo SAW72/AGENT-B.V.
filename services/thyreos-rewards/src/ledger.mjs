@@ -442,6 +442,7 @@ export class RewardsService {
           batch.onChainDebited = false;
           continue;
         }
+        this._clearAdmissionBlocks(batch);
         if (txInfo.failed) {
           batch.status = "failed";
           batch.onChainDebited = false;
@@ -2449,17 +2450,23 @@ export class RewardsService {
             deferredByPace = true;
             break;
           }
+          const lower = this._lowestUnadmitted(state, this.signer.address);
+          if (lower && lower.nonce < batch.nonce) {
+            break;
+          }
           const refusal = this._rebroadcastRefusal(state, batch, nowMs);
           if (refusal) {
+            batch.submitRefused = true;
             this._auditRetryRefusalOnce(state, batch, refusal);
-            continue;
+            break;
           }
           const signedRetry = batch.signedTx;
           try {
             this._assertRebroadcastPinned(batch, signedRetry);
           } catch (err) {
+            batch.submitRefused = true;
             this._auditRetryRefusalOnce(state, batch, err?.code || "invalid_state");
-            continue;
+            break;
           }
           const outbound = {
             ...signedRetry,
@@ -2470,8 +2477,7 @@ export class RewardsService {
             this._noteSubmitAttempt(state, nowMs);
             submitsThisCycle += 1;
             await this.broadcaster.submitTransfer(outbound);
-            batch.submitRetryLater = false;
-            batch.retryRefusalLogged = null;
+            this._clearAdmissionBlocks(batch);
             summary.batchesBroadcast += 1;
             this._audit(state, "system", "payout_batch_retry_broadcast", {
               batchId: batch.batchId,
@@ -2511,11 +2517,11 @@ export class RewardsService {
           }
         }
 
-        const blockedByUncertain = Object.values(state.payoutBatches).some(
-          (b) => b.status === "paying" && (b.submitUncertain === true || b.submitRetryExhausted === true),
-        );
+        const blockedByUncertain = Boolean(this.signer && this._lowestUnadmitted(state, this.signer.address));
         if (blockedByUncertain) {
-          deferredByPace = false;
+          const blocker = this._lowestUnadmitted(state, this.signer.address);
+          const retryableBlocker = blocker.submitRetryLater === true && blocker.submitRefused !== true && blocker.submitRetryExhausted !== true && blocker.submitUncertain !== true;
+          if (!retryableBlocker) deferredByPace = false;
         } else if (byRecipient.size > 0) {
           let chainNonce;
           try {
@@ -2579,6 +2585,8 @@ export class RewardsService {
                 },
                 rewardIds: rewardList.map((r) => r.rewardId),
                 status: "paying",
+                admissionTracked: true,
+                submitAdmitted: false,
                 onChainDebited: false,
                 createdAtMs: nowMs,
                 createdAt: new Date(nowMs).toISOString(),
@@ -2597,6 +2605,7 @@ export class RewardsService {
                 this._noteSubmitAttempt(state, nowMs);
                 submitsThisCycle += 1;
                 await this.broadcaster.submitTransfer(signed);
+                this._clearAdmissionBlocks(batch);
                 availableHot -= totalAmt;
                 nextNonce += 1;
                 summary.batchesBroadcast += 1;
@@ -2629,6 +2638,7 @@ export class RewardsService {
                   deferredByPace = true;
                 } else {
                   batch.submitUncertain = true;
+                  stopSubmits = true;
                 }
                 this._audit(state, "system", "payout_batch_uncertain", {
                   batchId,
@@ -3025,6 +3035,30 @@ export class RewardsService {
 
 
 
+
+  _isUnadmittedPaying(batch) {
+    if (!batch || batch.status !== "paying") return false;
+    if (batch.submitAdmitted === true) return false;
+    if (batch.admissionTracked === true) return true;
+    return batch.submitRetryLater === true || batch.submitUncertain === true || batch.submitRetryExhausted === true || batch.submitRefused === true;
+  }
+
+  _lowestUnadmitted(state, signerAddress) {
+    const open = Object.values(state.payoutBatches)
+      .filter((b) => b.signerAddress === signerAddress && this._isUnadmittedPaying(b))
+      .sort((a, b) => a.nonce - b.nonce);
+    return open[0] || null;
+  }
+
+  _clearAdmissionBlocks(batch) {
+    batch.submitAdmitted = true;
+    batch.submitRetryLater = false;
+    batch.submitUncertain = false;
+    batch.submitRetryExhausted = false;
+    batch.submitRefused = false;
+    batch.retryRefusalLogged = null;
+  }
+
   _auditRetryRefusalOnce(state, batch, reason) {
     if (batch.retryRefusalLogged === reason) return;
     batch.retryRefusalLogged = reason;
@@ -3040,21 +3074,25 @@ export class RewardsService {
     if (state.paused || state.season?.status !== "open") return null;
     if (!this.broadcaster?.liveEnabled || flags.livePayoutDisabled || flags.poolRefreshFailed) return null;
     if (!flags.deferredByPace) return null;
-    const blocked = Object.values(state.payoutBatches).some(
-      (b) => b.status === "paying" && (b.submitUncertain === true || b.submitRetryExhausted === true),
+    const blocker = this.signer ? this._lowestUnadmitted(state, this.signer.address) : null;
+    const retryEligible = Boolean(
+      blocker &&
+      blocker.submitRetryLater === true &&
+      blocker.submitRefused !== true &&
+      blocker.submitUncertain !== true &&
+      blocker.submitRetryExhausted !== true &&
+      blocker.signedTx &&
+      !this._rebroadcastRefusal(state, blocker, nowMs)
     );
-    const retryEligible = Object.values(state.payoutBatches).some((b) => {
-      if (b.status !== "paying" || b.submitRetryLater !== true || !b.signedTx) return false;
-      if (this._rebroadcastRefusal(state, b, nowMs)) return false;
+    if (retryEligible) {
       try {
-        this._assertRebroadcastPinned(b, b.signedTx);
+        this._assertRebroadcastPinned(blocker, blocker.signedTx);
       } catch {
-        return false;
+        return null;
       }
-      return true;
-    });
+    }
     const approvedWaiting = Object.values(state.rewards).some((r) => r.status === "approved");
-    if (blocked && !retryEligible) return null;
+    if (blocker && !retryEligible) return null;
     if (!retryEligible && !approvedWaiting) return null;
     const gate = state.payoutSubmit || { lastSubmitAtMs: 0, backoffUntilMs: 0 };
     const pacedAt = gate.lastSubmitAtMs ? gate.lastSubmitAtMs + PAYOUT_SUBMIT_MIN_INTERVAL_MS : nowMs + PAYOUT_SUBMIT_MIN_INTERVAL_MS;
@@ -3077,9 +3115,10 @@ export class RewardsService {
 
   _noteSubmitThrottle(state, nowMs, err, retryCount = 0) {
     state.payoutSubmit = state.payoutSubmit || { lastSubmitAtMs: 0, backoffUntilMs: 0 };
-    const base = Number(err?.retryAfterMs) > 0 ? Number(err.retryAfterMs) : PAYOUT_SUBMIT_BACKOFF_MS;
+    const requested = Number(err?.retryAfterMs) > 0 ? Number(err.retryAfterMs) : PAYOUT_SUBMIT_BACKOFF_MS;
+    const base = Math.max(requested, PAYOUT_SUBMIT_BACKOFF_MS);
     const grown = base * (2 ** Math.max(0, retryCount));
-    const wait = Math.min(Math.max(grown, PAYOUT_SUBMIT_MIN_INTERVAL_MS), PAYOUT_SUBMIT_MAX_BACKOFF_MS);
+    const wait = Math.min(grown, PAYOUT_SUBMIT_MAX_BACKOFF_MS);
     state.payoutSubmit.backoffUntilMs = nowMs + wait;
   }
 
@@ -3422,7 +3461,7 @@ export class RewardsService {
       try {
         this._noteSubmitAttempt(state, gateNow);
         await this.broadcaster.submitTransfer(signed);
-        batch.submitRetryLater = false;
+        this._clearAdmissionBlocks(batch);
       } catch (err) {
         if (err?.retryLater) {
           batch.submitRetryLater = true;

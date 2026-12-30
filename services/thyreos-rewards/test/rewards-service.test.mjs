@@ -3332,3 +3332,106 @@ test("repeated throttles use growing backoff and stop after the retry cap", asyn
   assert.equal(tick.payoutFollowUpAtMs, null);
   assert.equal(h.broadcasts.length, 6);
 });
+
+test("refused or unadmitted lower nonce blocks later payouts and higher nonce retries", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const first = await approvedRoutine(h, "proj-order-a");
+  await approvedRoutine(h, "proj-order-b");
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 60_000 });
+  };
+  await h.service.tick();
+  let state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  const action = state.actions[first.reg.body.actionId];
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: { denylistTarget: action.builderId, denied: true },
+  });
+  h.advance(60_000);
+  let tick = await h.service.tick();
+  state = await h.service._loadState();
+  assert.equal(h.broadcasts.length, 1);
+  assert.equal(Object.values(state.payoutBatches).length, 1);
+  assert.equal(Object.values(state.rewards).filter((r) => r.status === "approved").length, 1);
+  assert.equal(tick.payoutFollowUpAtMs, null);
+  assert.equal(state.payoutBatches[batch.batchId].submitRefused, true);
+
+  h.advance(10_000);
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    return { ok: true, tx: signed.tx };
+  };
+  const rebroadcast = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "rebroadcast", reason: "retry same tx" },
+  });
+  assert.equal(rebroadcast.status, 409, JSON.stringify(rebroadcast.body));
+
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: { denylistTarget: action.builderId, denied: false },
+  });
+  h.advance(10_000);
+  const ok = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "rebroadcast", reason: "retry same tx" },
+  });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  state = await h.service._loadState();
+  assert.equal(state.payoutBatches[batch.batchId].submitAdmitted, true);
+  h.advance(10_000);
+  await h.service.tick();
+  assert.equal(h.broadcasts.length, 3);
+});
+
+test("uncertain first submit stops later payouts in the same loop", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  await approvedRoutine(h, "proj-first-uncertain-a");
+  await approvedRoutine(h, "proj-first-uncertain-b");
+  h.setFailNextBroadcastUncertain(true);
+  const tick = await h.service.tick();
+  assert.equal(h.broadcasts.length, 1);
+  assert.equal(tick.payoutFollowUpAtMs, null);
+  const state = await h.service._loadState();
+  assert.equal(Object.values(state.payoutBatches).length, 1);
+  assert.equal(Object.values(state.rewards).filter((r) => r.status === "approved").length, 1);
+});
+
+test("legacy paying batches without admission tracking do not block later payouts", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  await approvedRoutine(h, "proj-legacy-a");
+  h.setFailNextBroadcastUncertain(true);
+  await h.service.tick();
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  delete batch.admissionTracked;
+  delete batch.submitAdmitted;
+  delete batch.submitUncertain;
+  await h.service._saveState(state);
+  await approvedRoutine(h, "proj-legacy-b");
+  h.advance(10_000);
+  await h.service.tick();
+  assert.equal(h.broadcasts.length, 2);
+});
+
+test("short Retry-After still waits the 60-second backoff floor", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  await approvedRoutine(h, "proj-backoff-floor");
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 1_000 });
+  };
+  const start = h.now();
+  const tick = await h.service.tick();
+  assert.equal(tick.payoutFollowUpAtMs, start + 60_000);
+});
