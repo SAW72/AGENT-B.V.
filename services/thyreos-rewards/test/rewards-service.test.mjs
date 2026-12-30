@@ -14,7 +14,9 @@ import { signAdminRequest, signAppRequest } from "../src/auth.mjs";
 import {
   bytesToHex,
   canonicalJson,
+  computeTransferTxId,
   generateTestnetKeypair,
+  hexToBytes,
   randomHex,
   signMlDsa87,
 } from "../src/crypto.mjs";
@@ -78,16 +80,69 @@ function createMockChain() {
     async getTransaction(tx) {
       if (unavailable) throw new Error("chain down");
       const found = txs.get(tx);
-      if (!found) return { tx, included: false, includedExplicit: true, finality: "pending", confirmations: 0 };
-      return { tx, includedExplicit: typeof found.included === "boolean", ...found };
+      if (!found) return { tx, reportedTx: tx, included: false, includedExplicit: true, finality: "pending", confirmations: 0 };
+      return {
+        tx,
+        reportedTx: found.reportedTx ?? tx,
+        includedExplicit: typeof found.included === "boolean",
+        blockHeight: found.blockHeight ?? (found.included ? 100 : null),
+        height: found.height ?? 104,
+        ...found,
+      };
     },
     async getFinality(tx) {
       if (unavailable) throw new Error("chain down");
       const found = txs.get(tx);
-      if (!found || !found.included) return { tx, included: false, includedExplicit: true, confirmations: 0, label: "pending" };
-      return { tx, included: true, includedExplicit: true, confirmations: found.confirmations ?? 1, label: found.finality || "NODE-CLAIMED FINAL" };
+      if (!found || !found.included) {
+        return { tx, reportedTx: found?.reportedFinalityTx ?? tx, included: false, includedExplicit: true, confirmations: 0, height: 104, label: "pending" };
+      }
+      const confirmations = found.finalityConfirmations ?? found.confirmations ?? 4;
+      return {
+        tx,
+        reportedTx: found.reportedFinalityTx ?? tx,
+        included: found.finalityIncluded ?? true,
+        includedExplicit: true,
+        confirmations,
+        height: found.finalityHeight ?? (100 + confirmations),
+        label: found.finalityLabel ?? found.finality ?? "NODE-CLAIMED FINAL",
+        failed: found.finalityFailed === true,
+      };
     },
   };
+}
+
+
+function replacementPayload({ sender, to, nonce, chainId = PINNED_CHAIN_ID, amount = 1n }) {
+  const payload = new Uint8Array(120);
+  payload.set(hexToBytes(chainId), 0);
+  payload.set(hexToBytes(sender), 32);
+  payload.set(hexToBytes(to), 64);
+  let amt = BigInt(amount);
+  for (let i = 0; i < 16; i += 1) {
+    payload[96 + i] = Number(amt & 0xffn);
+    amt >>= 8n;
+  }
+  let n = BigInt(nonce);
+  for (let i = 0; i < 8; i += 1) {
+    payload[112 + i] = Number(n & 0xffn);
+    n >>= 8n;
+  }
+  const payloadHex = bytesToHex(payload);
+  return { payloadHex, tx: computeTransferTxId(payload) };
+}
+
+function putReplacement(h, batch, { to, sender = h.signer.address, nonce = batch.nonce, ...extra } = {}) {
+  const built = replacementPayload({ sender, to, nonce });
+  h.chain.putTx(built.tx, {
+    included: true,
+    failed: false,
+    payload: built.payloadHex,
+    finality: "NODE-CLAIMED FINAL",
+    confirmations: 4,
+    blockHeight: 100,
+    ...extra,
+  });
+  return built.tx;
 }
 
 function createHarness({ broadcasterMode = "mock" } = {}) {
@@ -1725,6 +1780,7 @@ test("stalled paying batches rebroadcast the same tx and release only after a di
   });
   assert.equal(releaseTooSoon.status, 409, JSON.stringify(releaseTooSoon.body));
 
+  h.advance(10_000);
   const rebroadcast = await h.callAdmin({
     method: "POST",
     path: `/v1/admin/batches/${batch.batchId}/recover`,
@@ -1736,10 +1792,20 @@ test("stalled paying batches rebroadcast the same tx and release only after a di
   assert.equal(h.broadcasts[1].signatureHex, h.broadcasts[0].signatureHex);
 
   h.chain.setNonce(h.signer.address, batch.nonce + 1);
-  const released = await h.callAdmin({
+  const absentOnly = await h.callAdmin({
     method: "POST",
     path: `/v1/admin/batches/${batch.batchId}/recover`,
     body: { mode: "release", reason: "nonce consumed by another tx" },
+  });
+  assert.equal(absentOnly.status, 409, JSON.stringify(absentOnly.body));
+
+  const otherRecipient = generateTestnetKeypair();
+  const otherSigner = createTestnetSigner({ publicKey: otherRecipient.publicKey, secretKey: otherRecipient.secretKey });
+  const replacementTx = putReplacement(h, batch, { to: otherSigner.address });
+  const released = await h.callAdmin({
+    method: "POST",
+    path: `/v1/admin/batches/${batch.batchId}/recover`,
+    body: { mode: "release", reason: "verified replacement", replacementTx },
   });
   assert.equal(released.status, 200, JSON.stringify(released.body));
   const after = await h.service._loadState();
@@ -2457,6 +2523,7 @@ test("failed rebroadcast keeps its saved audit entry", async () => {
   h.service.broadcaster.submitTransfer = async () => {
     throw Object.assign(new Error("rebroadcast failed"), { code: "broadcast_error" });
   };
+  h.advance(10_000);
   const res = await h.callAdmin({
     method: "POST",
     path: `/v1/admin/batches/${batch.batchId}/recover`,
@@ -2612,10 +2679,13 @@ test("releasing a stalled batch rebinds uniqueness indexes to the restored actio
   state.underlyingKeys[action.underlyingKey] = "act_stale";
   await h.service._saveState(state);
   h.chain.setNonce(h.signer.address, batch.nonce + 1);
+  const otherRecipient = generateTestnetKeypair();
+  const otherSigner = createTestnetSigner({ publicKey: otherRecipient.publicKey, secretKey: otherRecipient.secretKey });
+  const replacementTx = putReplacement(h, batch, { to: otherSigner.address });
   const released = await h.callAdmin({
     method: "POST",
     path: `/v1/admin/batches/${batch.batchId}/recover`,
-    body: { mode: "release", reason: "nonce consumed by another tx" },
+    body: { mode: "release", reason: "verified replacement", replacementTx },
   });
   assert.equal(released.status, 200, JSON.stringify(released.body));
   const after = await h.service._loadState();
@@ -2674,20 +2744,19 @@ test("restored repeat reward blocks the same underlying action with duplicate_ac
   assert.equal(c.body.error?.code || c.body.code, "duplicate_action");
 });
 
-test("TCP rebroadcast sends stored, legacy, and rebuilt stalled payouts unchanged", async () => {
-  const { createTcpLineBroadcaster } = await import("../src/broadcaster.mjs");
+test("HTTPS rebroadcast sends stored, legacy, and rebuilt stalled payouts unchanged", async () => {
+  const { createHttpsSubmitBroadcaster, PINNED_SUBMIT_URL } = await import("../src/broadcaster.mjs");
   for (const mode of ["stored", "legacy", "rebuilt"]) {
     const h = createHarness();
     await h.openFundedSeason("80000", "20000");
-    const routine = await approvedRoutine(h, "proj-tcp-" + mode);
+    const routine = await approvedRoutine(h, "proj-https-" + mode);
     h.setFailNextBroadcastUncertain(true);
     await h.service.tick();
     let state = await h.service._loadState();
     let batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
     assert.ok(batch);
     const originalTx = batch.tx;
-    assert.equal(batch.signedTx.networkId, PINNED_NETWORK_ID);
-    assert.equal(batch.signedTx.chainId, PINNED_CHAIN_ID);
+    const originalSig = batch.signedTx.signatureHex;
     if (mode === "legacy") {
       delete batch.signedTx.networkId;
       delete batch.signedTx.chainId;
@@ -2697,27 +2766,23 @@ test("TCP rebroadcast sends stored, legacy, and rebuilt stalled payouts unchange
     await h.service._saveState(state);
     h.service._state = null;
 
-    const commands = [];
-    const submits = [];
-    h.service.broadcaster = createTcpLineBroadcaster({
+    const posts = [];
+    h.service.broadcaster = createHttpsSubmitBroadcaster({
       signer: h.signer,
       liveEnabled: true,
-      timeoutMs: 2000,
-      connectTcp: () => createFakeRebroadcastSocket((line) => {
-        const parts = line.split(" ");
-        commands.push(parts[0]);
-        if (parts[0] === "CHAIN") return "CHAIN " + PINNED_CHAIN_ID;
-        if (parts[0] === "CHALLENGE") return "CHALLENGE " + "ab".repeat(32);
-        if (parts[0] === "AUTH") return "ADMIT sess1 tok1";
-        if (parts[0] === "SUBMIT") {
-          submits.push(parts.slice(1, 6));
-          return "OK " + originalTx;
+      fetchImpl: async (url, init = {}) => {
+        if (String(url).endsWith("/v1/height")) {
+          return new Response(JSON.stringify({ networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, height: 9 }), { status: 200 });
         }
-        return "ERR unknown";
-      }),
+        assert.equal(String(url), PINNED_SUBMIT_URL);
+        assert.equal(init.redirect, "manual");
+        posts.push(JSON.parse(init.body));
+        return new Response(JSON.stringify({ admitted: true, tx: originalTx }), { status: 200 });
+      },
     });
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      h.advance(10_000);
       const res = await h.callAdmin({
         method: "POST",
         path: "/v1/admin/batches/" + batch.batchId + "/recover",
@@ -2727,55 +2792,25 @@ test("TCP rebroadcast sends stored, legacy, and rebuilt stalled payouts unchange
       assert.equal(res.body.tx, originalTx);
       h.service._state = null;
     }
-    assert.deepEqual(commands, [
-      "CHAIN", "CHALLENGE", "AUTH", "SUBMIT",
-      "CHAIN", "CHALLENGE", "AUTH", "SUBMIT",
-    ]);
+    assert.equal(posts.length, 2);
     state = await h.service._loadState();
     batch = state.payoutBatches[batch.batchId];
     assert.equal(batch.signedTx.networkId, PINNED_NETWORK_ID);
     assert.equal(batch.signedTx.chainId, PINNED_CHAIN_ID);
-    assert.deepEqual(submits[0], [
-      h.broadcasts[0].to,
-      h.broadcasts[0].amount,
-      String(h.broadcasts[0].nonce),
-      batch.signedTx.signatureHex,
-      h.broadcasts[0].verifyingKeyHex,
-    ]);
-    if (mode !== "rebuilt") assert.equal(submits[0][3], h.broadcasts[0].signatureHex);
-    assert.deepEqual(submits[1], submits[0]);
+    assert.equal(posts[0].to, batch.signedTx.to);
+    assert.equal(posts[0].amount, String(batch.signedTx.amount));
+    assert.equal(posts[0].nonce, batch.signedTx.nonce);
+    assert.equal(posts[0].signature, batch.signedTx.signatureHex);
+    assert.equal(posts[0].verifyingKey, batch.signedTx.verifyingKeyHex);
+    if (mode !== "rebuilt") assert.equal(posts[0].signature, originalSig);
+    assert.deepEqual(posts[1], posts[0]);
     assert.equal(Object.keys(state.payoutBatches).length, 1);
     assert.equal(state.rewards[routine.rewardId].status, "paying");
   }
 });
 
-function createFakeRebroadcastSocket(handleCommand) {
-  const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
-  let controllerRef;
-  const readable = new ReadableStream({
-    start(controller) {
-      controllerRef = controller;
-    },
-  });
-  const writable = new WritableStream({
-    write(chunk) {
-      const reply = handleCommand(decoder.decode(chunk).trim());
-      controllerRef.enqueue(encoder.encode(reply + "\n"));
-    },
-  });
-  return {
-    opened: Promise.resolve(),
-    readable,
-    writable,
-    async close() {
-      controllerRef.close();
-    },
-  };
-}
-
 test("rebroadcast refuses stored payouts whose payload or transaction id do not match", async () => {
-  const { createTcpLineBroadcaster } = await import("../src/broadcaster.mjs");
+  const { createHttpsSubmitBroadcaster } = await import("../src/broadcaster.mjs");
   const { computeTransferTxId, hexToBytes } = await import("../src/crypto.mjs");
   const cases = [
     ["other chain", "wrong_network", (b) => {
@@ -2797,18 +2832,17 @@ test("rebroadcast refuses stored payouts whose payload or transaction id do not 
   ];
   const h = createHarness();
   await h.openFundedSeason("80000", "20000");
-  const routine = await approvedRoutine(h, "proj-tcp-refuse");
+  const routine = await approvedRoutine(h, "proj-https-refuse");
   h.setFailNextBroadcastUncertain(true);
   await h.service.tick();
   const initial = await h.service._loadState();
   const original = structuredClone(Object.values(initial.payoutBatches).find((b) => b.status === "paying"));
   let connections = 0;
-  h.service.broadcaster = createTcpLineBroadcaster({
-    signer: h.signer,
+  h.service.broadcaster = createHttpsSubmitBroadcaster({
     liveEnabled: true,
-    connectTcp: () => {
+    fetchImpl: async () => {
       connections += 1;
-      throw new Error("must not connect");
+      throw new Error("must not fetch");
     },
   });
   for (const [name, code, mutate] of cases) {
@@ -2819,6 +2853,7 @@ test("rebroadcast refuses stored payouts whose payload or transaction id do not 
     mutate(batch);
     state.payoutBatches[batch.batchId] = batch;
     await h.service._saveState(state);
+    h.advance(10_000);
     const res = await h.callAdmin({
       method: "POST",
       path: "/v1/admin/batches/" + batch.batchId + "/recover",
@@ -2831,4 +2866,572 @@ test("rebroadcast refuses stored payouts whose payload or transaction id do not 
     assert.equal(after.rewards[routine.rewardId].status, "paying", name);
   }
   assert.equal(connections, 0);
+});
+
+test("throttled payout stays paying and retries the same signed transfer later", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-throttle");
+  const original = h.service.broadcaster.submitTransfer.bind(h.service.broadcaster);
+  let mode = "429";
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    if (mode === "429") {
+      throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 60_000 });
+    }
+    if (mode === "cap") {
+      throw Object.assign(new Error("cap"), { code: "submit_capped", retryLater: true, retryAfterMs: 60_000 });
+    }
+    return { ok: true, tx: signed.tx };
+  };
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  let state = await h.service._loadState();
+  let batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  assert.ok(batch);
+  assert.equal(batch.submitRetryLater, true);
+  assert.equal(state.rewards[routine.rewardId].status, "paying");
+  const nonceAfter = state.signerNextNonce;
+  const sig = batch.signedTx.signatureHex;
+
+  mode = "ok";
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  state = await h.service._loadState();
+  assert.equal(state.payoutBatches[batch.batchId].status, "paying");
+  assert.equal(h.broadcasts.length, 1);
+
+  h.advance(60_000);
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  state = await h.service._loadState();
+  assert.equal(h.broadcasts.length, 2);
+  assert.equal(h.broadcasts[1].tx, h.broadcasts[0].tx);
+  assert.equal(h.broadcasts[1].signatureHex, sig);
+  assert.equal(h.broadcasts[1].nonce, h.broadcasts[0].nonce);
+  assert.equal(state.signerNextNonce, nonceAfter);
+  assert.equal(state.payoutBatches[batch.batchId].submitRetryLater, false);
+  h.service.broadcaster.submitTransfer = original;
+});
+
+test("release refuses a replacement that is not a confirmed different nonce consumer", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  await approvedRoutine(h, "proj-bad-replacement");
+  h.setFailNextBroadcastUncertain(true);
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  h.chain.setNonce(h.signer.address, batch.nonce + 1);
+
+  const same = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "release", reason: "same tx", replacementTx: batch.tx },
+  });
+  assert.equal(same.status, 409, JSON.stringify(same.body));
+
+  const other = "aa".repeat(32);
+  h.chain.putTx(other, {
+    included: false,
+    sender: h.signer.address,
+    nonce: batch.nonce,
+    finality: "pending",
+  });
+  const absent = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "release", reason: "absent replacement", replacementTx: other },
+  });
+  assert.equal(absent.status, 409, JSON.stringify(absent.body));
+
+  h.chain.putTx(other, {
+    included: true,
+    failed: false,
+    sender: "11".repeat(32),
+    nonce: batch.nonce,
+    finality: "NODE-CLAIMED FINAL",
+  });
+  const wrongSender = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "release", reason: "wrong sender", replacementTx: other },
+  });
+  assert.equal(wrongSender.status, 409, JSON.stringify(wrongSender.body));
+  const after = await h.service._loadState();
+  assert.equal(after.payoutBatches[batch.batchId].status, "paying");
+});
+
+test("automatic retry refuses a denylisted party and a stored network mismatch", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-auto-deny");
+  const original = h.service.broadcaster.submitTransfer.bind(h.service.broadcaster);
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 60_000 });
+  };
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  let state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  assert.equal(batch.submitRetryLater, true);
+  const action = state.actions[routine.reg.body.actionId];
+  const denied = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: { denylistTarget: action.builderId, denied: true },
+  });
+  assert.equal(denied.status, 200, JSON.stringify(denied.body));
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    return { ok: true, tx: signed.tx };
+  };
+  h.advance(60_000);
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  state = await h.service._loadState();
+  assert.equal(h.broadcasts.length, 1);
+  assert.equal(state.payoutBatches[batch.batchId].status, "paying");
+  assert.ok(state.auditLog.some((e) => e.action === "payout_batch_retry_refused"));
+
+  const h2 = createHarness();
+  await h2.openFundedSeason("80000", "20000");
+  await approvedRoutine(h2, "proj-auto-network");
+  h2.service.broadcaster.submitTransfer = async (signed) => {
+    h2.broadcasts.push(signed);
+    throw Object.assign(new Error("cap"), { code: "submit_capped", retryLater: true, retryAfterMs: 60_000 });
+  };
+  await h2.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  state = await h2.service._loadState();
+  const batch2 = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  batch2.signedTx.chainId = "44".repeat(32);
+  await h2.service._saveState(state);
+  h2.service.broadcaster.submitTransfer = async (signed) => {
+    h2.broadcasts.push(signed);
+    return { ok: true, tx: signed.tx };
+  };
+  h2.advance(60_000);
+  await h2.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  state = await h2.service._loadState();
+  assert.equal(h2.broadcasts.length, 1);
+  assert.equal(state.payoutBatches[batch2.batchId].signedTx.chainId, "44".repeat(32));
+  assert.equal(state.payoutBatches[batch2.batchId].status, "paying");
+  h.service.broadcaster.submitTransfer = original;
+});
+
+test("replacement proof is bound to payload, block agreement, inclusion, and recipient", async () => {
+  async function stalled() {
+    const h = createHarness();
+    await h.openFundedSeason("80000", "20000");
+    await approvedRoutine(h, "proj-proof-" + randomHex(4));
+    h.setFailNextBroadcastUncertain(true);
+    await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+    const state = await h.service._loadState();
+    const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+    return { h, batch };
+  }
+  const otherKeys = generateTestnetKeypair();
+  const other = createTestnetSigner({ publicKey: otherKeys.publicKey, secretKey: otherKeys.secretKey });
+
+  {
+    const { h, batch } = await stalled();
+    const replacementTx = "cd".repeat(32);
+    h.chain.putTx(replacementTx, {
+      included: true,
+      sender: h.signer.address,
+      nonce: batch.nonce,
+      finality: "NODE-CLAIMED FINAL",
+    });
+    const res = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "release", reason: "no payload", replacementTx },
+    });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+  }
+
+  {
+    const { h, batch } = await stalled();
+    const built = replacementPayload({ sender: h.signer.address, to: other.address, nonce: batch.nonce });
+    const wrongId = "ab".repeat(32);
+    h.chain.putTx(wrongId, {
+      included: true,
+      payload: built.payloadHex,
+      finality: "NODE-CLAIMED FINAL",
+      sender: h.signer.address,
+      nonce: batch.nonce,
+    });
+    const res = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "release", reason: "payload id mismatch", replacementTx: wrongId },
+    });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+  }
+
+  {
+    const { h, batch } = await stalled();
+    const replacementTx = putReplacement(h, batch, { to: batch.recipient });
+    const res = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "release", reason: "same recipient", replacementTx },
+    });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+  }
+
+  {
+    const { h, batch } = await stalled();
+    const replacementTx = putReplacement(h, batch, { to: other.address, finalityHeight: 200 });
+    const res = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "release", reason: "block mismatch", replacementTx },
+    });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+  }
+
+  {
+    const { h, batch } = await stalled();
+    h.chain.putTx(batch.tx, {
+      included: true,
+      failed: false,
+      finality: "pending",
+      confirmations: 1,
+    });
+    const replacementTx = putReplacement(h, batch, { to: other.address });
+    const res = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "release", reason: "original included", replacementTx },
+    });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+    const after = await h.service._loadState();
+    assert.equal(after.payoutBatches[batch.batchId].status, "paying");
+  }
+
+  {
+    const { h, batch } = await stalled();
+    const replacementTx = putReplacement(h, batch, { to: other.address });
+    const res = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "release", reason: "verified other recipient", replacementTx },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const after = await h.service._loadState();
+    assert.ok(after.auditLog.some((e) => e.action === "payout_batch_released" && e.details?.replacementTx === replacementTx));
+  }
+});
+
+test("failed on-chain payout stays unrepayable through appeal even with a replacement", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-failed-appeal");
+  h.setFailNextBroadcastUncertain(true);
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  h.chain.putTx(batch.tx, {
+    included: true,
+    sender: h.signer.address,
+    amount: batch.amount,
+    nonce: batch.nonce,
+    failed: true,
+    finality: "NODE-CLAIMED FINAL",
+    confirmations: 5,
+  });
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const held = await h.service._loadState();
+  assert.equal(held.rewards[routine.rewardId].status, "held");
+  const appeal = await h.callApp({
+    method: "POST",
+    path: "/v1/actions/" + routine.reg.body.actionId + "/appeal",
+    session: routine.session,
+    body: { rewardId: routine.rewardId, reason: "payout failed" },
+  });
+  assert.equal(appeal.status, 202, JSON.stringify(appeal.body));
+  const otherKeys = generateTestnetKeypair();
+  const other = createTestnetSigner({ publicKey: otherKeys.publicKey, secretKey: otherKeys.secretKey });
+  const replacementTx = putReplacement(h, batch, { to: other.address });
+  const uphold = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/reviews/" + routine.rewardId,
+    body: { decision: "uphold_appeal", replacementTx },
+  });
+  assert.equal(uphold.status, 409, JSON.stringify(uphold.body));
+});
+
+test("several recipients are paid by 10-second follow-up alarms within one regular cycle", async () => {
+  const { chooseNextAlarm } = await import("../worker.mjs");
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  await approvedRoutine(h, "proj-pace-a");
+  await approvedRoutine(h, "proj-pace-b");
+  await approvedRoutine(h, "proj-pace-c");
+  const start = h.now();
+  const regular = start + 10 * 60 * 1000;
+  let tick = await h.service.tick();
+  assert.equal(h.broadcasts.length, 1);
+  assert.equal(tick.payoutFollowUpAtMs, start + 10_000);
+  let schedule = chooseNextAlarm({ nowMs: start, regularAlarmAt: regular, followUpAtMs: tick.payoutFollowUpAtMs });
+  assert.equal(schedule.nextAlarmAt, start + 10_000);
+  assert.equal(schedule.regularAlarmAt, regular);
+
+  h.advance(10_000);
+  tick = await h.service.tick();
+  assert.equal(h.broadcasts.length, 2);
+  schedule = chooseNextAlarm({ nowMs: h.now(), regularAlarmAt: schedule.regularAlarmAt, followUpAtMs: tick.payoutFollowUpAtMs });
+  assert.equal(schedule.nextAlarmAt, start + 20_000);
+  assert.equal(schedule.regularAlarmAt, regular);
+
+  h.advance(10_000);
+  tick = await h.service.tick();
+  assert.equal(h.broadcasts.length, 3);
+  assert.equal(tick.payoutFollowUpAtMs, null);
+  schedule = chooseNextAlarm({ nowMs: h.now(), regularAlarmAt: schedule.regularAlarmAt, followUpAtMs: tick.payoutFollowUpAtMs });
+  assert.equal(schedule.nextAlarmAt, regular);
+  assert.ok(h.now() - start < 60_000);
+});
+
+test("follow-up alarms are not scheduled for paused, disabled, backoff-only, held, or refused payouts", async () => {
+  const paused = createHarness();
+  await paused.openFundedSeason("80000", "20000");
+  await approvedRoutine(paused, "proj-follow-paused");
+  await approvedRoutine(paused, "proj-follow-paused-2");
+  await paused.callAdmin({ method: "POST", path: "/v1/admin/pause", body: { paused: true, reason: "hold" } });
+  let tick = await paused.service.tick();
+  assert.equal(tick.payoutFollowUpAtMs, null);
+  assert.equal(paused.broadcasts.length, 0);
+
+  const disabled = createHarness({ broadcasterMode: "disabled" });
+  await disabled.openFundedSeason("80000", "20000");
+  await approvedRoutine(disabled, "proj-follow-disabled");
+  await approvedRoutine(disabled, "proj-follow-disabled-2");
+  tick = await disabled.service.tick();
+  assert.equal(tick.livePayoutDisabled, true);
+  assert.equal(tick.payoutFollowUpAtMs, null);
+
+  const refused = createHarness();
+  await refused.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(refused, "proj-follow-refused");
+  refused.service.broadcaster.submitTransfer = async (signed) => {
+    refused.broadcasts.push(signed);
+    throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 60_000 });
+  };
+  await refused.service.tick();
+  let state = await refused.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  const action = state.actions[routine.reg.body.actionId];
+  await refused.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: { denylistTarget: action.builderId, denied: true },
+  });
+  refused.advance(60_000);
+  tick = await refused.service.tick();
+  assert.equal(refused.broadcasts.length, 1);
+  assert.equal(tick.payoutFollowUpAtMs, null);
+  state = await refused.service._loadState();
+  assert.equal(state.payoutBatches[batch.batchId].status, "paying");
+
+  const held = createHarness();
+  await held.openFundedSeason("80000", "20000");
+  tick = await held.service.tick();
+  assert.equal(tick.payoutFollowUpAtMs, null);
+});
+
+test("refused automatic retry writes one audit entry per refusal state", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-refusal-once");
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 60_000 });
+  };
+  await h.service.tick();
+  const state = await h.service._loadState();
+  const action = state.actions[routine.reg.body.actionId];
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: { denylistTarget: action.builderId, denied: true },
+  });
+  h.advance(60_000);
+  await h.service.tick();
+  h.advance(10 * 60 * 1000);
+  await h.service.tick();
+  const after = await h.service._loadState();
+  const refusals = after.auditLog.filter((e) => e.action === "payout_batch_retry_refused");
+  assert.equal(refusals.length, 1);
+});
+
+test("uncertain retry after 429 stops automatic retry and holds later payouts", async () => {
+  for (const code of ["submit_uncertain", "submit_timeout"]) {
+    const h = createHarness();
+    await h.openFundedSeason("80000", "20000");
+    await approvedRoutine(h, "proj-uncertain-a-" + code);
+    await approvedRoutine(h, "proj-uncertain-b-" + code);
+    await approvedRoutine(h, "proj-uncertain-c-" + code);
+    let calls = 0;
+    h.service.broadcaster.submitTransfer = async (signed) => {
+      h.broadcasts.push(signed);
+      calls += 1;
+      if (calls === 1) {
+        throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 60_000 });
+      }
+      throw Object.assign(new Error("uncertain"), { code });
+    };
+    let tick = await h.service.tick();
+    assert.equal(h.broadcasts.length, 1);
+    h.advance(60_000);
+    tick = await h.service.tick();
+    assert.equal(h.broadcasts.length, 2);
+    assert.equal(tick.payoutFollowUpAtMs, null, code);
+    const state = await h.service._loadState();
+    const batch = Object.values(state.payoutBatches).find((b) => b.nonce === h.broadcasts[0].nonce);
+    assert.equal(batch.status, "paying");
+    assert.equal(batch.submitRetryLater, false);
+    assert.equal(batch.submitUncertain, true);
+    h.advance(10_000);
+    tick = await h.service.tick();
+    assert.equal(h.broadcasts.length, 2, code);
+    assert.equal(tick.payoutFollowUpAtMs, null, code);
+    const after = await h.service._loadState();
+    assert.equal(Object.values(after.rewards).filter((r) => r.status === "approved").length, 2, code);
+    assert.equal(Object.values(after.payoutBatches).length, 1, code);
+  }
+});
+
+test("repeated throttles use growing backoff and stop after the retry cap", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  await approvedRoutine(h, "proj-cap-a");
+  await approvedRoutine(h, "proj-cap-b");
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 60_000 });
+  };
+  const start = h.now();
+  let tick = await h.service.tick();
+  assert.equal(tick.payoutFollowUpAtMs, start + 60_000);
+  const waits = [];
+  for (let i = 0; i < 5; i += 1) {
+    h.advance(tick.payoutFollowUpAtMs - h.now());
+    const before = h.now();
+    tick = await h.service.tick();
+    waits.push(tick.payoutFollowUpAtMs == null ? null : tick.payoutFollowUpAtMs - before);
+  }
+  assert.deepEqual(waits, [120_000, 240_000, 480_000, 900_000, null]);
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  assert.equal(batch.submitRetryLater, false);
+  assert.equal(batch.submitRetryExhausted, true);
+  assert.equal(batch.status, "paying");
+  assert.equal(Object.values(state.rewards).filter((r) => r.status === "approved").length, 1);
+  const failures = state.auditLog.filter((e) => e.action === "payout_batch_retry_failed");
+  assert.equal(failures.length, 1);
+  h.advance(10 * 60 * 1000);
+  tick = await h.service.tick();
+  assert.equal(tick.payoutFollowUpAtMs, null);
+  assert.equal(h.broadcasts.length, 6);
+});
+
+test("refused or unadmitted lower nonce blocks later payouts and higher nonce retries", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const first = await approvedRoutine(h, "proj-order-a");
+  await approvedRoutine(h, "proj-order-b");
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 60_000 });
+  };
+  await h.service.tick();
+  let state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  const action = state.actions[first.reg.body.actionId];
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: { denylistTarget: action.builderId, denied: true },
+  });
+  h.advance(60_000);
+  let tick = await h.service.tick();
+  state = await h.service._loadState();
+  assert.equal(h.broadcasts.length, 1);
+  assert.equal(Object.values(state.payoutBatches).length, 1);
+  assert.equal(Object.values(state.rewards).filter((r) => r.status === "approved").length, 1);
+  assert.equal(tick.payoutFollowUpAtMs, null);
+  assert.equal(state.payoutBatches[batch.batchId].submitRefused, true);
+
+  h.advance(10_000);
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    return { ok: true, tx: signed.tx };
+  };
+  const rebroadcast = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "rebroadcast", reason: "retry same tx" },
+  });
+  assert.equal(rebroadcast.status, 409, JSON.stringify(rebroadcast.body));
+
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: { denylistTarget: action.builderId, denied: false },
+  });
+  h.advance(10_000);
+  const ok = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "rebroadcast", reason: "retry same tx" },
+  });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  state = await h.service._loadState();
+  assert.equal(state.payoutBatches[batch.batchId].submitAdmitted, true);
+  h.advance(10_000);
+  await h.service.tick();
+  assert.equal(h.broadcasts.length, 3);
+});
+
+test("uncertain first submit stops later payouts in the same loop", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  await approvedRoutine(h, "proj-first-uncertain-a");
+  await approvedRoutine(h, "proj-first-uncertain-b");
+  h.setFailNextBroadcastUncertain(true);
+  const tick = await h.service.tick();
+  assert.equal(h.broadcasts.length, 1);
+  assert.equal(tick.payoutFollowUpAtMs, null);
+  const state = await h.service._loadState();
+  assert.equal(Object.values(state.payoutBatches).length, 1);
+  assert.equal(Object.values(state.rewards).filter((r) => r.status === "approved").length, 1);
+});
+
+test("legacy paying batches without admission tracking do not block later payouts", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  await approvedRoutine(h, "proj-legacy-a");
+  h.setFailNextBroadcastUncertain(true);
+  await h.service.tick();
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  delete batch.admissionTracked;
+  delete batch.submitAdmitted;
+  delete batch.submitUncertain;
+  await h.service._saveState(state);
+  await approvedRoutine(h, "proj-legacy-b");
+  h.advance(10_000);
+  await h.service.tick();
+  assert.equal(h.broadcasts.length, 2);
+});
+
+test("short Retry-After still waits the 60-second backoff floor", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  await approvedRoutine(h, "proj-backoff-floor");
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 1_000 });
+  };
+  const start = h.now();
+  const tick = await h.service.tick();
+  assert.equal(tick.payoutFollowUpAtMs, start + 60_000);
 });

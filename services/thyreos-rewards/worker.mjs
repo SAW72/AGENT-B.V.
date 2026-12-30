@@ -1,11 +1,10 @@
 /**
  * Cloudflare Worker + Durable Object entrypoint for the Thyreos testnet rewards payout service.
  * Single-writer Durable Object serializes all ledger mutations, reservations, and nonce updates.
- * Testnet only. Live TCP payout broadcast stays off unless env.LIVE_PAYOUT_ENABLED === "true".
+ * Testnet only. Live HTTPS payout broadcast stays off unless env.LIVE_PAYOUT_ENABLED === "true".
  */
 
-import { connect } from "cloudflare:sockets";
-import { createTcpLineBroadcaster } from "./src/broadcaster.mjs";
+import { createHttpsSubmitBroadcaster } from "./src/broadcaster.mjs";
 import { createThyreosChainClient } from "./src/chainClient.mjs";
 import { BATCH_INTERVAL_MS, PINNED_CHAIN_ID, PINNED_NETWORK_ID } from "./src/constants.mjs";
 import { parseOperatorCredentials } from "./src/auth.mjs";
@@ -27,9 +26,8 @@ function buildServiceFromEnv(storage, env) {
       chainId: PINNED_CHAIN_ID,
     });
   }
-  const broadcaster = createTcpLineBroadcaster({
-    connectTcp: (address, options) => connect(address, options),
-    signer,
+  const broadcaster = createHttpsSubmitBroadcaster({
+    fetchImpl: globalThis.fetch.bind(globalThis),
     liveEnabled: env.LIVE_PAYOUT_ENABLED === "true",
   });
   const service = new RewardsService({
@@ -72,7 +70,9 @@ export class RewardsLedgerDO {
   async ensureAlarm() {
     const existing = await this.state.storage.getAlarm();
     if (existing == null) {
-      await this.state.storage.setAlarm(Date.now() + BATCH_INTERVAL_MS);
+      const regular = Date.now() + BATCH_INTERVAL_MS;
+      await this.state.storage.put("regularAlarmAt", regular);
+      await this.state.storage.setAlarm(regular);
     }
   }
 
@@ -82,10 +82,19 @@ export class RewardsLedgerDO {
   }
 
   async alarm() {
+    const now = Date.now();
+    let summary = null;
     try {
-      await this.service.tick();
+      summary = await this.service.tick();
     } finally {
-      await this.state.storage.setAlarm(Date.now() + BATCH_INTERVAL_MS);
+      const storedRegular = await this.state.storage.get("regularAlarmAt");
+      const scheduled = chooseNextAlarm({
+        nowMs: now,
+        regularAlarmAt: typeof storedRegular === "number" ? storedRegular : null,
+        followUpAtMs: summary?.payoutFollowUpAtMs ?? null,
+      });
+      await this.state.storage.put("regularAlarmAt", scheduled.regularAlarmAt);
+      await this.state.storage.setAlarm(scheduled.nextAlarmAt);
     }
   }
 }
@@ -97,3 +106,19 @@ export default {
     return stub.fetch(request);
   },
 };
+
+export function chooseNextAlarm({ nowMs, regularAlarmAt, followUpAtMs }) {
+  let regular = regularAlarmAt;
+  if (regular == null || nowMs >= regular) {
+    regular = nowMs + BATCH_INTERVAL_MS;
+  }
+  let next = regular;
+  if (
+    typeof followUpAtMs === "number" &&
+    followUpAtMs > nowMs &&
+    followUpAtMs < regular
+  ) {
+    next = followUpAtMs;
+  }
+  return { nextAlarmAt: next, regularAlarmAt: regular };
+}

@@ -41,34 +41,70 @@ export function createThyreosChainClient({
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let response;
     try {
-      response = await fetchImpl(`${normalizedBase}${path}`, {
+      response = await fetchImpl(normalizedBase + path, {
         method: "GET",
         headers: { accept: "application/json" },
+        redirect: "manual",
         signal: controller.signal,
       });
+      if (response.status >= 300 && response.status < 400) {
+        throw new ChainClientError("chain_unavailable", "Thyreos testnet read returned a redirect.", {
+          status: response.status,
+        });
+      }
+      const text = await readBodyLimited(response, 64 * 1024);
+      let body;
+      try {
+        body = text ? JSON.parse(text) : {};
+      } catch {
+        throw new ChainClientError("chain_unavailable", "Thyreos testnet returned non-JSON.", {
+          status: response.status,
+        });
+      }
+      if (!response.ok) {
+        throw new ChainClientError("chain_unavailable", "Thyreos testnet HTTP " + response.status + ".", {
+          status: response.status,
+        });
+      }
+      return body;
     } catch (err) {
+      if (err instanceof ChainClientError) throw err;
       throw new ChainClientError("chain_unavailable", "Thyreos testnet read failed or timed out.", {
         cause: err?.name || "fetch_error",
       });
     } finally {
       clearTimeout(timer);
     }
+  }
 
-    const text = await response.text();
-    let body;
-    try {
-      body = text ? JSON.parse(text) : {};
-    } catch {
-      throw new ChainClientError("chain_unavailable", "Thyreos testnet returned non-JSON.", {
-        status: response.status,
-      });
+  async function readBodyLimited(response, maxBytes) {
+    if (!response.body || typeof response.body.getReader !== "function") {
+      const text = await response.text();
+      if (new TextEncoder().encode(text).length > maxBytes) {
+        throw new ChainClientError("chain_unavailable", "Thyreos testnet response body is too large.");
+      }
+      return text;
     }
-    if (!response.ok) {
-      throw new ChainClientError("chain_unavailable", `Thyreos testnet HTTP ${response.status}.`, {
-        status: response.status,
-      });
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        throw new ChainClientError("chain_unavailable", "Thyreos testnet response body is too large.");
+      }
+      chunks.push(value);
     }
-    return body;
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(merged);
   }
 
   async function getHeight() {
@@ -125,16 +161,19 @@ export function createThyreosChainClient({
     }
     return {
       tx,
+      reportedTx: typeof body.tx === "string" ? body.tx : null,
       included: body.included === true,
       includedExplicit: typeof body.included === "boolean",
       sender: body.sender ? normalizeHex(body.sender, 32) : null,
       to: body.to ? normalizeHex(body.to, 32) : null,
       amount: body.amount !== undefined && body.amount !== null ? String(body.amount) : null,
       nonce: body.nonce !== undefined ? Number(body.nonce) : null,
-      blockHeight: body.blockHeight !== undefined ? Number(body.blockHeight) : null,
+      blockHeight: body.blockHeight !== undefined && body.blockHeight !== null ? Number(body.blockHeight) : null,
+      height: body.height !== undefined && body.height !== null ? Number(body.height) : null,
       confirmations: body.confirmations !== undefined ? Number(body.confirmations) : 0,
       finality: String(body.finality || body.label || ""),
       commitment,
+      payload: typeof body.payload === "string" ? body.payload : null,
       failed: body.status === "failed" || body.reverted === true,
     };
   }
@@ -146,11 +185,14 @@ export function createThyreosChainClient({
     const body = await getJson(`/v1/finality/${tx}`);
     return {
       tx,
+      reportedTx: typeof body.tx === "string" ? body.tx : null,
       included: body.included === true,
       includedExplicit: typeof body.included === "boolean",
       confirmations: Number(body.confirmations ?? 0),
-      height: Number(body.height ?? 0),
+      height: body.height !== undefined && body.height !== null ? Number(body.height) : null,
+      blockHeight: body.blockHeight !== undefined && body.blockHeight !== null ? Number(body.blockHeight) : null,
       label: String(body.label || body.finality || ""),
+      failed: body.status === "failed" || body.reverted === true,
     };
   }
 

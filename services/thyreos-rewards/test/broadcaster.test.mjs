@@ -1,200 +1,195 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import {
-  HANDSHAKE_CONTEXT,
-  PINNED_CHAIN_ID,
-  PINNED_TCP_HOST,
-  PINNED_TCP_PORT,
-  TRANSFER_CONTEXT,
-} from "../src/constants.mjs";
-import { createTcpLineBroadcaster } from "../src/broadcaster.mjs";
-import {
-  generateTestnetKeypair,
-  hexToBytes,
-  randomHex,
-  verifyMlDsa87,
-} from "../src/crypto.mjs";
-import {
-  buildHandshakeMessage,
-  buildTransferPayload,
-  createTestnetSigner,
-} from "../src/signer.mjs";
+import { PINNED_CHAIN_ID, PINNED_NETWORK_ID } from "../src/constants.mjs";
+import { createHttpsSubmitBroadcaster, PINNED_SUBMIT_URL } from "../src/broadcaster.mjs";
+import { generateTestnetKeypair } from "../src/crypto.mjs";
+import { createTestnetSigner } from "../src/signer.mjs";
 
-function createFakeSocket(handleCommand) {
-  const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
-  let controllerRef;
-  let closed = false;
-  let lineBuf = "";
-
-  const readable = new ReadableStream({
-    start(controller) {
-      controllerRef = controller;
-    },
+function signedTransfer() {
+  const keys = generateTestnetKeypair();
+  const signer = createTestnetSigner({ publicKey: keys.publicKey, secretKey: keys.secretKey });
+  const to = generateTestnetKeypair();
+  const recipient = createTestnetSigner({ publicKey: to.publicKey, secretKey: to.secretKey });
+  return signer.signTransfer({
+    to: recipient.address,
+    amount: 7n,
+    nonce: 4,
+    networkId: PINNED_NETWORK_ID,
+    chainId: PINNED_CHAIN_ID,
   });
-
-  const writable = new WritableStream({
-    async write(chunk) {
-      lineBuf += decoder.decode(chunk, { stream: true });
-      for (;;) {
-        const idx = lineBuf.indexOf("\n");
-        if (idx < 0) break;
-        const cmd = lineBuf.slice(0, idx).replace(/\r$/, "");
-        lineBuf = lineBuf.slice(idx + 1);
-        const reply = await handleCommand(cmd);
-        if (reply !== null && reply !== undefined) {
-          controllerRef.enqueue(encoder.encode(reply + "\n"));
-        }
-      }
-    },
-  });
-
-  return {
-    opened: Promise.resolve(),
-    readable,
-    writable,
-    get closed() {
-      return closed;
-    },
-    async close() {
-      closed = true;
-      try {
-        controllerRef.close();
-      } catch {}
-    },
-  };
 }
 
-test("createTcpLineBroadcaster is disabled by default and opens no socket", async () => {
-  const kp = generateTestnetKeypair();
-  const dest = generateTestnetKeypair();
-  const signer = createTestnetSigner({ publicKey: kp.publicKey, secretKey: kp.secretKey });
-  let connectCalls = 0;
-  const b = createTcpLineBroadcaster({
-    connectTcp: () => {
-      connectCalls += 1;
-      throw new Error("should not connect");
-    },
-    signer,
+function jsonResponse(status, body, headers = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+function gateway({ height, submit }) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url: String(url), method: init.method || "GET", redirect: init.redirect, body: init.body });
+    if (String(url).endsWith("/v1/height")) {
+      return height || jsonResponse(200, { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, height: 10 });
+    }
+    if (String(url) === PINNED_SUBMIT_URL) return submit(init);
+    throw new Error("unexpected url " + url);
+  };
+  return { calls, fetchImpl };
+}
+
+test("HTTPS broadcaster is disabled by default and sends nothing", async () => {
+  const signed = signedTransfer();
+  let calls = 0;
+  const b = createHttpsSubmitBroadcaster({
     liveEnabled: false,
-  });
-  assert.equal(b.liveEnabled, false);
-  const signed = signer.signTransfer({ to: dest.address, amount: 100n, nonce: 0 });
-  await assert.rejects(() => b.submitTransfer(signed), (err) => err.code === "live_payout_disabled");
-  assert.equal(connectCalls, 0);
-});
-
-test("createTcpLineBroadcaster runs CHAIN -> CHALLENGE -> AUTH -> SUBMIT on one TCP session and verifies signatures", async () => {
-  const kp = generateTestnetKeypair();
-  const dest = generateTestnetKeypair();
-  const signer = createTestnetSigner({ publicKey: kp.publicKey, secretKey: kp.secretKey });
-  const signed = signer.signTransfer({ to: dest.address, amount: 2500n, nonce: 4 });
-
-  const challengeNonce = randomHex(32);
-  const seenCommands = [];
-  let sock;
-  let connectedTarget = null;
-
-  const b = createTcpLineBroadcaster({
-    signer,
-    liveEnabled: true,
-    timeoutMs: 2000,
-    connectTcp(addr) {
-      connectedTarget = addr;
-      sock = createFakeSocket((line) => {
-        const parts = line.split(" ");
-        seenCommands.push(parts[0]);
-        if (parts[0] === "CHAIN") return `CHAIN ${PINNED_CHAIN_ID}`;
-        if (parts[0] === "CHALLENGE") return `CHALLENGE ${challengeNonce}`;
-        if (parts[0] === "AUTH") {
-          const [, vkHex, sigHex, chal] = parts;
-          assert.equal(chal, challengeNonce);
-          const hsMsg = buildHandshakeMessage({ chainId: PINNED_CHAIN_ID, challengeNonce: chal });
-          assert.equal(verifyMlDsa87(vkHex, hsMsg, sigHex, HANDSHAKE_CONTEXT), true);
-          return "ADMIT sess42 tok99";
-        }
-        if (parts[0] === "SUBMIT") {
-          const [, toHex, amount, nonce, sigHex, vkHex, sessId, tok] = parts;
-          assert.equal(toHex, dest.address);
-          assert.equal(amount, "2500");
-          assert.equal(nonce, "4");
-          assert.equal(sessId, "sess42");
-          assert.equal(tok, "tok99");
-          const payload = buildTransferPayload({
-            chainId: PINNED_CHAIN_ID,
-            sender: signer.address,
-            to: toHex,
-            amount: BigInt(amount),
-            nonce: BigInt(nonce),
-          });
-          assert.equal(verifyMlDsa87(vkHex, payload, sigHex, TRANSFER_CONTEXT), true);
-          return `OK ${signed.tx}`;
-        }
-        return "ERR unknown";
-      });
-      return sock;
+    fetchImpl: async () => {
+      calls += 1;
+      throw new Error("must not fetch");
     },
   });
-
-  const res = await b.submitTransfer(signed);
-  assert.deepEqual(res, { ok: true, tx: signed.tx });
-  assert.deepEqual(connectedTarget, { hostname: PINNED_TCP_HOST, port: PINNED_TCP_PORT });
-  assert.deepEqual(seenCommands, ["CHAIN", "CHALLENGE", "AUTH", "SUBMIT"]);
-  assert.equal(sock.closed, true);
+  await assert.rejects(() => b.submitTransfer(signed), (err) => err.code === "live_payout_disabled");
+  assert.equal(calls, 0);
 });
 
-test("createTcpLineBroadcaster fails closed on chain mismatch, AUTH reject, SUBMIT reject, tx mismatch, and timeout", async () => {
-  const kp = generateTestnetKeypair();
-  const dest = generateTestnetKeypair();
-  const signer = createTestnetSigner({ publicKey: kp.publicKey, secretKey: kp.secretKey });
-  const signed = signer.signTransfer({ to: dest.address, amount: 50n, nonce: 1 });
-  const chal = randomHex(32);
-
-  // 1. Chain mismatch
-  const bChain = createTcpLineBroadcaster({
-    signer,
-    liveEnabled: true,
-    timeoutMs: 500,
-    connectTcp: () => createFakeSocket(() => `CHAIN ${"00".repeat(32)}`),
+test("HTTPS broadcaster posts the stored transfer fields and accepts admitted true with the matching tx", async () => {
+  const signed = signedTransfer();
+  const g = gateway({
+    submit: () => jsonResponse(200, { admitted: true, label: "probabilistic pending", tx: signed.tx }),
   });
-  await assert.rejects(() => bChain.submitTransfer(signed), (err) => err.code === "wrong_network");
+  const b = createHttpsSubmitBroadcaster({ fetchImpl: g.fetchImpl, liveEnabled: true });
+  const result = await b.submitTransfer(signed);
+  assert.equal(result.tx, signed.tx);
+  const post = g.calls.find((c) => c.method === "POST");
+  assert.equal(post.url, PINNED_SUBMIT_URL);
+  assert.equal(post.redirect, "manual");
+  const body = JSON.parse(post.body);
+  assert.deepEqual(Object.keys(body).sort(), ["amount", "nonce", "signature", "to", "verifyingKey"]);
+  assert.equal(body.to, signed.to);
+  assert.equal(body.amount, String(signed.amount));
+  assert.equal(typeof body.amount, "string");
+  assert.equal(body.nonce, signed.nonce);
+  assert.equal(typeof body.nonce, "number");
+  assert.equal(body.signature, signed.signatureHex);
+  assert.equal(body.signature.length, 9254);
+  assert.equal(body.verifyingKey, signed.verifyingKeyHex);
+  assert.equal(body.verifyingKey.length, 5184);
+  assert.equal(signed.payloadHex.length, 240);
+});
 
-  // 2. AUTH rejected
-  const bAuth = createTcpLineBroadcaster({
-    signer,
+test("HTTPS broadcaster keeps unclear, redirected, mismatched, and throttled results unadmitted", async () => {
+  const signed = signedTransfer();
+  const cases = [
+    ["redirect", () => new Response("", { status: 302, headers: { location: "https://example.invalid/" } }), "redirect_refused"],
+    ["429", () => jsonResponse(429, { error: "slow down" }, { "retry-after": "30" }), "rate_limited"],
+    ["cap", () => jsonResponse(200, { admitted: false, reason: "cap" }), "submit_capped"],
+    ["admitted false", () => jsonResponse(200, { admitted: false, reason: "rejected" }), "submit_uncertain"],
+    ["missing admitted", () => jsonResponse(200, { tx: signed.tx }), "submit_uncertain"],
+    ["non 2xx", () => jsonResponse(500, { message: "nope" }), "submit_uncertain"],
+    ["wrong tx", () => jsonResponse(200, { admitted: true, tx: "ab".repeat(32) }), "tx_mismatch"],
+  ];
+  for (const [name, submit, code] of cases) {
+    const g = gateway({ submit });
+    const b = createHttpsSubmitBroadcaster({ fetchImpl: g.fetchImpl, liveEnabled: true });
+    await assert.rejects(() => b.submitTransfer(signed), (err) => err.code === code, name);
+  }
+
+  const wrongHeight = gateway({
+    height: jsonResponse(200, { networkId: 1, chainId: PINNED_CHAIN_ID, height: 1 }),
+    submit: () => {
+      throw new Error("must not submit");
+    },
+  });
+  const b = createHttpsSubmitBroadcaster({ fetchImpl: wrongHeight.fetchImpl, liveEnabled: true });
+  await assert.rejects(() => b.submitTransfer(signed), (err) => err.code === "wrong_network");
+  assert.equal(wrongHeight.calls.some((c) => c.method === "POST"), false);
+
+  assert.throws(
+    () => createHttpsSubmitBroadcaster({ submitUrl: "https://example.invalid/v1/submit", liveEnabled: true }),
+    (err) => err.code === "wrong_network",
+  );
+});
+
+test("HTTPS broadcaster treats a timeout as unadmitted", async () => {
+  const signed = signedTransfer();
+  const b = createHttpsSubmitBroadcaster({
     liveEnabled: true,
-    timeoutMs: 500,
-    connectTcp: () =>
-      createFakeSocket((line) => {
-        if (line === "CHAIN") return `CHAIN ${PINNED_CHAIN_ID}`;
-        if (line === "CHALLENGE") return `CHALLENGE ${chal}`;
-        return "REJECT replay";
+    timeoutMs: 20,
+    fetchImpl: async (_url, init) =>
+      new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => {
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
       }),
   });
-  await assert.rejects(() => bAuth.submitTransfer(signed), (err) => err.code === "auth_rejected");
+  await assert.rejects(() => b.submitTransfer(signed), (err) => err.code === "submit_timeout");
+});
 
-  // 3. SUBMIT tx_mismatch
-  const bMismatch = createTcpLineBroadcaster({
-    signer,
+test("HTTPS broadcaster times out a stalled body and refuses an oversized body", async () => {
+  const signed = signedTransfer();
+  const stalled = createHttpsSubmitBroadcaster({
     liveEnabled: true,
-    timeoutMs: 500,
-    connectTcp: () =>
-      createFakeSocket((line) => {
-        if (line === "CHAIN") return `CHAIN ${PINNED_CHAIN_ID}`;
-        if (line === "CHALLENGE") return `CHALLENGE ${chal}`;
-        if (line.startsWith("AUTH ")) return "ADMIT s1 t1";
-        return `OK ${"ff".repeat(32)}`;
-      }),
+    timeoutMs: 30,
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/v1/height")) {
+        return jsonResponse(200, { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, height: 1 });
+      }
+      const stream = new ReadableStream({
+        start(controller) {
+          init.signal.addEventListener("abort", () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            controller.error(err);
+          });
+        },
+      });
+      return new Response(stream, { status: 200 });
+    },
   });
-  await assert.rejects(() => bMismatch.submitTransfer(signed), (err) => err.code === "tx_mismatch");
+  const started = Date.now();
+  await assert.rejects(() => stalled.submitTransfer(signed), (err) => err.code === "submit_timeout");
+  assert.ok(Date.now() - started < 2000);
 
-  // 4. Timeout
-  const bTimeout = createTcpLineBroadcaster({
-    signer,
+  const huge = createHttpsSubmitBroadcaster({
     liveEnabled: true,
-    timeoutMs: 40,
-    connectTcp: () => createFakeSocket(() => null),
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/v1/height")) {
+        return jsonResponse(200, { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, height: 1 });
+      }
+      return new Response("x".repeat(70 * 1024), { status: 200 });
+    },
   });
-  await assert.rejects(() => bTimeout.submitTransfer(signed), (err) => err.code === "tcp_timeout");
+  await assert.rejects(() => huge.submitTransfer(signed), (err) => err.code === "submit_uncertain");
+});
+
+test("HTTPS height check and chain reads disable redirects", async () => {
+  const signed = signedTransfer();
+  let heightRedirect;
+  const b = createHttpsSubmitBroadcaster({
+    liveEnabled: true,
+    fetchImpl: async (url, init = {}) => {
+      if (String(url).endsWith("/v1/height")) {
+        heightRedirect = init.redirect;
+        return new Response("", { status: 302, headers: { location: "https://example.invalid/" } });
+      }
+      throw new Error("must not submit");
+    },
+  });
+  await assert.rejects(() => b.submitTransfer(signed), (err) => err.code === "wrong_network");
+  assert.equal(heightRedirect, "manual");
+
+  const { createThyreosChainClient } = await import("../src/chainClient.mjs");
+  let seen;
+  const client = createThyreosChainClient({
+    fetchImpl: async (_url, init = {}) => {
+      seen = init.redirect;
+      return new Response("", { status: 302, headers: { location: "https://example.invalid/" } });
+    },
+  });
+  await assert.rejects(() => client.getHeight());
+  assert.equal(seen, "manual");
 });
