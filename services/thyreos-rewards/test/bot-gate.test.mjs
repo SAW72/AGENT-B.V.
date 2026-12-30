@@ -8,7 +8,7 @@ import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import { signAdminRequest, signAppRequest } from "../src/auth.mjs";
 import { createRewardsHttpHandler } from "../src/http.mjs";
 import { RewardsService } from "../src/ledger.mjs";
-import { MemoryStorage } from "../src/storage.mjs";
+import { DurableObjectStorageAdapter, MemoryStorage } from "../src/storage.mjs";
 import { createTestnetSigner } from "../src/signer.mjs";
 import { PINNED_CHAIN_ID, PINNED_NETWORK_ID, REWARDS_SIGN_CONTEXT } from "../src/constants.mjs";
 import {
@@ -32,6 +32,8 @@ import {
   decodeAttestorKeyFromBase64,
   decodeAttestorKeyValue,
   parseBotGateMode,
+  pruneExpiredBotReplayRecords,
+  REPLAY_PRUNE_LIMIT,
 } from "../src/botGateAdapter.mjs";
 
 import { createSnapshotStampStore } from "../../../bot_registration/src/stampStore.mjs";
@@ -1317,4 +1319,340 @@ test("replay record outlasts the final valid second of a future-dated proof", as
     proofNonce: proof.botProof.nonce,
   });
   assert.equal(reused.ok, true, JSON.stringify(reused));
+});
+
+async function createHeldBotRewardFixture() {
+  const attestor = generateWallet();
+  const bot = generateWallet();
+  const validStore = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-return", botWallet: bot, attestor, store: validStore, ttlSeconds: 7 * 86400 });
+  const rec = await validStore.loadStampByBotAddress(bot.address);
+  const revokedStore = createSnapshotStampStore({
+    version: 1,
+    records: { [rec.record.fingerprintHash]: rec.record },
+    denylist: [rec.record.fingerprintHash],
+  });
+  let mode = "valid";
+  const current = () => {
+    if (mode === "unavailable") throw new Error("stamp store unavailable");
+    return mode === "revoked" ? revokedStore : validStore;
+  };
+  const dynamicStore = {
+    loadStamp: (fp) => current().loadStamp(fp),
+    loadStampByBotId: (id) => current().loadStampByBotId(id),
+    loadStampByBotAddress: (addr) => current().loadStampByBotAddress(addr),
+    listRecords: () => current().listRecords(),
+    loadDenylist: () => current().loadDenylist(),
+  };
+  const roster = createSnapshotRosterStore({
+    version: 1,
+    bots: [{ botId: "synth-return", address: bot.address }],
+  });
+  const replayStore = createLedgerReplayStore(new MemoryStorage(), { now: () => NOW_MS });
+  const makeGate = (gateMode) =>
+    createRewardsBotGate({
+      mode: gateMode,
+      stampStore: dynamicStore,
+      rosterStore: roster,
+      replayStore,
+      attestorVkB64: toBase64(attestor.publicKey),
+    });
+  const gate = makeGate("enforce");
+  const h = createGateHarness({ botGate: gate });
+  await h.openSeason();
+  const builder = await h.provisionBuilder(bot);
+  const session = await h.startSession(bot, { proofWallet: bot });
+  const act = await h.submitConfirmedAction({ wallet: bot, session, projectId: "proj-return", proofWallet: bot });
+  const rewardId = act.submission.rewards[0].rewardId;
+  mode = "revoked";
+  const tick = await h.callAdmin({ path: "/v1/admin/tick", body: {} });
+  assert.equal(tick.status, 200, JSON.stringify(tick.body));
+  const state = await h.service._loadState();
+  assert.equal(state.rewards[rewardId].status, "held");
+  assert.equal(state.rewards[rewardId].reason, "bot_gate_failed");
+
+  return {
+    h, bot, builder, act, rewardId, gate, makeGate,
+    setMode(next) { mode = next; },
+    restore(body = { decision: "return_to_review", reason: "bot registration restored" }) {
+      return h.callAdmin({ path: "/v1/admin/reviews/" + rewardId, body });
+    },
+  };
+}
+
+test("operator returns a bot_gate_failed reward to review once and normal checks still apply", async () => {
+  const f = await createHeldBotRewardFixture();
+  const { h, rewardId, act } = f;
+  f.setMode("valid");
+
+  let state = await h.service._loadState();
+  state.idempotency["synth-preserved"] = {
+    method: "POST", path: "/v1/actions", contentHash: "synthetic", status: 201, body: {},
+    createdAt: new Date(h.now()).toISOString(),
+  };
+  await h.service._saveState(state);
+  const before = structuredClone({
+    reward: state.rewards[rewardId],
+    underlyingKeys: state.underlyingKeys,
+    txToAction: state.txToAction,
+    idempotency: state.idempotency,
+  });
+  const reservedBefore = h.service._poolMetrics(state).totalOutstandingRewards;
+
+  const unqualified = await h.callAdmin({
+    path: "/v1/admin/reviews/" + rewardId,
+    body: { decision: "approve" },
+  });
+  assert.equal(unqualified.status, 409);
+
+  await assert.rejects(
+    h.service.adminReviewDecision({
+      operatorId: f.builder.builderId,
+      rewardId,
+      body: { decision: "return_to_review" },
+    }),
+    (err) => err.status === 403,
+  );
+  const unauth = await h.callApp({
+    path: "/v1/admin/reviews/" + rewardId,
+    body: { decision: "return_to_review" },
+  });
+  assert.ok(unauth.status === 401 || unauth.status === 403, JSON.stringify(unauth));
+
+  const [a, b] = await Promise.all([f.restore(), f.restore()]);
+  assert.equal(a.status, 200, JSON.stringify(a.body));
+  assert.equal(b.status, 200, JSON.stringify(b.body));
+  assert.equal(a.body.status, "review");
+
+  h.service._discardCachedState();
+  state = await h.service._loadState();
+  const reward = state.rewards[rewardId];
+  assert.equal(reward.status, "review");
+  assert.equal(reward.reason, "bot_gate_returned_to_review");
+  assert.equal(reward.review.decision, null);
+  assert.equal(reward.reservedAmount, before.reward.reservedAmount);
+  assert.equal(reward.reservedMaxFee, before.reward.reservedMaxFee);
+  assert.equal(h.service._poolMetrics(state).totalOutstandingRewards, reservedBefore);
+  assert.deepEqual(state.underlyingKeys, before.underlyingKeys);
+  assert.deepEqual(state.txToAction, before.txToAction);
+  assert.deepEqual(state.idempotency, before.idempotency);
+  const audits = state.auditLog.filter(
+    (e) => e.action === "review_decision" && e.details.rewardId === rewardId && e.details.decision === "return_to_review",
+  );
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].actor, "operator:op-1");
+  assert.equal(audits[0].details.previousReason, "bot_gate_failed");
+
+  await h.callAdmin({ path: "/v1/admin/tick", body: {} });
+  assert.equal(h.broadcasts.length, 0, "returning to review does not pay the reward");
+
+  const noAtt = await h.callAdmin({ path: "/v1/admin/reviews/" + rewardId, body: { decision: "approve" } });
+  assert.equal(noAtt.status, 409, JSON.stringify(noAtt.body));
+  assert.match(noAtt.body.error.message, /attestation/i);
+
+  f.setMode("revoked");
+  const blockedApprove = await h.callAdmin({ path: "/v1/admin/reviews/" + rewardId, body: { decision: "approve", reason: "Operator reviewed restored routine reward", operatorAttestationOverride: true } });
+  assert.equal(blockedApprove.status, 409, JSON.stringify(blockedApprove.body));
+
+  f.setMode("valid");
+  const approved = await h.callAdmin({ path: "/v1/admin/reviews/" + rewardId, body: { decision: "approve", reason: "Operator reviewed restored routine reward", operatorAttestationOverride: true } });
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+  assert.equal(approved.body.status, "approved");
+
+  const afterApproval = await f.restore();
+  assert.equal(afterApproval.status, 409);
+
+  f.setMode("revoked");
+  await h.callAdmin({ path: "/v1/admin/tick", body: {} });
+  state = await h.service._loadState();
+  assert.equal(state.rewards[rewardId].status, "held");
+  assert.equal(state.rewards[rewardId].reason, "bot_gate_failed");
+  assert.equal(h.broadcasts.length, 0);
+});
+
+test("returning a held reward is refused for other holds, failed checks, unavailable gate, and off mode", async () => {
+  const f = await createHeldBotRewardFixture();
+  const { h, rewardId } = f;
+  const snapshot = async () => {
+    const s = await h.service._loadState();
+    return structuredClone({
+      reward: s.rewards[rewardId],
+      audit: s.auditLog,
+      underlyingKeys: s.underlyingKeys,
+      txToAction: s.txToAction,
+      idempotency: s.idempotency,
+    });
+  };
+  const assertRefused = async (status) => {
+    const before = await snapshot();
+    const res = await f.restore();
+    assert.equal(res.status, status, JSON.stringify(res.body));
+    assert.deepEqual(await snapshot(), before);
+  };
+
+  await assertRefused(409);
+  h.service.botGate = f.makeGate("observe");
+  await assertRefused(409);
+
+  f.setMode("unavailable");
+  h.service.botGate = f.gate;
+  await assertRefused(503);
+  h.service.botGate = f.makeGate("observe");
+  await assertRefused(503);
+  h.service.botGate = createRewardsBotGate({ mode: "invalid-mode" });
+  await assertRefused(503);
+
+  f.setMode("valid");
+  h.service.botGate = createRewardsBotGate({ mode: "off" });
+  await assertRefused(409);
+  h.service.botGate = { ...f.gate, checkRequest: f.gate.checkRequest, checkStatus: async () => { throw new Error("down"); } };
+  await assertRefused(503);
+  h.service.botGate = f.gate;
+
+  let state = await h.service._loadState();
+  state.rewards[rewardId].reason = "operator hold";
+  await h.service._saveState(state);
+  await assertRefused(409);
+
+  state = await h.service._loadState();
+  state.rewards[rewardId].reason = "bot_gate_failed";
+  state.rewards[rewardId].status = "rejected";
+  await h.service._saveState(state);
+  await assertRefused(409);
+
+  state = await h.service._loadState();
+  state.rewards[rewardId].status = "held";
+  const reserved = state.rewards[rewardId].reservedAmount;
+  state.rewards[rewardId].reservedAmount = "0";
+  await h.service._saveState(state);
+  await assertRefused(409);
+
+  state = await h.service._loadState();
+  state.rewards[rewardId].reservedAmount = reserved;
+  const action = state.actions[state.rewards[rewardId].actionId];
+  const txKey = PINNED_CHAIN_ID + ":" + action.tx;
+  state.txToAction[txKey] = "act_other";
+  await h.service._saveState(state);
+  await assertRefused(409);
+});
+
+test("tick prunes a bounded page of expired replay records without removing valid ones", async () => {
+  const f = await createReplayRegressionFixture();
+  const storage = f.storage;
+  const proof = f.proof(300);
+  const first = await f.check(proof);
+  assert.equal(first.ok, true, JSON.stringify(first));
+  const proofKey = "rewards:bot-replay:" + f.bot.address + ":" + proof.botProof.nonce;
+
+  await storage.put("rewards:v2:unrelated", { usedAtSec: 1, expiresAtSec: 2 });
+  await storage.put("rewards:bot-replay:malformed", { usedAtSec: NOW_SEC });
+  await storage.put("rewards:bot-replay:0-legacy", { usedAtSec: NOW_SEC, expiresAtSec: NOW_SEC + 600 });
+
+  const futureFirst = await storage.get(proofKey);
+  assert.equal(futureFirst.expiresAtSec, NOW_SEC + 601);
+
+  for (const offset of [300, 600, 601]) {
+    f.setSecond(offset);
+    await pruneExpiredBotReplayRecords(storage, { now: () => NOW_MS + offset * 1000 });
+    assert.ok(await storage.get(proofKey), "proof record retained at " + offset);
+    const legacy = await storage.get("rewards:bot-replay:0-legacy");
+    if (offset <= 600) assert.ok(legacy, "legacy record retained through final valid second");
+    else assert.equal(legacy, undefined);
+  }
+  f.setSecond(600);
+  const replay = await f.check(proof);
+  assert.equal(replay.code, "proof_replayed");
+
+  // Use a separate ledger harness to verify integration with tick.
+  const h = createGateHarness({ botGate: createRewardsBotGate({ mode: "off" }) });
+  const nowSec = Math.floor(h.now() / 1000);
+  for (let i = 0; i < REPLAY_PRUNE_LIMIT; i++) {
+    await h.storage.put("rewards:bot-replay:a" + String(i).padStart(4, "0"), {
+      usedAtSec: nowSec,
+      expiresAtSec: nowSec + 601,
+    });
+  }
+  await h.storage.put("rewards:bot-replay:z-expired", {
+    usedAtSec: nowSec - 1000,
+    expiresAtSec: nowSec - 399,
+  });
+  await h.storage.put("unrelated-record", { expiresAtSec: 1, usedAtSec: 1 });
+
+  const originalList = h.storage.listPage.bind(h.storage);
+  const calls = [];
+  h.storage.listPage = async (prefix, options) => {
+    calls.push({ prefix, ...options });
+    return originalList(prefix, options);
+  };
+
+  const t1 = await h.service.tick();
+  assert.equal(t1.payoutFollowUpAtMs, null);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].prefix, "rewards:bot-replay:");
+  assert.equal(calls[0].limit, REPLAY_PRUNE_LIMIT);
+  assert.ok(await h.storage.get("rewards:bot-replay:z-expired"), "first run is bounded");
+
+  await h.service.tick();
+  assert.equal(calls.length, 2);
+  assert.equal(await h.storage.get("rewards:bot-replay:z-expired"), undefined);
+  assert.ok(await h.storage.get("rewards:bot-replay:a0000"));
+  assert.ok(await h.storage.get("unrelated-record"));
+
+  h.advance(602 * 1000);
+  await h.service.tick();
+  const remaining = await h.storage.list("rewards:bot-replay:");
+  assert.equal(Object.keys(remaining).length, 0);
+
+  f.setSecond(602);
+  const pruned = await pruneExpiredBotReplayRecords(storage, { now: () => NOW_MS + 602 * 1000 });
+  assert.equal(pruned.deleted, 1);
+  assert.equal(await storage.get(proofKey), undefined);
+  assert.ok(await storage.get("rewards:bot-replay:malformed"));
+  assert.ok(await storage.get("rewards:v2:unrelated"));
+
+  const expired = await f.check(proof);
+  assert.equal(expired.ok, false);
+  assert.equal(expired.code, "proof_expired");
+
+  h.storage.listPage = async () => { throw new Error("maintenance read failed"); };
+  const failedPrune = await h.service.tick();
+  assert.equal(failedPrune.payoutFollowUpAtMs, null);
+});
+
+test("durable object replay pruning lists only a bounded page", async () => {
+  const data = new Map();
+  const lists = [];
+  const raw = {
+    async get(key) { return data.get(key); },
+    async put(key, value) {
+      if (typeof key === "object") {
+        for (const [k, v] of Object.entries(key)) data.set(k, v);
+      } else data.set(key, value);
+    },
+    async delete(keys) {
+      for (const key of Array.isArray(keys) ? keys : [keys]) data.delete(key);
+    },
+    async list(options) {
+      lists.push(options);
+      return new Map(
+        [...data.entries()]
+          .filter(([k]) => k.startsWith(options.prefix) && (!options.startAfter || k > options.startAfter))
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .slice(0, options.limit),
+      );
+    },
+  };
+  const adapter = new DurableObjectStorageAdapter(raw);
+  for (let i = 0; i < REPLAY_PRUNE_LIMIT + 5; i++) {
+    await adapter.put("rewards:bot-replay:" + String(i).padStart(4, "0"), {
+      usedAtSec: NOW_SEC - 1000,
+      expiresAtSec: NOW_SEC - 399,
+    });
+  }
+  const first = await pruneExpiredBotReplayRecords(adapter, { now: () => NOW_MS });
+  assert.deepEqual(first, { scanned: REPLAY_PRUNE_LIMIT, deleted: REPLAY_PRUNE_LIMIT });
+  assert.equal(lists[0].limit, REPLAY_PRUNE_LIMIT);
+  const second = await pruneExpiredBotReplayRecords(adapter, { now: () => NOW_MS });
+  assert.deepEqual(second, { scanned: 5, deleted: 5 });
+  assert.equal(lists[1].startAfter, "rewards:bot-replay:" + String(REPLAY_PRUNE_LIMIT - 1).padStart(4, "0"));
 });

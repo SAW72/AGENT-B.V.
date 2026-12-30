@@ -146,6 +146,14 @@ A valid proof from a different roster bot is rejected with 403 bot_gate_denied a
 
 Status checks accept a result only when ok is true, kind is status, and the returned botAddress equals the requested address. A proof result must satisfy isRegisteredBotSessionResult.
 
+### Returning held bot rewards to review
+
+return_to_review: only for a reward in held with reason bot_gate_failed. POST /v1/admin/reviews/{rewardId} with {"decision": "return_to_review", "reason": "..."} (reason is optional, 1 to 500 characters). The service reruns the bot status check for every involved key. It refuses in off mode, when the status check fails (including a failure recorded in observe mode), and when the gate is unavailable (503 bot_gate_unconfigured). It also refuses if the original reservation is missing, an earlier payout may still land, or another action owns the uniqueness index. Success moves the reward to review with reason bot_gate_returned_to_review, keeps the existing reservation and fee counted once, preserves uniqueness indexes and idempotency records, and writes a review_decision audit entry. Repeating the call while the reward is still in that review state returns the current reward without another change. A separate approve decision is required, and the normal approval and signing-time checks still apply.
+
+### Pruning replay records
+
+Each existing tick prunes expired bot proof replay records. It scans at most 100 replay records per run and stores a cursor so later runs continue through the remaining records. A record is deleted only after its stored expiry and the full validity window of its proof have passed. Records with missing or invalid timestamps are kept. Pruning uses the existing tick and does not schedule another alarm; a pruning error leaves the tick and its alarm scheduling unchanged and is retried on a later tick.
+
 App request payload:
 When a request involves a known roster bot key in `enforce` mode (or to avoid `observe` findings), the app includes an optional `botGate` object in the POST JSON body on `/v1/challenges`, `/v1/challenges/{challengeId}/complete`, `/v1/actions`, `/v1/actions/{actionId}/submission`, `/v1/actions/{actionId}/evidence`, and `/v1/actions/{actionId}/appeal`:
 ```json
