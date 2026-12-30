@@ -451,6 +451,11 @@ export class RewardsService {
         const txInfo = await this.chainClient.getTransaction(batch.tx);
         if (!txInfo.included) {
           batch.onChainDebited = false;
+          if (batch.nonceReplacement?.kind === "reserve_transfer") {
+            batch.nonceReplacement.onChainDebited = false;
+            const replacementInfo = await this.chainClient.getTransaction(batch.nonceReplacement.tx);
+            batch.nonceReplacement.onChainDebited = Boolean(replacementInfo.included && !replacementInfo.failed);
+          }
           continue;
         }
         this._clearAdmissionBlocks(batch);
@@ -533,10 +538,21 @@ export class RewardsService {
         reserveBal = 0n;
         hotBal = single.amount;
       } else {
-        const [rInfo, hInfo] = await Promise.all([
-          this.chainClient.getBalance(reserveAddr),
-          this.chainClient.getBalance(payoutAddr),
-        ]);
+        let rInfo;
+        let hInfo;
+        const hasReserveTransfer = Object.values(state.payoutBatches).some(
+          (b) => b.status === "paying" && b.nonceReplacement?.kind === "reserve_transfer"
+        );
+        if (hasReserveTransfer) {
+          // Reading the destination first can only undercount if the internal transfer lands between reads.
+          rInfo = await this.chainClient.getBalance(reserveAddr);
+          hInfo = await this.chainClient.getBalance(payoutAddr);
+        } else {
+          [rInfo, hInfo] = await Promise.all([
+            this.chainClient.getBalance(reserveAddr),
+            this.chainClient.getBalance(payoutAddr),
+          ]);
+        }
         reserveBal = rInfo.amount;
         hotBal = hInfo.amount;
       }
@@ -617,6 +633,19 @@ export class RewardsService {
             unDebitedPayingHot += rAmt;
           }
         }
+      }
+    }
+
+    for (const b of Object.values(state.payoutBatches)) {
+      const replacement = b.nonceReplacement;
+      if (
+        b.status === "paying" &&
+        !b.onChainDebited &&
+        replacement?.kind === "reserve_transfer" &&
+        replacement.onChainDebited !== true
+      ) {
+        // The 1 token stays inside the pool, but leaves the hot wallet when the replacement lands.
+        unDebitedPayingHot += 1n;
       }
     }
 
@@ -3284,6 +3313,15 @@ export class RewardsService {
     if (!zeroAmount && recipient === normalizeHex(batch.recipient, 32)) {
       refuse("replacementTx paid the same recipient; release is refused.");
     }
+    const replacement = batch.nonceReplacement;
+    const amount = readLe(amountBytes);
+    if (
+      replacement?.kind === "reserve_transfer" &&
+      candidate === normalizeHex(replacement.tx, 32) &&
+      (recipient !== replacement.reserveAddress || amount !== 1n)
+    ) {
+      refuse("replacementTx does not match the reserve transfer recorded when it was issued; release stays held.");
+    }
     return { replacementTx: candidate, sender, nonce, recipient, blockHeight: txBlock };
   }
 
@@ -3385,9 +3423,63 @@ export class RewardsService {
       fail("Stored nonce replacement transfer fields do not match its payload.");
     }
     const signerAddress = String(this.signer.address).toLowerCase();
-    if (sender !== signerAddress || to !== signerAddress || amount !== 1n || nonce !== BigInt(batch.nonce)) {
-      fail("Stored nonce replacement is not a transfer of 1 back to this payout signer at the blocked nonce.");
+    const recorded = replacement.reserveAddress;
+    if (
+      replacement.kind !== "reserve_transfer" ||
+      typeof recorded !== "string" ||
+      !/^[0-9a-f]{64}$/.test(recorded) ||
+      isAllZeroHex(recorded) ||
+      recorded === signerAddress ||
+      recorded === normalizeHex(batch.recipient, 32) ||
+      sender !== signerAddress ||
+      to !== recorded ||
+      amount !== 1n ||
+      nonce !== BigInt(batch.nonce)
+    ) {
+      fail("Stored nonce replacement is not a transfer of 1 to the operator reserve address recorded when it was issued, at the blocked nonce.");
     }
+  }
+
+  _assertOperatorReserve(state, batch) {
+    const raw = state.pool?.reserveAddress;
+    const fail = (message) => {
+      throw new ApiError(409, "invalid_state", message, { retryable: false });
+    };
+    if (raw === null || raw === undefined || raw === "") {
+      fail("Operator reserve address is not set; nonce consumption is refused.");
+    }
+    const reserve = typeof raw === "string" && /^[0-9a-fA-F]{64}$/.test(raw) ? raw.toLowerCase() : null;
+    if (!reserve || isAllZeroHex(reserve)) {
+      fail("Operator reserve address is invalid; nonce consumption is refused.");
+    }
+    if (reserve === normalizeHex(this.signer.address, 32) || reserve === normalizeHex(batch.signerAddress, 32)) {
+      fail("Operator reserve address equals the payout signer; nonce consumption is refused.");
+    }
+    const blocked = new Set([normalizeHex(batch.recipient, 32)]);
+    for (const rid of batch.rewardIds || []) {
+      const reward = state.rewards[rid];
+      const action = reward ? state.actions[reward.actionId] : null;
+      if (action?.payoutWallet) blocked.add(normalizeHex(action.payoutWallet, 32));
+    }
+    if (blocked.has(reserve)) {
+      fail("Operator reserve address equals the blocked recipient; nonce consumption is refused.");
+    }
+    if (this._denylistHas(state, reserve)) {
+      fail("Operator reserve address is denylisted; nonce consumption is refused.");
+    }
+    const ownerId = state.walletToBuilder?.[reserve];
+    const owner = ownerId ? state.builders[ownerId] : null;
+    if (this._denylistHas(state, ownerId) || owner?.excluded) {
+      fail("Operator reserve address belongs to a denylisted or excluded party; nonce consumption is refused.");
+    }
+    for (const [bid, b] of Object.entries(state.builders)) {
+      if (normalizeHex(b.payoutWallet, 32) === reserve || (Array.isArray(b.wallets) && b.wallets.some((w) => normalizeHex(w, 32) === reserve))) {
+        if (b.excluded || this._denylistHas(state, bid)) {
+          fail("Operator reserve address belongs to a denylisted or excluded party; nonce consumption is refused.");
+        }
+      }
+    }
+    return reserve;
   }
 
   async _consumeBlockedNonceLocked(state, batch, operatorId, body, outcome) {
@@ -3413,6 +3505,13 @@ export class RewardsService {
         throw new ApiError(409, "invalid_state", "Nonce consumption is only for a payout whose party is denylisted.");
       }
     }
+    const reserveAddress = this._assertOperatorReserve(state, batch);
+    if (batch.nonceReplacement) {
+      this._assertNonceReplacement(batch, batch.nonceReplacement);
+      if (batch.nonceReplacement.reserveAddress !== reserveAddress) {
+        throw new ApiError(409, "invalid_state", "The operator reserve address changed after this nonce replacement was issued; nonce consumption is refused.", { retryable: false });
+      }
+    }
     const lower = this._lowestUnadmitted(state, this.signer.address);
     if (lower && lower.batchId !== batch.batchId && lower.nonce < batch.nonce) {
       throw new ApiError(409, "invalid_state", "A lower nonce from this signer is still unadmitted.");
@@ -3422,16 +3521,27 @@ export class RewardsService {
       if (this._submitGate(state, nowMs)) {
         throw new ApiError(503, "rate_limited", "Payout submissions are paced; retry nonce consumption later.", { retryable: true });
       }
+      let hot;
+      try {
+        hot = await this.chainClient.getBalance(this.signer.address);
+      } catch {
+        throw new ApiError(503, "chain_unavailable", "Could not read the payout wallet balance; nonce consumption is refused.", { retryable: true });
+      }
+      if (!hot || hot.amount === undefined || hot.amount === null || BigInt(hot.amount) < 1n) {
+        throw new ApiError(503, "pool_insufficient", "The payout wallet does not have 1 token for the reserve transfer; nonce consumption is refused.");
+      }
       const signed = this.signer.signTransfer({
-        to: this.signer.address,
+        to: reserveAddress,
         amount: 1n,
         nonce: batch.nonce,
         networkId: PINNED_NETWORK_ID,
         chainId: PINNED_CHAIN_ID,
       });
-      batch.nonceReplacement = {
+      const issued = {
         tx: signed.tx,
-        kind: "self_transfer",
+        kind: "reserve_transfer",
+        reserveAddress,
+        amount: "1",
         signedTx: {
           tx: signed.tx,
           networkId: PINNED_NETWORK_ID,
@@ -3445,14 +3555,19 @@ export class RewardsService {
         },
         issuedAt: new Date(nowMs).toISOString(),
         admitted: false,
+        onChainDebited: false,
       };
+      this._assertNonceReplacement(batch, issued);
+      batch.nonceReplacement = issued;
       batch.submitRetryLater = false;
       this._audit(state, "operator:" + operatorId, "payout_nonce_replacement_issued", {
         batchId: batch.batchId,
         tx: batch.tx,
         replacementTx: signed.tx,
         reason: body.reason,
-        kind: "self_transfer",
+        kind: "reserve_transfer",
+        reserveAddress,
+        amount: "1",
       });
       await this._saveState(state);
     }
@@ -3552,11 +3667,34 @@ export class RewardsService {
           }
           if (reward) this._rebindUniquenessIndexes(state, reward.actionId);
         }
+        const reserveReplacement = batch.nonceReplacement?.kind === "reserve_transfer" ? batch.nonceReplacement : null;
+        let reserveTransfer = null;
+        if (reserveReplacement) {
+          const isIssued = proof.replacementTx === reserveReplacement.tx;
+          reserveTransfer = isIssued
+            ? {
+                replacementTx: proof.replacementTx,
+                amount: "1",
+                reserveAddress: reserveReplacement.reserveAddress,
+                destinationIsCurrentReserve: reserveReplacement.reserveAddress === state.pool.reserveAddress,
+              }
+            : {
+                replacementTx: proof.replacementTx,
+                amount: null,
+                reserveAddress: null,
+                destinationIsCurrentReserve: false,
+              };
+          reserveReplacement.releaseAccounting = reserveTransfer;
+          // Pool totals come from live balances of the current reserve and payout wallets.
+          // A final release proof removed the pending hot-wallet reservation above.
+          await this._refreshPoolBalancesLocked(state, this.now());
+        }
         this._audit(state, `operator:${operatorId}`, "payout_batch_released", {
           batchId,
           tx: batch.tx,
           reason: body.reason,
           replacementTx: proof.replacementTx,
+          ...(reserveTransfer ? { reserveTransfer } : {}),
         });
         await this._saveState(state);
         return { batchId, status: batch.status, mode: "release" };
