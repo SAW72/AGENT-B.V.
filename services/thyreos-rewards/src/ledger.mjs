@@ -2230,7 +2230,7 @@ export class RewardsService {
 
       const currentStatus = this._deriveActionStatus(state, action);
       if (currentStatus === "expired" || nowMs > action.expiresAtMs) {
-        throw new ApiError(410, "expired", "Action registration expired before submission.");
+        throw new ApiError(410, "expired", "This reservation expired. This reward can no longer be earned from that stamp. Create a new reservation and anchor its new stamp.");
       }
 
       await this._enforceBotGateRequest(state, {
@@ -2697,6 +2697,7 @@ export class RewardsService {
         if (!hasReserved) continue;
         try {
           const nonceInfo = await this.chainClient.getNonce(action.sender);
+          const nextNonce = nonceInfo.next;
           for (const rid of action.rewardIds) {
             const r = state.rewards[rid];
             if (r.status === "reserved") {
@@ -2707,7 +2708,7 @@ export class RewardsService {
             }
           }
           summary.expired += 1;
-          if (nonceInfo.next !== action.registeredSenderNonce) {
+          if (nextNonce !== action.registeredSenderNonce) {
             action.operatorFlag = "uncertain_expiry_nonce_advanced";
             summary.flaggedUncertainExpiry += 1;
           } else if (action.operatorFlag === "uncertain_expiry_chain_unavailable") {
@@ -3072,6 +3073,43 @@ export class RewardsService {
 
   // ---------------- Operator / Admin Endpoints ----------------
 
+  _flaggedExpiryReservations(state) {
+    const entries = [];
+    const actions = Object.values(state.actions);
+    for (let i = 0; i < actions.length; i++) {
+      const action = actions[i];
+      if (
+        action.operatorFlag !== "uncertain_expiry_nonce_advanced" &&
+        action.operatorFlag !== "uncertain_expiry_chain_unavailable"
+      ) continue;
+      const rewardStatuses = action.rewardIds.map((rid) => state.rewards[rid]?.status ?? null);
+      entries.push({
+        order: i,
+        expiresAtMs: action.expiresAtMs,
+        held: rewardStatuses.includes("reserved"),
+        item: {
+          actionId: action.actionId,
+          app: action.app,
+          builderId: action.builderId,
+          rewardIds: [...action.rewardIds],
+          rewardStatuses,
+          expiresAt: new Date(action.expiresAtMs).toISOString(),
+          reason: action.operatorFlag,
+          reservationState: rewardStatuses.includes("reserved") ? "held" : "released",
+        },
+      });
+    }
+    entries.sort((a, b) =>
+      Number(b.held) - Number(a.held) ||
+      b.expiresAtMs - a.expiresAtMs ||
+      b.order - a.order
+    );
+    return {
+      total: entries.length,
+      items: entries.slice(0, 100).map((entry) => entry.item),
+    };
+  }
+
   async adminGetStatus() {
     return this.enqueue(async () => {
       const state = await this._loadState();
@@ -3128,6 +3166,7 @@ export class RewardsService {
         livePayoutEnabled: Boolean(this.broadcaster?.liveEnabled),
         botGate: this.botGate.describeStatus(),
         reviewQueueCount: reviewCount,
+        flaggedExpiryReservations: this._flaggedExpiryReservations(state),
         recentAudit: state.auditLog.slice(-20),
       };
     });

@@ -2010,7 +2010,9 @@ function assertExpiredRewards(rewards) {
   }
 }
 
-test("expired reservation release: moved sender nonce releases A1 and allows a new first registration", async () => {
+for (const realisticOrder of [false, true]) {
+test("expired reservation release: moved sender nonce releases A1 and allows a new first registration" +
+  (realisticOrder ? " (old transaction before new registration)" : ""), async () => {
   const f = await expiryFixture();
   const { h } = f;
   const old = await f.register();
@@ -2023,6 +2025,10 @@ test("expired reservation release: moved sender nonce releases A1 and allows a n
   const first = await h.service.tick();
 
   await f.renew();
+  if (realisticOrder) {
+    // The old transaction was included at block 201, before the new registration at block 202.
+    h.chain.getHeight = async () => ({ networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, height: 202 });
+  }
   const fresh = await f.register();
   assert.equal(fresh.status, 201, "new first registration after expiry: " + JSON.stringify(fresh.body));
   assert.equal(fresh.body.rewards[0].rule, "A1");
@@ -2040,7 +2046,7 @@ test("expired reservation release: moved sender nonce releases A1 and allows a n
   await h.service.tick();
   for (const r of await f.rewards(fresh.body.actionId)) {
     assert.equal(r.status, "rejected", JSON.stringify(r));
-    assert.equal(r.reason, "commitment_mismatch");
+    assert.equal(r.reason, realisticOrder ? "transaction_before_registration" : "commitment_mismatch");
     assert.equal(r.reservedAmount, "0");
   }
 
@@ -2053,7 +2059,7 @@ test("expired reservation release: moved sender nonce releases A1 and allows a n
   assert.equal((await f.action(old.body.actionId)).operatorFlag, "uncertain_expiry_nonce_advanced");
   await f.noPayout();
 });
-
+}
 
 test("expired reservation release: A2 and milestone return builder limits, pool funds, fees, and bucket capacity once", async (t) => {
   const f = await expiryFixture({ fee: "5" });
@@ -2313,3 +2319,397 @@ for (const moved of [false, true]) {
     assert.equal((await f.register()).status, 201);
   });
 }
+
+
+async function injectNonceResponses(h, address) {
+  const { createThyreosChainClient } = await import("../src/chainClient.mjs");
+  const original = h.chain.getNonce.bind(h.chain);
+  const control = { enabled: true, body: { confirmed: null, pending: 0 }, reads: 0 };
+  const client = createThyreosChainClient({
+    fetchImpl: async (url, options) => {
+      assert.equal(options.method, "GET");
+      const path = new URL(url).pathname;
+      if (path === "/v1/height") {
+        return Response.json({ networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, height: 200 });
+      }
+      assert.equal(path.toLowerCase(), ("/v1/nonce/" + address).toLowerCase());
+      control.reads += 1;
+      return Response.json(control.body);
+    },
+  });
+  h.chain.getNonce = async (addr) => {
+    if (control.enabled && addr.toLowerCase() === address.toLowerCase()) return client.getNonce(addr);
+    return original(addr);
+  };
+  return control;
+}
+
+test("expiry hardening: malformed nonce through real chain client holds expired reservation until a good read", async () => {
+  const malformed = [
+    { confirmed: null, pending: 0 },
+    { confirmed: "", pending: 0 },
+    { confirmed: false, pending: 0 },
+    { confirmed: true, pending: 0 },
+    { confirmed: [], pending: 0 },
+    { confirmed: 0, pending: null },
+    { confirmed: 0, pending: false },
+  ];
+  for (const body of malformed) {
+    const f = await expiryFixture();
+    const { h } = f;
+    const reg = await f.register();
+    assert.equal(reg.status, 201);
+    const id = reg.body.actionId;
+    const original = structuredClone(await f.rewards(id));
+    const control = await injectNonceResponses(h, f.wallet.address);
+    control.body = body;
+    await f.setOffset(id, 1);
+
+    const held = await h.service.tick();
+    assert.ok(control.reads > 0);
+    assert.deepEqual(
+      { expired: held.expired, flagged: held.flaggedUncertainExpiry, flag: (await f.action(id)).operatorFlag, rewards: await f.rewards(id) },
+      { expired: 0, flagged: 1, flag: "uncertain_expiry_chain_unavailable", rewards: original },
+      "malformed nonce " + JSON.stringify(body),
+    );
+
+    control.body = { confirmed: 0, pending: 0 };
+    const released = await h.service.tick();
+    assert.equal(released.expired, 1);
+    assert.equal(released.flaggedUncertainExpiry, 0);
+    assertExpiredRewards(await f.rewards(id));
+    assert.equal((await f.action(id)).operatorFlag, null);
+    await f.noPayout();
+  }
+});
+
+
+test("expiry hardening: chain client accepts only non-negative safe integer nonces and digit strings", async () => {
+  const { createThyreosChainClient, ChainClientError } = await import("../src/chainClient.mjs");
+  let body;
+  const client = createThyreosChainClient({
+    fetchImpl: async (url) => new URL(url).pathname === "/v1/height"
+      ? Response.json({ networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, height: 200 })
+      : Response.json(body),
+  });
+  const address = "bb".repeat(32);
+  const invalid = [
+    null, "", false, true, [], [5], {}, -1, 1.5, "1e3", " 5", "5 ", "5\n",
+    "-1", "+1", "1.5", "0x10", "bad",
+    Number.MAX_SAFE_INTEGER + 1, "9007199254740992",
+  ];
+  const rejected = (err) => err instanceof ChainClientError && err.code === "chain_unavailable";
+  for (const field of ["confirmed", "pending"]) {
+    for (const value of invalid) {
+      body = { confirmed: 0, pending: 0, [field]: value };
+      await assert.rejects(client.getNonce(address), rejected, field + " = " + JSON.stringify(value));
+    }
+    body = { confirmed: 0, pending: 0 };
+    delete body[field];
+    await assert.rejects(client.getNonce(address), rejected, "missing " + field);
+  }
+  for (const [confirmed, pending] of [
+    [0, 0], [3, 5], ["0", "0"], ["7", "9"], [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
+    ["9007199254740991", "0"], [8, 2],
+  ]) {
+    body = { confirmed, pending };
+    assert.deepEqual(await client.getNonce(address), {
+      address,
+      confirmed: Number(confirmed),
+      pending: Number(pending),
+      next: Math.max(Number(confirmed), Number(pending)),
+    });
+  }
+});
+
+const BAD_NONCE_REPLIES = [
+  { confirmed: null, pending: 0 },
+  { confirmed: true, pending: 0 },
+  { confirmed: 0, pending: null },
+  { confirmed: 0 },
+];
+
+test("expiry hardening: malformed nonce makes registration return 503 and creates no reservation", async () => {
+  const f = await expiryFixture();
+  const { h } = f;
+  const control = await injectNonceResponses(h, f.wallet.address);
+  for (const body of BAD_NONCE_REPLIES) {
+    control.body = body;
+    const res = await f.register();
+    assert.equal(res.status, 503, JSON.stringify(res.body));
+    assert.equal(res.body.error.code, "chain_unavailable");
+    assert.equal(res.body.error.retryable, true);
+    const s = await h.service._loadState();
+    assert.equal(Object.keys(s.actions).length, 0);
+    assert.equal(Object.keys(s.rewards).length, 0);
+  }
+  control.body = { confirmed: "4", pending: "5" };
+  const ok = await f.register();
+  assert.equal(ok.status, 201, JSON.stringify(ok.body));
+  assert.equal((await f.action(ok.body.actionId)).registeredSenderNonce, 5);
+});
+
+async function approvedExpiryPayoutFixture() {
+  const f = await expiryFixture();
+  const reg = await f.register();
+  assert.equal(reg.status, 201);
+  const sub = await f.submit(reg.body.actionId, f.anchor(reg));
+  assert.equal(sub.status, 202, JSON.stringify(sub.body));
+  return { ...f, id: reg.body.actionId };
+}
+
+function countPayoutSignatures(h) {
+  const original = h.service.signer;
+  const counter = { nonces: [] };
+  h.service.signer = Object.freeze({
+    ...original,
+    signTransfer(args) {
+      counter.nonces.push(args.nonce);
+      return original.signTransfer(args);
+    },
+  });
+  return counter;
+}
+
+test("expiry hardening: malformed nonce prevents payout signing and a later good read pays", async () => {
+  const p = await approvedExpiryPayoutFixture();
+  const { h, id } = p;
+  const counter = countPayoutSignatures(h);
+  const control = await injectNonceResponses(h, h.signer.address);
+  for (const body of BAD_NONCE_REPLIES) {
+    control.body = body;
+    await h.service.tick();
+    assert.equal(counter.nonces.length, 0);
+    assert.equal(h.broadcasts.length, 0);
+    const s = await h.service._loadState();
+    assert.equal(Object.keys(s.payoutBatches).length, 0);
+    const [r] = await p.rewards(id);
+    assert.equal(r.status, "approved");
+    assert.equal(r.reservedAmount, "2000");
+  }
+  control.body = { confirmed: 3, pending: 4 };
+  await h.service.tick();
+  assert.deepEqual(counter.nonces, [4]);
+  assert.equal(h.broadcasts.length, 1);
+});
+
+test("expiry hardening: malformed nonce leaves stalled payout unreleased", async () => {
+  const p = await approvedExpiryPayoutFixture();
+  const { h, id } = p;
+  await h.service.tick();
+  const [paying] = await p.rewards(id);
+  assert.equal(paying.status, "paying");
+  const batchId = paying.payoutBatchId;
+  const counter = countPayoutSignatures(h);
+  const control = await injectNonceResponses(h, h.signer.address);
+  const before = structuredClone(await h.service._loadState());
+
+  for (const body of BAD_NONCE_REPLIES) {
+    control.body = body;
+    const s0 = await h.service._loadState();
+    await assert.rejects(
+      h.service._classifyStalledPayout(s0.payoutBatches[batchId]),
+      (err) => err.status === 503 && err.code === "chain_unavailable",
+    );
+    for (const mode of ["release", "rebroadcast", "consume_nonce"]) {
+      const res = await h.callAdmin({
+        path: "/v1/admin/batches/" + batchId + "/recover",
+        body: {
+          mode,
+          reason: "Synthetic stalled payout check",
+          ...(mode === "release" ? { replacementTx: randomHex(32) } : {}),
+        },
+      });
+      assert.equal(res.status, 503, mode + ": " + JSON.stringify(res.body));
+      assert.equal(res.body.error.code, "chain_unavailable");
+    }
+    const after = await h.service._loadState();
+    assert.deepEqual(after.payoutBatches[batchId], before.payoutBatches[batchId]);
+    assert.deepEqual(after.rewards[paying.rewardId], before.rewards[paying.rewardId]);
+  }
+  assert.equal(counter.nonces.length, 0);
+  assert.equal(h.broadcasts.length, 1);
+});
+
+const EXPIRY_STATUS_FIELDS = [
+  "actionId", "app", "builderId", "expiresAt", "reason", "reservationState", "rewardIds", "rewardStatuses",
+];
+
+test("expiry hardening: admin status lists held and released flagged expirations only to operators", async (t) => {
+  const f = await expiryFixture();
+  const { h } = f;
+
+  const normal = await f.register();
+  assert.equal(normal.status, 201);
+  await f.setOffset(normal.body.actionId, 1);
+  await h.service.tick();
+
+  await f.renew();
+  const released = await f.register();
+  assert.equal(released.status, 201);
+  h.chain.setNonce(f.wallet.address, 1);
+  await f.setOffset(released.body.actionId, 1);
+  await h.service.tick();
+
+  await f.renew();
+  const held = await f.register();
+  assert.equal(held.status, 201);
+  const control = await injectNonceResponses(h, f.wallet.address);
+  await f.setOffset(held.body.actionId, 1);
+  await h.service.tick();
+
+  const res = await h.callAdmin({ method: "GET", path: "/v1/admin/status" });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const list = res.body.flaggedExpiryReservations;
+  assert.deepEqual(Object.keys(list).sort(), ["items", "total"]);
+  assert.equal(list.total, 2);
+  const s = await h.service._loadState();
+  const expected = (id, reason, reservationState, status) => ({
+    actionId: id,
+    app: "agent-bv",
+    builderId: s.actions[id].builderId,
+    rewardIds: s.actions[id].rewardIds,
+    rewardStatuses: [status],
+    expiresAt: s.actions[id].expiresAt,
+    reason,
+    reservationState,
+  });
+  assert.deepEqual(list.items, [
+    expected(held.body.actionId, "uncertain_expiry_chain_unavailable", "held", "reserved"),
+    expected(released.body.actionId, "uncertain_expiry_nonce_advanced", "released", "expired"),
+  ]);
+  for (const item of list.items) assert.deepEqual(Object.keys(item).sort(), EXPIRY_STATUS_FIELDS);
+  assert.ok(!list.items.some((item) => item.actionId === normal.body.actionId));
+  t.diagnostic("admin expiry status " + JSON.stringify({ flaggedExpiryReservations: list }));
+
+  const handler = createRewardsHttpHandler({
+    service: h.service,
+    appSecrets: { "agent-bv": "secret-abv" },
+    operatorSecrets: { "op-1": "secret-op-1" },
+  });
+  const unauth = await handler(new Request("https://rewards.test/v1/admin/status"));
+  assert.equal(unauth.status, 401);
+  assert.equal((await unauth.json()).flaggedExpiryReservations, undefined);
+
+  const app = await h.callApp({ method: "GET", path: "/v1/admin/status", session: f.session });
+  assert.ok([401, 403].includes(app.status), JSON.stringify(app.body));
+  assert.equal(app.body.flaggedExpiryReservations, undefined);
+
+  const freshSession = await h.startSession(f.wallet);
+  const action = await h.callApp({
+    method: "GET",
+    path: "/v1/actions/" + held.body.actionId,
+    session: freshSession,
+  });
+  assert.equal(action.status, 200, JSON.stringify(action.body));
+  // Other app routes must not expose this admin-only list or operator flags.
+  assert.ok(!JSON.stringify(action.body).includes("flaggedExpiryReservations"));
+  assert.ok(!JSON.stringify(action.body).includes("operatorFlag"));
+  const actions = await h.callApp({ method: "GET", path: "/v1/actions", session: f.session });
+  assert.ok(!JSON.stringify(actions.body).includes("flaggedExpiryReservations"));
+  assert.ok(!JSON.stringify(actions.body).includes("operatorFlag"));
+
+  control.body = { confirmed: 1, pending: 1 };
+  await h.service.tick();
+  const recovered = await h.callAdmin({ method: "GET", path: "/v1/admin/status" });
+  assert.deepEqual(recovered.body.flaggedExpiryReservations.items.map((x) => [x.actionId, x.reservationState]), [
+    [released.body.actionId, "released"],
+  ]);
+});
+
+test("expiry hardening: admin status returns at most 100 flagged expirations, held first and newest first", async () => {
+  const f = await expiryFixture();
+  const { h } = f;
+  const reg = await f.register();
+  assert.equal(reg.status, 201);
+  await h.service.enqueue(async () => {
+    const s = await h.service._loadState();
+    const baseAction = s.actions[reg.body.actionId];
+    const baseReward = s.rewards[baseAction.rewardIds[0]];
+    delete s.actions[baseAction.actionId];
+    delete s.rewards[baseReward.rewardId];
+    for (let i = 0; i < 105; i++) {
+      const actionId = "act_synth_" + String(i).padStart(3, "0");
+      const rewardId = "rwd_synth_" + String(i).padStart(3, "0");
+      const held = i < 2;
+      s.actions[actionId] = {
+        ...structuredClone(baseAction),
+        actionId,
+        rewardIds: [rewardId],
+        expiresAtMs: baseAction.expiresAtMs + i,
+        operatorFlag: held ? "uncertain_expiry_chain_unavailable" : "uncertain_expiry_nonce_advanced",
+      };
+      s.rewards[rewardId] = {
+        ...structuredClone(baseReward),
+        rewardId,
+        actionId,
+        status: held ? "reserved" : "expired",
+        reservedAmount: held ? baseReward.reservedAmount : "0",
+        reservedMaxFee: held ? baseReward.reservedMaxFee : "0",
+      };
+    }
+    await h.service._saveState(s);
+  });
+  const res = await h.callAdmin({ method: "GET", path: "/v1/admin/status" });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const list = res.body.flaggedExpiryReservations;
+  assert.equal(list.total, 105);
+  assert.equal(list.items.length, 100);
+  const id = (i) => "act_synth_" + String(i).padStart(3, "0");
+  assert.deepEqual(
+    list.items.map((x) => x.actionId),
+    [1, 0, ...Array.from({ length: 98 }, (_, i) => 104 - i)].map(id),
+  );
+  assert.deepEqual(list.items.slice(0, 3).map((x) => x.reservationState), ["held", "held", "released"]);
+});
+
+test("expiry hardening: expired submission explains the lost reward and challenge expiry is unchanged", async () => {
+  const f = await expiryFixture();
+  const { h } = f;
+  const reg = await f.register();
+  const tx = f.anchor(reg);
+  await f.setOffset(reg.body.actionId, 1);
+  await f.renew();
+  const expected = {
+    code: "expired",
+    message: "This reservation expired. This reward can no longer be earned from that stamp. Create a new reservation and anchor its new stamp.",
+    retryable: false,
+  };
+  const before = await f.submit(reg.body.actionId, tx);
+  assert.equal(before.status, 410);
+  assert.deepEqual(before.body.error, expected);
+  await h.service.tick();
+  const after = await f.submit(reg.body.actionId, tx);
+  assert.equal(after.status, 410);
+  assert.deepEqual(after.body.error, expected);
+
+  const ch = await h.callApp({
+    path: "/v1/challenges",
+    body: { purpose: "session", publicKey: f.wallet.publicKeyHex },
+  });
+  assert.equal(ch.status, 201);
+  // Advance the clock after the challenge is loaded and before its expiry check.
+  const storedExpiry = (await h.service._loadState()).challenges[ch.body.challengeId].expiresAtMs;
+  const load = h.service._loadState.bind(h.service);
+  h.service._loadState = async (...args) => {
+    const state = await load(...args);
+    h.service._loadState = load;
+    h.advance(storedExpiry + 1 - h.now());
+    return state;
+  };
+  await assert.rejects(
+    h.service.completeChallenge({
+      app: "agent-bv",
+      challengeId: ch.body.challengeId,
+      body: { proofs: [{ publicKey: f.wallet.publicKeyHex, signature: signRewardsMsg(f.wallet, ch.body.message) }] },
+    }),
+    (err) => {
+      assert.equal(err.status, 410);
+      assert.equal(err.code, "expired");
+      assert.equal(err.message, "Challenge expired.");
+      assert.equal(err.retryable, false);
+      return true;
+    },
+  );
+  await f.noPayout();
+});
