@@ -2713,3 +2713,309 @@ test("expiry hardening: expired submission explains the lost reward and challeng
   );
   await f.noPayout();
 });
+
+
+async function proofRetryFixture() {
+  const attestor = generateWallet();
+  const bot = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-proof-retry", botWallet: bot, attestor, store });
+  const roster = createSnapshotRosterStore({
+    version: 1,
+    bots: [{ botId: "synth-proof-retry", address: bot.address }],
+  });
+  const replayStorage = new MemoryStorage();
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: store,
+    rosterStore: roster,
+    replayStore: createLedgerReplayStore(replayStorage, { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const h = createGateHarness({ botGate: gate });
+  await h.openSeason();
+  await h.provisionBuilder(bot);
+  const session = await h.startSession(bot, { proofWallet: bot });
+  const body = {
+    networkId: PINNED_NETWORK_ID,
+    chainId: PINNED_CHAIN_ID,
+    actionType: "stamp",
+    sender: bot.address,
+    projectId: "proj-proof-retry",
+    details: {
+      botId: "synth-proof-retry",
+      projectFingerprint: randomHex(32),
+      projectDescription: "Synthetic proof retry",
+      revisionHash: randomHex(32),
+      changeDescription: "init",
+      sample: false,
+      sourceChainId: 84532,
+    },
+  };
+  const commitment = computeBotGateCommitment({
+    app: "agent-bv",
+    action: BOT_GATE_ACTIONS.actionRegister,
+    pathParams: {},
+    body,
+  });
+  const proof = makeBotGateProof(bot, BOT_GATE_ACTIONS.actionRegister, h.now(), commitment);
+  const replayKey = "rewards:bot-replay:" + bot.address + ":" + proof.botProof.nonce;
+  return {
+    h, bot, body, proof, replayStorage, replayKey,
+    register() {
+      return h.callApp({
+        path: "/v1/actions",
+        session,
+        bindBotGate: false,
+        body: { ...body, botGate: proof },
+      });
+    },
+    async replayCount() {
+      const page = await replayStorage.listPage("rewards:bot-replay:", { limit: 1000 });
+      return Object.keys(page || {}).length;
+    },
+  };
+}
+
+test("proof retry: failed chain reads do not use up the bot proof", async () => {
+  for (const kind of ["height", "nonce", "pool"]) {
+    const f = await proofRetryFixture();
+    const { h } = f;
+    const beforeReplay = await f.replayCount();
+    const original = {
+      getHeight: h.chain.getHeight.bind(h.chain),
+      getNonce: h.chain.getNonce.bind(h.chain),
+      getBalance: h.chain.getBalance.bind(h.chain),
+    };
+    if (kind === "height") h.chain.getHeight = async () => { throw new Error("synthetic height unavailable"); };
+    if (kind === "nonce") h.chain.getNonce = async () => { throw new Error("synthetic nonce unavailable"); };
+    if (kind === "pool") h.chain.getBalance = async () => { throw new Error("synthetic pool unavailable"); };
+
+    const failed = await f.register();
+    assert.equal(failed.status, 503, kind + ": " + JSON.stringify(failed.body));
+    assert.equal(failed.body.error.code, "chain_unavailable", kind);
+    assert.equal(failed.body.error.retryable, true, kind);
+    assert.equal(Object.keys((await h.service._loadState()).actions).length, 0, kind);
+    assert.equal(await f.replayCount(), beforeReplay, kind + " used up the proof");
+
+    Object.assign(h.chain, original);
+    const retry = await f.register();
+    assert.equal(retry.status, 201, kind + " retry: " + JSON.stringify(retry.body));
+    assert.equal(Object.keys((await h.service._loadState()).actions).length, 1, kind);
+    assert.ok(await f.replayStorage.get(f.replayKey), kind + " success did not record the proof");
+  }
+});
+
+
+test("proof retry: concurrent registrations with one proof create exactly one reservation", async () => {
+  const f = await proofRetryFixture();
+  const { h } = f;
+  let entered = 0;
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const original = h.chain.getHeight.bind(h.chain);
+  h.chain.getHeight = async () => {
+    entered += 1;
+    if (entered === 1) await held;
+    return original();
+  };
+  const first = f.register();
+  const second = f.register();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(entered, 1, "second request stayed queued while the first held the chain read");
+  release();
+  const [a, b] = await Promise.all([first, second]);
+  h.chain.getHeight = original;
+  const statuses = [a.status, b.status].sort();
+  assert.deepEqual(statuses, [201, 403], JSON.stringify([a.body, b.body]));
+  const loser = a.status === 403 ? a : b;
+  assert.equal(loser.body.error.details.gateCode, "proof_replayed");
+  assert.equal(Object.keys((await h.service._loadState()).actions).length, 1);
+  assert.equal(entered, 1, "loser was refused before its chain read");
+});
+
+test("proof retry: replay after success is refused and bad proofs fail before chain reads", async () => {
+  const f = await proofRetryFixture();
+  const { h } = f;
+  const ok = await f.register();
+  assert.equal(ok.status, 201, JSON.stringify(ok.body));
+  const replay = await f.register();
+  assert.equal(replay.status, 403, JSON.stringify(replay.body));
+  assert.equal(replay.body.error.details.gateCode, "proof_replayed");
+
+  const g = await proofRetryFixture();
+  let reads = 0;
+  const origHeight = g.h.chain.getHeight.bind(g.h.chain);
+  const origNonce = g.h.chain.getNonce.bind(g.h.chain);
+  g.h.chain.getHeight = async () => { reads += 1; return origHeight(); };
+  g.h.chain.getNonce = async (addr) => { reads += 1; return origNonce(addr); };
+  const bad = structuredClone(g.proof);
+  bad.botProof.signatureHex = "00".repeat(16);
+  const refused = await g.h.callApp({
+    path: "/v1/actions",
+    session: (await g.h.startSession(g.bot, { proofWallet: g.bot })),
+    bindBotGate: false,
+    body: { ...g.body, botGate: bad },
+  });
+  assert.equal(refused.status, 403, JSON.stringify(refused.body));
+  assert.equal(reads, 0, "bad proof reached a chain read");
+
+  const used = await proofRetryFixture();
+  const first = await used.register();
+  assert.equal(first.status, 201);
+  let usedReads = 0;
+  const uh = used.h.chain.getHeight.bind(used.h.chain);
+  used.h.chain.getHeight = async () => { usedReads += 1; return uh(); };
+  const again = await used.register();
+  assert.equal(again.status, 403);
+  assert.equal(again.body.error.details.gateCode, "proof_replayed");
+  assert.equal(usedReads, 0, "already-used proof reached a chain read");
+});
+
+test("proof retry: stub nonce null stays held", async () => {
+  const f = await expiryFixture();
+  const { h } = f;
+  const reg = await f.register();
+  assert.equal(reg.status, 201);
+  const id = reg.body.actionId;
+  const originalRewards = structuredClone(await f.rewards(id));
+  h.chain.getNonce = async () => null;
+  await f.setOffset(id, 1);
+  const tick = await h.service.tick();
+  assert.equal(tick.expired, 0);
+  assert.equal(tick.flaggedUncertainExpiry, 1);
+  assert.deepEqual(await f.rewards(id), originalRewards);
+  assert.equal((await f.action(id)).operatorFlag, "uncertain_expiry_chain_unavailable");
+});
+
+function hangingKv() {
+  let resolveLate;
+  const pending = new Promise((resolve) => { resolveLate = resolve; });
+  return {
+    reads: 0,
+    get() {
+      this.reads += 1;
+      return pending;
+    },
+    resolveLate(value) { resolveLate(value); },
+  };
+}
+
+test("proof retry: roster and attestor KV timeouts refuse and ignore late replies", async () => {
+  const { createKvRosterStore, BOT_GATE_KV_READ_TIMEOUT_MS } = await import("../src/botGateAdapter.mjs");
+  assert.equal(BOT_GATE_KV_READ_TIMEOUT_MS, 3000);
+
+  const rosterKv = hangingKv();
+  const roster = createKvRosterStore(rosterKv);
+  const started = Date.now();
+  await assert.rejects(roster.loadAddresses(), (err) => err.code === "bot_gate_unconfigured");
+  assert.ok(Date.now() - started >= 2500);
+  rosterKv.resolveLate(JSON.stringify({ version: 1, bots: [] }));
+  await new Promise((r) => setTimeout(r, 20));
+
+  const attestor = generateWallet();
+  const bot = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-kv-timeout", botWallet: bot, attestor, store });
+  const attKv = hangingKv();
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: store,
+    rosterStore: createSnapshotRosterStore({ version: 1, bots: [{ botId: "synth-kv-timeout", address: bot.address }] }),
+    replayStore: createLedgerReplayStore(new MemoryStorage(), { now: () => NOW_MS }),
+    attestorVkKv: attKv,
+    attestorVkSha256: "ab".repeat(32),
+  });
+  const proof = makeBotGateProof(bot, BOT_GATE_ACTIONS.actionRegister, NOW_MS, "11".repeat(32));
+  const res = await gate.checkRequest({
+    candidateAddresses: [bot.address],
+    botGate: proof,
+    expectedAction: BOT_GATE_ACTIONS.actionRegister,
+    expectedCommitment: "11".repeat(32),
+    nowMs: NOW_MS,
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.unconfigured, true);
+  assert.equal(res.code, "bot_gate_unconfigured");
+  attKv.resolveLate("late");
+  await new Promise((r) => setTimeout(r, 20));
+
+  const status = await gate.checkStatus({ candidateAddresses: [bot.address], nowMs: NOW_MS });
+  assert.equal(status.ok, false);
+  assert.equal(status.code, "bot_gate_unconfigured");
+});
+
+test("proof retry: flagged expiry paging reaches every entry", async () => {
+  const f = await expiryFixture();
+  const { h } = f;
+  const reg = await f.register();
+  await h.service.enqueue(async () => {
+    const s = await h.service._loadState();
+    const baseAction = s.actions[reg.body.actionId];
+    const baseReward = s.rewards[baseAction.rewardIds[0]];
+    delete s.actions[baseAction.actionId];
+    delete s.rewards[baseReward.rewardId];
+    for (let i = 0; i < 105; i++) {
+      const actionId = "act_page_" + String(i).padStart(3, "0");
+      const rewardId = "rwd_page_" + String(i).padStart(3, "0");
+      const held = i < 2;
+      s.actions[actionId] = {
+        ...structuredClone(baseAction),
+        actionId,
+        rewardIds: [rewardId],
+        expiresAtMs: baseAction.expiresAtMs + i,
+        operatorFlag: held ? "uncertain_expiry_chain_unavailable" : "uncertain_expiry_nonce_advanced",
+      };
+      s.rewards[rewardId] = {
+        ...structuredClone(baseReward),
+        rewardId,
+        actionId,
+        status: held ? "reserved" : "expired",
+        reservedAmount: held ? baseReward.reservedAmount : "0",
+        reservedMaxFee: held ? baseReward.reservedMaxFee : "0",
+      };
+    }
+    await h.service._saveState(s);
+  });
+
+  const first = await h.callAdmin({ method: "GET", path: "/v1/admin/status" });
+  assert.equal(first.status, 200);
+  assert.deepEqual(Object.keys(first.body.flaggedExpiryReservations).sort(), ["items", "total"]);
+  assert.equal(first.body.flaggedExpiryReservations.total, 105);
+  assert.equal(first.body.flaggedExpiryReservations.items.length, 100);
+
+  const seen = [];
+  let cursor = null;
+  let pages = 0;
+  do {
+    const q = "/v1/admin/status?limit=40" + (cursor ? "&cursor=" + cursor : "");
+    const page = await h.callAdmin({ method: "GET", path: q });
+    assert.equal(page.status, 200, JSON.stringify(page.body));
+    const list = page.body.flaggedExpiryReservations;
+    assert.deepEqual(Object.keys(list).sort(), ["items", "nextCursor", "total"]);
+    for (const item of list.items) {
+      assert.deepEqual(Object.keys(item).sort(), [
+        "actionId", "app", "builderId", "expiresAt", "reason", "reservationState", "rewardIds", "rewardStatuses",
+      ]);
+      seen.push(item.actionId);
+    }
+    cursor = list.nextCursor;
+    pages += 1;
+    assert.ok(pages < 10);
+  } while (cursor);
+  assert.equal(seen.length, 105);
+  assert.equal(new Set(seen).size, 105);
+
+  for (const bad of ["limit=0", "limit=101", "limit=1.5", "cursor=-1", "cursor=abc", "extra=1"]) {
+    const res = await h.callAdmin({ method: "GET", path: "/v1/admin/status?" + bad });
+    assert.equal(res.status, 400, bad + " " + JSON.stringify(res.body));
+  }
+  const unauth = await createRewardsHttpHandler({
+    service: h.service,
+    appSecrets: { "agent-bv": "secret-abv" },
+    operatorSecrets: { "op-1": "secret-op-1" },
+  })(new Request("https://rewards.test/v1/admin/status?limit=10"));
+  assert.equal(unauth.status, 401);
+  const app = await h.callApp({ method: "GET", path: "/v1/admin/status?limit=10" });
+  assert.ok([401, 403].includes(app.status), JSON.stringify(app.body));
+});

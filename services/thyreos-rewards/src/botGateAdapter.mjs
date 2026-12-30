@@ -361,6 +361,40 @@ export function createSnapshotRosterStore(raw) {
   };
 }
 
+
+export const BOT_GATE_KV_READ_TIMEOUT_MS = 3000;
+
+function kvReadTimeoutError(label) {
+  return Object.assign(new Error(label + " timed out."), { code: "bot_gate_unconfigured" });
+}
+
+async function readKvWithTimeout(read, label, timeoutMs = BOT_GATE_KV_READ_TIMEOUT_MS) {
+  let timer;
+  let timedOut = false;
+  const pending = Promise.resolve().then(read);
+  // A late settlement after the timeout must not become an unhandled rejection
+  // and must not be returned to the caller.
+  pending.then(() => {}, () => {});
+  try {
+    return await new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(kvReadTimeoutError(label));
+      }, timeoutMs);
+      pending.then(
+        (value) => {
+          if (!timedOut) resolve(value);
+        },
+        (err) => {
+          if (!timedOut) reject(err);
+        },
+      );
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function createKvRosterStore(kvNamespace, key = DEFAULT_ROSTER_KV_KEY) {
   if (!kvNamespace || typeof kvNamespace.get !== "function") {
     throw Object.assign(new Error("A Cloudflare KV namespace with get is required for roster storage."), {
@@ -369,7 +403,7 @@ export function createKvRosterStore(kvNamespace, key = DEFAULT_ROSTER_KV_KEY) {
   }
   return {
     async loadAddresses() {
-      const raw = await kvNamespace.get(key);
+      const raw = await readKvWithTimeout(() => kvNamespace.get(key), "Durable bot roster read");
       if (raw === null || raw === undefined || raw === "") {
         throw Object.assign(new Error(`Durable bot roster key "${key}" is missing from KV.`), {
           code: "bot_gate_unconfigured",
@@ -390,8 +424,7 @@ export function createLedgerReplayStore(storage, { now = () => Date.now() } = {}
       code: "bot_gate_unconfigured",
     });
   }
-  return {
-    async consume({ botAddressHex, proofNonce, ttlSeconds, proofSkewSeconds, proofTimestamp, verifiedAtSec } = {}) {
+  async function inspect({ botAddressHex, proofNonce, verifiedAtSec } = {}) {
       let replayKey;
       try {
         replayKey = replayStoreKey(botAddressHex, proofNonce);
@@ -415,6 +448,14 @@ export function createLedgerReplayStore(storage, { now = () => Date.now() } = {}
           };
         }
       }
+      return { ok: true, key, nowSec };
+    }
+
+    async function consume(args = {}) {
+      const checked = await inspect(args);
+      if (!checked.ok) return checked;
+      const { ttlSeconds, proofSkewSeconds, proofTimestamp, verifiedAtSec } = args;
+      const { key, nowSec } = checked;
       const ttl = Math.max(Number(ttlSeconds) || 0, DEFAULT_REPLAY_TTL_SECONDS, replayTtlSeconds(proofSkewSeconds) + 1);
       let expiresAtSec = nowSec + ttl;
       if (Number.isFinite(proofTimestamp)) {
@@ -430,8 +471,9 @@ export function createLedgerReplayStore(storage, { now = () => Date.now() } = {}
         expiresAtSec,
       });
       return { ok: true };
-    },
-  };
+    }
+
+    return { consume, inspect };
 }
 
 export const REPLAY_PRUNE_LIMIT = 100;
@@ -658,7 +700,7 @@ export function createRewardsBotGate({
       return cachedAttestorVkHex;
     }
     if (pin && attestorVkKv && typeof attestorVkKv.get === "function") {
-      const stored = await attestorVkKv.get(attestorVkKey);
+      const stored = await readKvWithTimeout(() => attestorVkKv.get(attestorVkKey), "Attestor public key read");
       if (stored === null || stored === undefined || stored === "") {
         throw Object.assign(
           new Error(`Attestor public key "${attestorVkKey}" is missing from KV.`),
@@ -809,8 +851,11 @@ export function createRewardsBotGate({
       expectedAction,
       expectedCommitment,
       nowMs,
+      deferConsume = false,
     }) {
       const validatedProof = validateBotGateProofInput(botGate);
+      const deferred = deferConsume === true && parsedMode.valid && parsedMode.mode === "enforce";
+      let pendingConsume = null;
       if (parsedMode.valid && parsedMode.mode === "off") {
         return { ok: true, enforced: false, observedFailure: null, matchedKeys: [], verifiedBot: null };
       }
@@ -878,12 +923,21 @@ export function createRewardsBotGate({
             now: nowSec,
             store: stampStore,
             replayStore: {
-              consume(args) {
-                return replayStore.consume({
+              async consume(args) {
+                const full = {
                   ...args,
                   proofTimestamp: Number(validatedProof.botProof.timestamp),
                   verifiedAtSec: nowSec,
-                });
+                };
+                if (!deferred) return replayStore.consume(full);
+                if (typeof replayStore.inspect !== "function") {
+                  throw Object.assign(new Error("Bot gate replay store cannot check a proof without using it."), {
+                    code: "bot_gate_unconfigured",
+                  });
+                }
+                const checked = await replayStore.inspect(full);
+                if (checked && checked.ok === true) pendingConsume = full;
+                return checked;
               },
             },
             trustedAttestorVkHex: deps.trustedAttestorVkHex,
@@ -983,7 +1037,11 @@ export function createRewardsBotGate({
         return failure;
       }
 
-      return { ok: true, enforced: parsedMode.mode === "enforce", observedFailure: null, matchedKeys, verifiedBot };
+      const result = { ok: true, enforced: parsedMode.mode === "enforce", observedFailure: null, matchedKeys, verifiedBot };
+      if (deferred && pendingConsume) {
+        result.commitProof = () => replayStore.consume(pendingConsume);
+      }
+      return result;
     },
 
     /**

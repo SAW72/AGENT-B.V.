@@ -1166,6 +1166,7 @@ export class RewardsService {
     nowMs,
     actor,
     context,
+    deferConsume = false,
   }) {
     let res;
     try {
@@ -1184,6 +1185,7 @@ export class RewardsService {
         expectedAction,
         expectedCommitment,
         nowMs,
+        deferConsume,
       });
     } catch (err) {
       if (err && typeof err.status === "number") {
@@ -1710,6 +1712,7 @@ export class RewardsService {
         nowMs: registerGateNowMs,
         actor: builder.builderId,
         context: "register_action",
+        deferConsume: true,
       });
 
       const activeFirst = Object.values(state.rewards).find(
@@ -2072,6 +2075,22 @@ export class RewardsService {
           "Unable to verify pinned Thyreos testnet height and sender nonce.",
           { retryable: true },
         );
+      }
+
+      if (typeof registerGateRes.commitProof === "function") {
+        let consumed;
+        try {
+          consumed = await registerGateRes.commitProof();
+        } catch {
+          throw new ApiError(503, "bot_gate_unconfigured", "Bot proof replay store could not record this proof.", {
+            retryable: true,
+          });
+        }
+        if (!consumed || consumed.ok !== true) {
+          throw new ApiError(403, "bot_gate_denied", consumed?.reason || "This bot proof nonce was already used.", {
+            details: { gateCode: consumed?.code || "proof_replayed" },
+          });
+        }
       }
 
       const actionId = this._nextId(state, "action", "act");
@@ -3073,7 +3092,7 @@ export class RewardsService {
 
   // ---------------- Operator / Admin Endpoints ----------------
 
-  _flaggedExpiryReservations(state) {
+  _flaggedExpiryReservations(state, { offset = 0, limit = 100, includeNextCursor = false } = {}) {
     const entries = [];
     const actions = Object.values(state.actions);
     for (let i = 0; i < actions.length; i++) {
@@ -3104,13 +3123,19 @@ export class RewardsService {
       b.expiresAtMs - a.expiresAtMs ||
       b.order - a.order
     );
-    return {
+    const items = entries.slice(offset, offset + limit).map((entry) => entry.item);
+    const result = {
       total: entries.length,
-      items: entries.slice(0, 100).map((entry) => entry.item),
+      items,
     };
+    if (includeNextCursor) {
+      const next = offset + items.length;
+      result.nextCursor = next < entries.length ? String(next) : null;
+    }
+    return result;
   }
 
-  async adminGetStatus() {
+  async adminGetStatus({ offset = 0, limit = 100, includeNextCursor = false } = {}) {
     return this.enqueue(async () => {
       const state = await this._loadState();
       let chainReadOk = false;
@@ -3166,7 +3191,7 @@ export class RewardsService {
         livePayoutEnabled: Boolean(this.broadcaster?.liveEnabled),
         botGate: this.botGate.describeStatus(),
         reviewQueueCount: reviewCount,
-        flaggedExpiryReservations: this._flaggedExpiryReservations(state),
+        flaggedExpiryReservations: this._flaggedExpiryReservations(state, { offset, limit, includeNextCursor }),
         recentAudit: state.auditLog.slice(-20),
       };
     });
