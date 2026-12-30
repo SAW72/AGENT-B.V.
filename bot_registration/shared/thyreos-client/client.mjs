@@ -1,0 +1,633 @@
+/**
+ * Shared Thyreos HTTP and relay client.
+ * Signs locally. Never sends a secret key to the network.
+ */
+
+import {
+  FAUCET_DRIP_URL,
+  PINNED_CHAIN_ID,
+  PINNED_NETWORK_ID,
+  SESSION_PATH,
+  TESTNET_HTTP_BASE,
+} from "./version.mjs";
+import { describeNodeRejection } from "./relay.mjs";
+import {
+  ChainMismatchError,
+  WalletError,
+  buildAnchorMessage,
+  buildTransferMessage,
+  bytesToHex,
+  computeAnchorTxId,
+  computeTransferTxId,
+  deriveThyreosAddress,
+  extractCommitmentFromTxPayload,
+  hexToBytes,
+  signAnchor,
+  signHandshake,
+  signTransfer,
+} from "./wallet.mjs";
+
+export { ChainMismatchError };
+
+export class BadResponseError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = "BadResponseError";
+    this.code = "bad_response";
+    this.details = details;
+  }
+}
+
+export class SubmitRejectedError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = "SubmitRejectedError";
+    this.code = "submit_rejected";
+    this.details = details;
+  }
+}
+
+export class NetworkError extends Error {
+  constructor(message, cause) {
+    super(message);
+    this.name = "NetworkError";
+    this.code = "network_failure";
+    if (cause) this.cause = cause;
+  }
+}
+
+export class TxMismatchError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = "TxMismatchError";
+    this.code = "tx_mismatch";
+    this.details = details;
+  }
+}
+
+function trimBase(url) {
+  return String(url || "").replace(/\/+$/, "");
+}
+
+function normalizeAddress(address) {
+  const hex = String(address || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^0x/, "");
+  if (hex.length !== 64 || /[^0-9a-f]/.test(hex)) {
+    throw new BadResponseError("Address must be 64 hex characters.");
+  }
+  return hex;
+}
+
+function normalizeTxHash(txHash) {
+  const hex = String(txHash || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^0x/, "");
+  if (hex.length !== 64 || /[^0-9a-f]/.test(hex)) {
+    throw new BadResponseError("Transaction hash must be 64 hex characters.");
+  }
+  return hex;
+}
+
+async function readJson(response) {
+  const text = await response.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new BadResponseError("The server returned a response that was not JSON.", {
+      status: response.status,
+      body: text.slice(0, 200),
+    });
+  }
+}
+
+const FAUCET_FRIENDLY = {
+  rate: "This address already received a drip. One drip is allowed every 24 hours.",
+  address: "Enter a Thyreos testnet address as 64 hexadecimal characters.",
+};
+
+function faucetFriendlyMessage(body) {
+  if (body && typeof body.message === "string" && body.message.trim()) {
+    return body.message.trim();
+  }
+  const code = String(body?.error || "").trim();
+  if (FAUCET_FRIENDLY[code]) return FAUCET_FRIENDLY[code];
+  return code || "Faucet drip was rejected.";
+}
+
+function submitFriendlyMessage(body, status, kind) {
+  const raw = String(body?.code || body?.error || "").trim();
+  if (raw.startsWith("REJECT") || body?.code) {
+    const described = describeNodeRejection(body.code || body.error);
+    return { message: described.error, code: described.code };
+  }
+  const label = kind === "transfer" ? "Transfer" : "Anchor";
+  return {
+    message: body?.error || `${label} submit failed with HTTP ${status}.`,
+    code: body?.code || "",
+  };
+}
+
+function resolveSessionUrl(relayBase) {
+  const relay = trimBase(relayBase);
+  if (relay) {
+    if (relay.startsWith("https://")) return `wss://${relay.slice("https://".length)}${SESSION_PATH}`;
+    if (relay.startsWith("http://")) return `ws://${relay.slice("http://".length)}${SESSION_PATH}`;
+    if (relay.startsWith("wss://") || relay.startsWith("ws://")) return `${relay}${SESSION_PATH}`;
+  }
+  const loc = globalThis.location;
+  if (loc && loc.host) {
+    const proto = loc.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${loc.host}${SESSION_PATH}`;
+  }
+  throw new NetworkError("A relay base URL is required to open a Thyreos session.");
+}
+
+function createSocketInbox(ws) {
+  const messages = [];
+  let waiter = null;
+  let closed = false;
+  let failed = false;
+
+  function wake(result) {
+    if (!waiter) return;
+    const current = waiter;
+    waiter = null;
+    current(result);
+  }
+
+  ws.addEventListener("message", (event) => {
+    if (waiter) {
+      wake({ ok: true, event });
+      return;
+    }
+    messages.push(event);
+  });
+  ws.addEventListener("error", () => {
+    failed = true;
+    wake({ ok: false, error: new NetworkError("The Thyreos testnet session failed.") });
+  });
+  ws.addEventListener("close", () => {
+    closed = true;
+    wake({ ok: false, error: new NetworkError("The Thyreos testnet session closed.") });
+  });
+
+  async function waitOpen(timeoutMs) {
+    if (ws.readyState === 1) return;
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new NetworkError("Timed out waiting for the Thyreos session."));
+      }, timeoutMs);
+      ws.addEventListener("open", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      ws.addEventListener("error", () => {
+        clearTimeout(timer);
+        reject(new NetworkError("The Thyreos testnet session failed."));
+      });
+    });
+  }
+
+  async function readJson(timeoutMs) {
+    if (messages.length) {
+      return parseMessage(messages.shift());
+    }
+    if (failed) throw new NetworkError("The Thyreos testnet session failed.");
+    if (closed) throw new NetworkError("The Thyreos testnet session closed.");
+    const result = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        waiter = null;
+        reject(new NetworkError("Timed out waiting for the Thyreos session."));
+      }, timeoutMs);
+      waiter = (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      };
+    });
+    if (!result.ok) throw result.error;
+    return parseMessage(result.event);
+  }
+
+  function parseMessage(event) {
+    const raw = typeof event.data === "string" ? event.data : String(event.data ?? "");
+    try {
+      return JSON.parse(raw);
+    } catch {
+      throw new BadResponseError("The Thyreos session returned a response that was not JSON.");
+    }
+  }
+
+  return { waitOpen, readJson };
+}
+
+export function createThyreosClient({
+  apiBase = TESTNET_HTTP_BASE,
+  relayBase = "",
+  faucetUrl = FAUCET_DRIP_URL,
+  fetchImpl = globalThis.fetch,
+  webSocketImpl = globalThis.WebSocket,
+  sessionTimeoutMs = 30000,
+} = {}) {
+  if (typeof fetchImpl !== "function") {
+    throw new NetworkError("A fetch implementation is required.");
+  }
+
+  const api = trimBase(apiBase);
+  const relay = trimBase(relayBase);
+
+  async function request(url, init) {
+    let response;
+    try {
+      response = await fetchImpl(url, init);
+    } catch (cause) {
+      throw new NetworkError(`Network request failed for ${url}.`, cause);
+    }
+    return response;
+  }
+
+  async function getJson(url) {
+    const response = await request(url, { method: "GET", headers: { accept: "application/json" } });
+    const body = await readJson(response);
+    if (!response.ok) {
+      throw new BadResponseError(body.error || `Request failed with HTTP ${response.status}.`, {
+        status: response.status,
+        body,
+      });
+    }
+    return body;
+  }
+
+  async function getHeight() {
+    const body = await getJson(`${api}/v1/height`);
+    const chainId = String(body.chainId || "").toLowerCase();
+    const networkId = Number(body.networkId);
+    if (chainId !== PINNED_CHAIN_ID || networkId !== PINNED_NETWORK_ID) {
+      throw new ChainMismatchError(
+        "The HTTP API reported a chain id or network id that does not match the pinned Thyreos testnet.",
+      );
+    }
+    if (!Number.isInteger(body.height) && typeof body.height !== "number") {
+      throw new BadResponseError("Height response is missing a numeric height.", { body });
+    }
+    return {
+      chainId,
+      networkId,
+      height: Number(body.height),
+    };
+  }
+
+  async function getBalance(address) {
+    const addr = normalizeAddress(address);
+    const body = await getJson(`${api}/v1/balance/${addr}`);
+    if (body.amount === undefined || body.amount === null) {
+      throw new BadResponseError("Balance response is missing amount.", { body });
+    }
+    return {
+      address: addr,
+      amount: String(body.amount),
+      height: body.height,
+      label: body.label,
+      raw: body,
+    };
+  }
+
+  async function getNonce(address) {
+    const addr = normalizeAddress(address);
+    const body = await getJson(`${api}/v1/nonce/${addr}`);
+    const confirmed = Number(body.confirmed);
+    const pending = Number(body.pending);
+    if (!Number.isInteger(confirmed) || confirmed < 0) {
+      throw new BadResponseError("Nonce response is missing a confirmed nonce.", { body });
+    }
+    const next = Number.isInteger(pending) && pending > confirmed ? pending : confirmed;
+    return {
+      address: addr,
+      confirmed,
+      pending: Number.isInteger(pending) ? pending : 0,
+      nonce: next,
+      raw: body,
+    };
+  }
+
+  async function requestFaucetDrip(address) {
+    const addr = normalizeAddress(address);
+    const response = await request(faucetUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ address: addr }),
+    });
+    const body = await readJson(response);
+    if (!response.ok || body.ok === false) {
+      throw new SubmitRejectedError(faucetFriendlyMessage(body), {
+        status: response.status,
+        body,
+        code: body.error || "",
+      });
+    }
+    return body;
+  }
+
+  async function fetchChallenge() {
+    const body = await getJson(`${relay}/api/thyreos/challenge`);
+    const chainId = String(body.chainId || "").toLowerCase();
+    const challenge = String(body.challenge || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^0x/, "");
+    if (chainId !== PINNED_CHAIN_ID) {
+      throw new ChainMismatchError("Challenge response chain id does not match the pinned testnet.");
+    }
+    if (challenge.length !== 64 || /[^0-9a-f]/.test(challenge)) {
+      throw new BadResponseError("Challenge response is missing a 32-byte nonce.", { body });
+    }
+    return { chainId, challenge };
+  }
+
+  async function submitOnSession({ wallet, payload, kind }) {
+    if (typeof webSocketImpl !== "function") {
+      throw new NetworkError(
+        kind === "transfer"
+          ? "A WebSocket implementation is required to submit a transfer."
+          : "A WebSocket implementation is required to submit an anchor.",
+      );
+    }
+
+    const sessionUrl = resolveSessionUrl(relay);
+    let ws;
+    let inbox;
+    try {
+      ws = new webSocketImpl(sessionUrl);
+      inbox = createSocketInbox(ws);
+    } catch (cause) {
+      throw new NetworkError("The Thyreos testnet session could not be opened.", cause);
+    }
+
+    let body;
+    try {
+      await inbox.waitOpen(sessionTimeoutMs);
+      const challengeMsg = await inbox.readJson(sessionTimeoutMs);
+      const chainId = String(challengeMsg.chainId || "").toLowerCase();
+      const challengeNonce = String(challengeMsg.challenge || "")
+        .trim()
+        .toLowerCase()
+        .replace(/^0x/, "");
+      if (challengeMsg.type && challengeMsg.type !== "challenge") {
+        throw new BadResponseError("Session did not start with a challenge.", { body: challengeMsg });
+      }
+      if (chainId !== PINNED_CHAIN_ID) {
+        throw new ChainMismatchError("Challenge response chain id does not match the pinned testnet.");
+      }
+      if (challengeNonce.length !== 64 || /[^0-9a-f]/.test(challengeNonce)) {
+        throw new BadResponseError("Challenge response is missing a 32-byte nonce.", {
+          body: challengeMsg,
+        });
+      }
+
+      const signedHandshake = signHandshake({
+        wallet,
+        chainIdHex: chainId,
+        challengeNonce,
+      });
+      ws.send(
+        JSON.stringify({
+          type: "submit",
+          publicKey: wallet.publicKeyHex || bytesToHex(wallet.publicKey),
+          handshakeSignature: signedHandshake.signatureHex,
+          challengeNonce,
+          ...payload,
+        }),
+      );
+      body = await inbox.readJson(sessionTimeoutMs);
+    } finally {
+      try {
+        ws.close();
+      } catch {
+        // Ignore close errors after the session result.
+      }
+    }
+
+    if (!body || body.ok === false) {
+      const friendly = submitFriendlyMessage(body || {}, 400, kind);
+      throw new SubmitRejectedError(friendly.message, {
+        status: 400,
+        body,
+        code: friendly.code,
+      });
+    }
+    return body;
+  }
+
+  async function submitZeroAmountAnchor({ wallet, commitmentHex, nonce } = {}) {
+    if (!wallet) {
+      throw new WalletError("bad_wallet", "A throwaway wallet is required to submit an anchor.");
+    }
+    const height = await getHeight();
+    const commit = String(commitmentHex || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^0x/, "");
+    if (commit.length !== 64 || /[^0-9a-f]/.test(commit)) {
+      throw new WalletError("bad_commitment", "Commitment must be 64 hex characters.");
+    }
+
+    let useNonce = nonce;
+    if (useNonce === undefined || useNonce === null) {
+      const nonceInfo = await getNonce(wallet.addressHex || bytesToHex(wallet.address));
+      useNonce = nonceInfo.nonce;
+    }
+
+    const signedAnchor = signAnchor({
+      wallet,
+      chainIdHex: height.chainId,
+      commitment: commit,
+      nonce: useNonce,
+    });
+    const sender = wallet.address ?? deriveThyreosAddress(wallet.publicKey);
+    const anchorMessage = buildAnchorMessage({
+      chainIdHex: height.chainId,
+      senderAddress: sender,
+      commitment: commit,
+      nonce: useNonce,
+    });
+    const localTxId = bytesToHex(computeAnchorTxId(anchorMessage));
+
+    const body = await submitOnSession({
+      wallet,
+      kind: "anchor",
+      payload: {
+        commitment: commit,
+        nonce: Number(useNonce),
+        anchorSignature: signedAnchor.signatureHex,
+      },
+    });
+    const returnedTx = String(body.tx || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^0x/, "");
+    if (returnedTx !== localTxId) {
+      throw new TxMismatchError("The node returned a transaction id that does not match the local anchor id.", {
+        localTxId,
+        returnedTx,
+        body,
+      });
+    }
+    return {
+      ok: true,
+      tx: returnedTx,
+      localTxId,
+      nonce: Number(useNonce),
+      commitment: commit,
+      height: height.height,
+    };
+  }
+
+  function normalizeAmount(amount) {
+    const text = String(amount ?? "").trim();
+    if (!/^[0-9]+$/.test(text)) {
+      throw new WalletError("bad_amount", "Amount must be a positive integer.");
+    }
+    const value = BigInt(text);
+    if (value <= 0n) {
+      throw new WalletError("zero_amount", "Transfer amount must be greater than zero.");
+    }
+    if (value > 0xffffffffffffffffffffffffffffffffn) {
+      throw new WalletError("bad_amount", "Amount must fit in an unsigned 128-bit integer.");
+    }
+    return value.toString(10);
+  }
+
+  async function submitTransfer({ wallet, toHex, amount, nonce } = {}) {
+    if (!wallet) {
+      throw new WalletError("bad_wallet", "A throwaway wallet is required to submit a transfer.");
+    }
+    const height = await getHeight();
+    const to = String(toHex || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^0x/, "");
+    if (to.length !== 64 || /[^0-9a-f]/.test(to)) {
+      throw new WalletError("bad_address", "Recipient must be 64 hex characters.");
+    }
+    const amountText = normalizeAmount(amount);
+
+    let useNonce = nonce;
+    if (useNonce === undefined || useNonce === null) {
+      const nonceInfo = await getNonce(wallet.addressHex || bytesToHex(wallet.address));
+      useNonce = nonceInfo.nonce;
+    }
+
+    const signedTransfer = signTransfer({
+      wallet,
+      chainIdHex: height.chainId,
+      toAddress: to,
+      amount: amountText,
+      nonce: useNonce,
+    });
+    const sender = wallet.address ?? deriveThyreosAddress(wallet.publicKey);
+    const transferMessage = buildTransferMessage({
+      chainIdHex: height.chainId,
+      fromAddress: sender,
+      toAddress: to,
+      amount: amountText,
+      nonce: useNonce,
+    });
+    const localTxId = bytesToHex(computeTransferTxId(transferMessage));
+
+    const body = await submitOnSession({
+      wallet,
+      kind: "transfer",
+      payload: {
+        to,
+        amount: amountText,
+        nonce: Number(useNonce),
+        transferSignature: signedTransfer.signatureHex,
+      },
+    });
+    const returnedTx = String(body.tx || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^0x/, "");
+    if (returnedTx !== localTxId) {
+      throw new TxMismatchError("The node returned a transaction id that does not match the local transfer id.", {
+        localTxId,
+        returnedTx,
+        body,
+      });
+    }
+    return {
+      ok: true,
+      tx: returnedTx,
+      localTxId,
+      nonce: Number(useNonce),
+      to,
+      amount: amountText,
+      height: height.height,
+    };
+  }
+
+  async function getBlock(height) {
+    const text = String(height ?? "").trim();
+    if (!/^[0-9]+$/.test(text)) {
+      throw new BadResponseError("Block height must be a non-negative integer.");
+    }
+    const value = Number(text);
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new BadResponseError("Block height must be a non-negative integer.");
+    }
+    return getJson(`${relay}/api/thyreos/block/${value}`);
+  }
+
+  async function getTransaction(txHash) {
+    const hash = normalizeTxHash(txHash);
+    const body = await getJson(`${api}/v1/tx/${hash}`);
+    let commitment = null;
+    if (typeof body.payload === "string" && body.payload.length === 240) {
+      commitment = bytesToHex(extractCommitmentFromTxPayload(body.payload));
+    }
+    return { ...body, tx: body.tx || hash, commitment };
+  }
+
+  async function getFinality(txHash) {
+    const hash = normalizeTxHash(txHash);
+    return getJson(`${api}/v1/finality/${hash}`);
+  }
+
+  async function waitForInclusion(txHash, opts = {}) {
+    const timeoutMs = Number(opts.timeoutMs ?? 60000);
+    const intervalMs = Number(opts.intervalMs ?? 1000);
+    const started = Date.now();
+    let last = null;
+    while (Date.now() - started <= timeoutMs) {
+      last = await getTransaction(txHash);
+      if (last.included === true) {
+        const finality = await getFinality(txHash);
+        return { transaction: last, finality };
+      }
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    }
+    throw new BadResponseError("Timed out waiting for the transaction to be included.", {
+      tx: txHash,
+      last,
+    });
+  }
+
+  return {
+    getHeight,
+    getBalance,
+    getNonce,
+    requestFaucetDrip,
+    submitZeroAmountAnchor,
+    submitTransfer,
+    getBlock,
+    getTransaction,
+    getFinality,
+    waitForInclusion,
+    fetchChallenge,
+  };
+}
+
+export { extractCommitmentFromTxPayload, hexToBytes };
