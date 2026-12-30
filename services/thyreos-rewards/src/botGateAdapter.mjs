@@ -17,6 +17,7 @@ import {
   verifyRegisteredBot,
 } from "../../../bot_registration/src/botGate.mjs";
 import { assertVerifyOnly } from "../../../bot_registration/src/botIdentity.mjs";
+import { DEFAULT_PROOF_SKEW_SECONDS, replayStoreKey, replayTtlSeconds } from "../../../bot_registration/src/replayStore.mjs";
 import {
   createKvStampStore,
   createSnapshotStampStore,
@@ -38,7 +39,8 @@ import {
 export const BOT_GATE_MODES = Object.freeze(["off", "observe", "enforce"]);
 export const DEFAULT_ROSTER_KV_KEY = "agentbv-bot-roster";
 export const DEFAULT_ATTESTOR_VK_KV_KEY = "agentbv-attestor-vk";
-const DEFAULT_REPLAY_TTL_SECONDS = 600;
+// The proof is still valid at the final second of its skew window.
+const DEFAULT_REPLAY_TTL_SECONDS = replayTtlSeconds(DEFAULT_PROOF_SKEW_SECONDS) + 1;
 const REPLAY_KEY_PREFIX = "rewards:bot-replay:";
 const EXTRA_FORBIDDEN_KEY_FIELDS = new Set([
   "secretkey",
@@ -389,26 +391,43 @@ export function createLedgerReplayStore(storage, { now = () => Date.now() } = {}
     });
   }
   return {
-    async consume({ botAddressHex, proofNonce, ttlSeconds } = {}) {
-      const addr = normalizeHex(botAddressHex, 32);
-      const nonce = typeof proofNonce === "string" ? proofNonce.trim().toLowerCase() : "";
-      if (!addr || !nonce) {
-        return { ok: false, code: "bad_bot_proof", reason: "Missing bot address or proof nonce." };
+    async consume({ botAddressHex, proofNonce, ttlSeconds, proofSkewSeconds, proofTimestamp, verifiedAtSec } = {}) {
+      let replayKey;
+      try {
+        replayKey = replayStoreKey(botAddressHex, proofNonce);
+      } catch (err) {
+        return { ok: false, code: "bad_bot_proof", reason: err?.message || "Invalid bot address or proof nonce." };
       }
-      const key = `${REPLAY_KEY_PREFIX}${addr}:${nonce}`;
+      const key = REPLAY_KEY_PREFIX + replayKey;
+      // Entries written before nonce normalization may still use a 0x prefix.
+      const [addr, nonce] = replayKey.split(":");
+      const legacyKey = REPLAY_KEY_PREFIX + addr + ":0x" + nonce;
       const nowSec = Math.floor(now() / 1000);
       const existing = await storage.get(key);
-      if (existing && Number(existing.expiresAtSec || 0) > nowSec) {
-        return {
-          ok: false,
-          code: "proof_replayed",
-          reason: "This bot proof nonce was already used.",
-        };
+      const legacy = await storage.get(legacyKey);
+      const checkSec = Number.isFinite(verifiedAtSec) ? Math.min(nowSec, verifiedAtSec) : nowSec;
+      for (const entry of [existing, legacy]) {
+        if (entry && Number(entry.expiresAtSec || 0) > checkSec) {
+          return {
+            ok: false,
+            code: "proof_replayed",
+            reason: "This bot proof nonce was already used.",
+          };
+        }
       }
-      const ttl = Math.max(Number(ttlSeconds) || 0, DEFAULT_REPLAY_TTL_SECONDS);
+      const ttl = Math.max(Number(ttlSeconds) || 0, DEFAULT_REPLAY_TTL_SECONDS, replayTtlSeconds(proofSkewSeconds) + 1);
+      let expiresAtSec = nowSec + ttl;
+      if (Number.isFinite(proofTimestamp)) {
+        const skew = Number(proofSkewSeconds);
+        const effectiveSkew = Number.isFinite(skew) && skew >= 0 ? skew : DEFAULT_PROOF_SKEW_SECONDS;
+        expiresAtSec = Math.max(expiresAtSec, proofTimestamp + effectiveSkew + 1);
+      }
+      if (Number.isFinite(verifiedAtSec)) {
+        expiresAtSec = Math.max(expiresAtSec, verifiedAtSec + ttl);
+      }
       await storage.put(key, {
         usedAtSec: nowSec,
-        expiresAtSec: nowSec + ttl,
+        expiresAtSec,
       });
       return { ok: true };
     },
@@ -808,7 +827,15 @@ export function createRewardsBotGate({
             botProof: validatedProof.botProof,
             now: nowSec,
             store: stampStore,
-            replayStore,
+            replayStore: {
+              consume(args) {
+                return replayStore.consume({
+                  ...args,
+                  proofTimestamp: Number(validatedProof.botProof.timestamp),
+                  verifiedAtSec: nowSec,
+                });
+              },
+            },
             trustedAttestorVkHex: deps.trustedAttestorVkHex,
             denylist: parsedDenylist,
             verifyOnChain: false,

@@ -64,6 +64,7 @@ Nothing is funded by this repository. Do not add minting; fund strictly from an 
 
 ```bash
 cd services/thyreos-rewards
+npm install --prefix ../../bot_registration
 npm install
 npm test
 ```

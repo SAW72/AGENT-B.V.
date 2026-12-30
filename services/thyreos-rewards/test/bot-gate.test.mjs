@@ -1189,3 +1189,132 @@ test("a historical stamp address of a roster bot stays enforced after the curren
   assert.ok((status.matchedKeys || []).includes(historical.address));
   assert.ok(loaded);
 });
+
+async function createReplayRegressionFixture() {
+  let clockMs = NOW_MS;
+  const attestor = generateWallet();
+  const bot = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-replay-regression", botWallet: bot, attestor, store });
+  const storage = new MemoryStorage();
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: store,
+    rosterStore: createSnapshotRosterStore({ version: 1, bots: [{ botId: "synth-replay-regression", address: bot.address }] }),
+    replayStore: createLedgerReplayStore(storage, { now: () => clockMs }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const commitment = computeBotGateCommitment({
+    app: "agent-bv",
+    action: BOT_GATE_ACTIONS.challengeCreate,
+    pathParams: {},
+    body: { purpose: "session", publicKey: bot.publicKeyHex },
+  });
+  return {
+    bot,
+    storage,
+    setSecond(offset) {
+      clockMs = NOW_MS + offset * 1000;
+    },
+    proof(offset = 0) {
+      return makeBotGateProof(bot, BOT_GATE_ACTIONS.challengeCreate, NOW_MS + offset * 1000, commitment);
+    },
+    check(botGate) {
+      return gate.checkRequest({
+        candidateAddresses: [bot.address],
+        botGate,
+        expectedAction: BOT_GATE_ACTIONS.challengeCreate,
+        expectedCommitment: commitment,
+        nowMs: clockMs,
+      });
+    },
+  };
+}
+
+function withNonce(proof, transform) {
+  const copy = structuredClone(proof);
+  copy.botProof.nonce = transform(copy.botProof.nonce);
+  return copy;
+}
+
+test("replay store treats prefixed, uppercase, and plain proof nonces as the same nonce", async () => {
+  for (const firstPrefixed of [false, true]) {
+    const f = await createReplayRegressionFixture();
+    const proof = f.proof();
+    const first = await f.check(firstPrefixed ? withNonce(proof, (n) => "0x" + n) : proof);
+    assert.equal(first.ok, true, JSON.stringify(first));
+
+    const same = await f.check(firstPrefixed ? withNonce(proof, (n) => "0x" + n) : proof);
+    assert.equal(same.ok, false, JSON.stringify(same));
+    assert.equal(same.code, "proof_replayed");
+
+    const variants = [
+      withNonce(proof, (n) => n),
+      withNonce(proof, (n) => "0x" + n),
+      withNonce(proof, (n) => "0X" + n.toUpperCase()),
+      withNonce(proof, (n) => n.toUpperCase()),
+    ];
+    for (const variant of variants) {
+      const replay = await f.check(variant);
+      assert.equal(replay.ok, false, JSON.stringify(replay));
+      assert.equal(replay.code, "proof_replayed");
+    }
+  }
+});
+
+test("replay store rejects invalid proof nonces without storing them", async () => {
+  const storage = new MemoryStorage();
+  const replay = createLedgerReplayStore(storage, { now: () => NOW_MS });
+  const bot = generateWallet();
+  const invalid = [
+    undefined,
+    null,
+    "",
+    "ab".repeat(7),
+    "ab".repeat(65),
+    "ab".repeat(8) + "a",
+    "zz".repeat(8),
+    "0x",
+    "0x0x" + "ab".repeat(8),
+    "0x" + "ab".repeat(7),
+    "0x" + "zz".repeat(8),
+  ];
+  for (const proofNonce of invalid) {
+    const result = await replay.consume({ botAddressHex: bot.address, proofNonce });
+    assert.equal(result.ok, false, String(proofNonce));
+    assert.equal(result.code, "bad_bot_proof", String(proofNonce));
+  }
+  for (const proofNonce of ["ab".repeat(8), "0x" + "cd".repeat(64)]) {
+    const result = await replay.consume({ botAddressHex: bot.address, proofNonce });
+    assert.equal(result.ok, true, String(proofNonce));
+  }
+});
+
+test("replay record outlasts the final valid second of a future-dated proof", async () => {
+  const f = await createReplayRegressionFixture();
+  const proof = f.proof(300);
+  const first = await f.check(proof);
+  assert.equal(first.ok, true, JSON.stringify(first));
+
+  const entry = await f.storage.get("rewards:bot-replay:" + f.bot.address + ":" + proof.botProof.nonce);
+  assert.ok(entry);
+  assert.ok(entry.expiresAtSec > NOW_SEC + 600, JSON.stringify(entry));
+
+  for (const offset of [300, 599, 600]) {
+    f.setSecond(offset);
+    const replay = await f.check(proof);
+    assert.equal(replay.ok, false, JSON.stringify(replay));
+    assert.equal(replay.code, "proof_replayed", "offset " + offset);
+  }
+
+  f.setSecond(601);
+  const expired = await f.check(proof);
+  assert.equal(expired.ok, false, JSON.stringify(expired));
+  assert.equal(expired.code, "proof_expired");
+
+  const reused = await createLedgerReplayStore(f.storage, { now: () => NOW_MS + 601000 }).consume({
+    botAddressHex: f.bot.address,
+    proofNonce: proof.botProof.nonce,
+  });
+  assert.equal(reused.ok, true, JSON.stringify(reused));
+});
