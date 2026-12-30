@@ -13,13 +13,13 @@
 
 import {
   checkRegisteredBotStatus,
+  isRegisteredBotSessionResult,
   verifyRegisteredBot,
 } from "../../../bot_registration/src/botGate.mjs";
 import { assertVerifyOnly } from "../../../bot_registration/src/botIdentity.mjs";
 import {
   createKvStampStore,
   createSnapshotStampStore,
-  knownBotAddressInStore,
 } from "../../../bot_registration/src/stampStore.mjs";
 import {
   ML_DSA_87_PUBLIC_KEY_LEN,
@@ -27,6 +27,7 @@ import {
 } from "./constants.mjs";
 import {
   bytesToHex,
+  canonicalJson,
   deriveThyreosAddress,
   hexToBytes,
   isAllZeroHex,
@@ -435,6 +436,80 @@ function parseDenylistJson(raw) {
   return parsed;
 }
 
+export const BOT_GATE_COMMITMENT_DOMAIN = "thyreos-rewards/bot-gate-commitment/v1";
+
+function commitmentError(message) {
+  return Object.assign(new Error(message), { code: "invalid_request", status: 400 });
+}
+
+/**
+ * Canonical request commitment that botProof.commitment must equal.
+ *
+ * canonical = canonicalJson({
+ *   domain: "thyreos-rewards/bot-gate-commitment/v1",
+ *   app,
+ *   action,
+ *   pathParams,
+ *   body,                       // request body with the top-level botGate field removed
+ *   ...(challengeMessage === undefined ? {} : { challengeMessage }),
+ * })
+ * commitment = lowercase hex SHA-256 of the UTF-8 bytes of canonical.
+ *
+ * canonicalJson sorts object keys by UTF-16 code unit order, writes no whitespace,
+ * drops object members whose value is undefined, keeps array order, and encodes
+ * strings, numbers, booleans, and null as JSON.stringify does (-0 becomes 0).
+ * pathParams is {} when the route has no path parameter, { challengeId } for
+ * challenge completion, and { actionId } for submission, evidence, and appeal.
+ * challengeMessage is included only for challenge completion and is the exact
+ * message string returned by POST /v1/challenges for that challenge.
+ */
+export function computeBotGateCommitment({ app, action, pathParams = {}, body = {}, challengeMessage } = {}) {
+  if (typeof app !== "string" || app === "") throw commitmentError("Bot gate commitment requires the app name.");
+  if (typeof action !== "string" || action === "") throw commitmentError("Bot gate commitment requires the route action.");
+  if (pathParams === null || typeof pathParams !== "object" || Array.isArray(pathParams)) {
+    throw commitmentError("Bot gate commitment pathParams must be an object.");
+  }
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    throw commitmentError("Bot gate commitment body must be a JSON object.");
+  }
+  const stripped = {};
+  for (const [key, value] of Object.entries(body)) {
+    if (key === "botGate") continue;
+    stripped[key] = value;
+  }
+  const payload = {
+    domain: BOT_GATE_COMMITMENT_DOMAIN,
+    app,
+    action,
+    pathParams: { ...pathParams },
+    body: stripped,
+  };
+  if (challengeMessage !== undefined) {
+    if (typeof challengeMessage !== "string" || challengeMessage === "") {
+      throw commitmentError("Bot gate commitment challengeMessage must be the challenge message string.");
+    }
+    payload.challengeMessage = challengeMessage;
+  }
+  return sha256Hex(canonicalJson(payload));
+}
+
+function recordAddresses(record) {
+  const out = new Set();
+  const add = (raw) => {
+    const addr = normalizeHex(raw, 32);
+    if (addr && !isAllZeroHex(addr)) out.add(addr);
+  };
+  if (!record || typeof record !== "object") return out;
+  add(record.botAddress);
+  add(record.identityPreimage?.botAddress);
+  for (const entry of Array.isArray(record.history) ? record.history : []) {
+    if (!entry || typeof entry !== "object") continue;
+    add(entry.botAddress);
+    add(entry.identityPreimage?.botAddress);
+  }
+  return out;
+}
+
 export function validateBotGateProofInput(botGate) {
   if (botGate === undefined || botGate === null) return null;
   if (typeof botGate !== "object" || Array.isArray(botGate)) {
@@ -561,24 +636,73 @@ export function createRewardsBotGate({
     return { trustedAttestorVkHex, rosterAddresses };
   }
 
-  async function findMatchedRosterKeys(candidateAddresses, rosterAddresses) {
-    const normalized = new Set();
+  /**
+   * Enforcement set: the durable roster, plus historical addresses recorded in the
+   * stamp store for a bot whose current or historical address is on that roster.
+   * A stamp alone never makes an outside bot a roster bot.
+   */
+  async function loadEnforcementSet(rosterAddresses) {
+    const enforced = new Set(rosterAddresses);
+    if (typeof stampStore.listRecords !== "function") return enforced;
+    const records = await stampStore.listRecords();
+    if (!Array.isArray(records)) {
+      throw Object.assign(new Error("Stamp store records are unreadable."), { code: "bot_gate_unconfigured" });
+    }
+    for (const record of records) {
+      if (!record || typeof record !== "object") {
+        throw Object.assign(new Error("Stamp record is unreadable."), { code: "bot_gate_unconfigured" });
+      }
+      assertVerifyOnlyStrict(record);
+      const addresses = recordAddresses(record);
+      let linked = false;
+      for (const addr of addresses) {
+        if (rosterAddresses.has(addr)) {
+          linked = true;
+          break;
+        }
+      }
+      if (linked) {
+        for (const addr of addresses) enforced.add(addr);
+      }
+    }
+    return enforced;
+  }
+
+  function matchedRosterKeys(candidateAddresses, enforced) {
+    const matched = [];
     for (const raw of candidateAddresses || []) {
       const addr = normalizeHex(raw, 32);
-      if (addr && !isAllZeroHex(addr)) normalized.add(addr);
-    }
-    const matched = [];
-    for (const addr of normalized) {
-      if (rosterAddresses.has(addr)) {
-        matched.push(addr);
-        continue;
-      }
-      const inStampStore = await knownBotAddressInStore(stampStore, addr);
-      if (inStampStore) {
-        matched.push(addr);
-      }
+      if (addr && !isAllZeroHex(addr) && enforced.has(addr) && !matched.includes(addr)) matched.push(addr);
     }
     return matched;
+  }
+
+  /**
+   * Which involved roster key must sign the bot proof.
+   * If the request's own agent key is an involved roster key, that agent key must prove.
+   * Otherwise, if any other involved agent key is a roster key, the lowest such address must prove.
+   * Otherwise the lowest involved roster key must prove.
+   */
+  function requiredProofKey(matchedKeys, agentAddresses, requestAgentAddress) {
+    const matched = new Set(matchedKeys);
+    const requestAgent = normalizeHex(requestAgentAddress, 32);
+    if (requestAgent && matched.has(requestAgent)) return requestAgent;
+    const agents = [];
+    for (const raw of agentAddresses || []) {
+      const addr = normalizeHex(raw, 32);
+      if (addr && matched.has(addr) && !agents.includes(addr)) agents.push(addr);
+    }
+    if (agents.length > 0) return agents.sort()[0];
+    return [...matchedKeys].sort()[0];
+  }
+
+  function statusAccepted(status, requestedAddress) {
+    return Boolean(
+      status &&
+        status.ok === true &&
+        status.kind === "status" &&
+        normalizeHex(status.botAddress, 32) === requestedAddress,
+    );
   }
 
   return {
@@ -608,7 +732,15 @@ export function createRewardsBotGate({
      * Enforces verifyRegisteredBot (with replay guard, verifyOnChain: false) + status checks
      * for every roster key involved in the request.
      */
-    async checkRequest({ candidateAddresses, botGate, expectedAction, nowMs }) {
+    async checkRequest({
+      candidateAddresses,
+      agentAddresses = [],
+      requestAgentAddress = null,
+      botGate,
+      expectedAction,
+      expectedCommitment,
+      nowMs,
+    }) {
       const validatedProof = validateBotGateProofInput(botGate);
       if (parsedMode.valid && parsedMode.mode === "off") {
         return { ok: true, enforced: false, observedFailure: null, matchedKeys: [], verifiedBot: null };
@@ -623,17 +755,11 @@ export function createRewardsBotGate({
         };
       }
 
-      const allCandidates = [...(candidateAddresses || [])];
-      if (validatedProof?.botPublicKeyHex) {
-        const pk = normalizeHex(validatedProof.botPublicKeyHex, ML_DSA_87_PUBLIC_KEY_LEN);
-        if (pk) allCandidates.push(deriveThyreosAddress(pk));
-      }
-
       let deps;
       let matchedKeys;
       try {
         deps = await loadDependencies({ requireReplayStore: true });
-        matchedKeys = await findMatchedRosterKeys(allCandidates, deps.rosterAddresses);
+        matchedKeys = matchedRosterKeys(candidateAddresses, await loadEnforcementSet(deps.rosterAddresses));
       } catch (err) {
         const failure = {
           ok: false,
@@ -655,8 +781,18 @@ export function createRewardsBotGate({
       const nowSec = Math.floor(nowMs / 1000);
       let failure = null;
       let verifiedBot = null;
+      const proofKey = requiredProofKey(matchedKeys, agentAddresses, requestAgentAddress);
+      const commitment = normalizeHex(expectedCommitment, 32);
 
-      if (!validatedProof) {
+      if (!commitment || isAllZeroHex(commitment)) {
+        failure = {
+          ok: false,
+          unconfigured: true,
+          code: "bot_gate_unconfigured",
+          reason: "Bot gate request commitment was not computed.",
+          matchedKeys,
+        };
+      } else if (!validatedProof) {
         failure = {
           ok: false,
           unconfigured: false,
@@ -677,6 +813,7 @@ export function createRewardsBotGate({
             denylist: parsedDenylist,
             verifyOnChain: false,
             expectedAction,
+            expectedCommitment: commitment,
           });
         } catch (err) {
           failure = {
@@ -687,7 +824,7 @@ export function createRewardsBotGate({
             matchedKeys,
           };
         }
-        if (!failure && (!verified || !verified.ok)) {
+        if (!failure && (!verified || !verified.ok || !isRegisteredBotSessionResult(verified))) {
           const isUnconfigured = verified?.code === "gate_unconfigured";
           failure = {
             ok: false,
@@ -698,12 +835,22 @@ export function createRewardsBotGate({
           };
         } else if (!failure) {
           const provenAddress = normalizeHex(verified.botAddress, 32);
-          if (!matchedKeys.includes(provenAddress)) {
+          const proofPublicKey = normalizeHex(validatedProof.botPublicKeyHex, ML_DSA_87_PUBLIC_KEY_LEN);
+          const derivedProofAddress = proofPublicKey ? deriveThyreosAddress(proofPublicKey) : null;
+          if (provenAddress !== proofKey || derivedProofAddress !== proofKey) {
             failure = {
               ok: false,
               unconfigured: false,
               code: "bot_key_mismatch",
-              reason: "botGate proof key does not match any roster key involved in this request.",
+              reason: "botGate proof must be signed by the roster key required for this request.",
+              matchedKeys,
+            };
+          } else if (normalizeHex(validatedProof.botProof?.commitment, 32) !== commitment) {
+            failure = {
+              ok: false,
+              unconfigured: false,
+              code: "bad_bot_proof",
+              reason: "botProof.commitment does not match this request.",
               matchedKeys,
             };
           } else {
@@ -736,12 +883,15 @@ export function createRewardsBotGate({
             };
             break;
           }
-          if (!status || !status.ok) {
+          if (!statusAccepted(status, addr)) {
+            const mismatch = Boolean(status?.ok);
             failure = {
               ok: false,
               unconfigured: status?.code === "gate_unconfigured",
-              code: status?.code || "bot_gate_denied",
-              reason: status?.reason || `Roster key ${addr} does not have a valid current stamp.`,
+              code: mismatch ? "bot_key_mismatch" : status?.code || "bot_gate_denied",
+              reason: mismatch
+                ? "Status result for roster key " + addr + " is not a status result for that address."
+                : status?.reason || "Roster key " + addr + " does not have a valid current stamp.",
               matchedKeys,
             };
             break;
@@ -781,7 +931,7 @@ export function createRewardsBotGate({
       let matchedKeys;
       try {
         deps = await loadDependencies({ requireReplayStore: true });
-        matchedKeys = await findMatchedRosterKeys(candidateAddresses, deps.rosterAddresses);
+        matchedKeys = matchedRosterKeys(candidateAddresses, await loadEnforcementSet(deps.rosterAddresses));
       } catch (err) {
         const failure = {
           ok: false,
@@ -822,12 +972,15 @@ export function createRewardsBotGate({
           };
           break;
         }
-        if (!status || !status.ok) {
+        if (!statusAccepted(status, addr)) {
+          const mismatch = Boolean(status?.ok);
           failure = {
             ok: false,
             unconfigured: status?.code === "gate_unconfigured",
-            code: status?.code || "bot_gate_denied",
-            reason: status?.reason || `Roster key ${addr} does not have a valid current stamp.`,
+            code: mismatch ? "bot_key_mismatch" : status?.code || "bot_gate_denied",
+            reason: mismatch
+              ? "Status result for roster key " + addr + " is not a status result for that address."
+              : status?.reason || "Roster key " + addr + " does not have a valid current stamp.",
             matchedKeys,
           };
           break;

@@ -25,6 +25,7 @@ import {
 import {
   BOT_GATE_ACTIONS,
   buildRewardsBotGateFromEnv,
+  computeBotGateCommitment,
   createLedgerReplayStore,
   createRewardsBotGate,
   createSnapshotRosterStore,
@@ -42,17 +43,21 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const NOW_MS = Date.UTC(2026, 11, 29, 12, 0, 0);
 const NOW_SEC = Math.floor(NOW_MS / 1000);
 
+const walletsByPublicKey = new Map();
+
 function generateWallet() {
   const keys = ml_dsa87.keygen();
   const publicKeyHex = bytesToHex(keys.publicKey);
   const address = deriveThyreosAddress(keys.publicKey);
-  return {
+  const wallet = {
     publicKey: keys.publicKey,
     secretKey: keys.secretKey,
     publicKeyHex,
     address,
     addressHex: address,
   };
+  walletsByPublicKey.set(publicKeyHex, wallet);
+  return wallet;
 }
 
 function toBase64(bytes) {
@@ -116,16 +121,37 @@ async function issueSyntheticStamp({ profileId, botWallet, attestor, store, nowS
   return await store.loadStampByBotAddress(botWallet.address);
 }
 
-function makeBotGateProof(botWallet, action, nowMs = NOW_MS) {
+function makeBotGateProof(botWallet, action, nowMs = NOW_MS, commitment = undefined) {
+  const botProof = createBotAuthProof({
+    botWallet,
+    action,
+    nonce: randomHex(16),
+    timestamp: Math.floor(nowMs / 1000),
+    ...(commitment ? { commitment } : {}),
+  });
+  if (commitment) botProof.commitment = commitment;
   return {
     botPublicKeyHex: botWallet.publicKeyHex,
-    botProof: createBotAuthProof({
-      botWallet,
-      action,
-      nonce: randomHex(16),
-      timestamp: Math.floor(nowMs / 1000),
-    }),
+    botProof,
   };
+}
+
+function routeActionForPath(reqPath) {
+  if (reqPath === "/v1/challenges") return BOT_GATE_ACTIONS.challengeCreate;
+  if (/^\/v1\/challenges\/[^/]+\/complete$/.test(reqPath)) return BOT_GATE_ACTIONS.challengeComplete;
+  if (reqPath === "/v1/actions") return BOT_GATE_ACTIONS.actionRegister;
+  if (/^\/v1\/actions\/[^/]+\/submission$/.test(reqPath)) return BOT_GATE_ACTIONS.actionSubmit;
+  if (/^\/v1\/actions\/[^/]+\/evidence$/.test(reqPath)) return BOT_GATE_ACTIONS.actionEvidence;
+  if (/^\/v1\/actions\/[^/]+\/appeal$/.test(reqPath)) return BOT_GATE_ACTIONS.actionAppeal;
+  return null;
+}
+
+function pathParamsForPath(reqPath) {
+  const complete = reqPath.match(/^\/v1\/challenges\/([^/]+)\/complete$/);
+  if (complete) return { challengeId: complete[1] };
+  const action = reqPath.match(/^\/v1\/actions\/([^/]+)\/(submission|evidence|appeal)$/);
+  if (action) return { actionId: action[1] };
+  return {};
 }
 
 function makeFakeChain() {
@@ -204,7 +230,30 @@ function createGateHarness({ botGate, liveEnabled = true } = {}) {
   const operatorSecrets = { "op-1": "secret-op-1" };
   const handler = createRewardsHttpHandler({ service, appSecrets, operatorSecrets });
 
-  async function callApp({ app = "agent-bv", method = "POST", path: reqPath, body = null, session = null }) {
+  async function callApp({ app = "agent-bv", method = "POST", path: reqPath, body = null, session = null, bindBotGate = true }) {
+    if (bindBotGate && body && body.botGate && body.botGate.botProof && body.botGate.botProof.commitment === undefined) {
+      const signerWallet = walletsByPublicKey.get(body.botGate.botPublicKeyHex);
+      const action = routeActionForPath(reqPath);
+      if (signerWallet && action) {
+        let challengeMessage;
+        const complete = reqPath.match(/^\/v1\/challenges\/([^/]+)\/complete$/);
+        if (complete) {
+          const state = await service._loadState();
+          challengeMessage = state.challenges[complete[1]]?.message;
+        }
+        const commitment = computeBotGateCommitment({
+          app,
+          action,
+          pathParams: pathParamsForPath(reqPath),
+          body,
+          ...(challengeMessage === undefined ? {} : { challengeMessage }),
+        });
+        body = {
+          ...body,
+          botGate: makeBotGateProof(signerWallet, action, nowMs, commitment),
+        };
+      }
+    }
     const rawBody = body === null ? "" : JSON.stringify(body);
     const ts = String(Math.floor(nowMs / 1000));
     const nonce = randomHex(16);
@@ -602,48 +651,41 @@ test("enforce mode allows outside agents on operator attestation alone while enf
   assert.equal(noProofAction.body.error.details.gateCode, "bot_proof_required");
 
   // Replay protection: reusing the same botGate proof is rejected
-  const reusedProof = makeBotGateProof(rosterBot, BOT_GATE_ACTIONS.actionRegister, NOW_MS);
+  const replayBody = {
+    networkId: PINNED_NETWORK_ID,
+    chainId: PINNED_CHAIN_ID,
+    actionType: "stamp",
+    sender: rosterBot.address,
+    projectId: "proj-roster-ok",
+    details: {
+      botId: "synth-roster-1",
+      projectFingerprint: randomHex(32),
+      projectDescription: "Roster with proof",
+      revisionHash: randomHex(32),
+      changeDescription: "init",
+      sample: false, sourceChainId: 84532,
+    },
+  };
+  const reusedCommitment = computeBotGateCommitment({
+    app: "agent-bv",
+    action: BOT_GATE_ACTIONS.actionRegister,
+    pathParams: {},
+    body: replayBody,
+  });
+  const reusedProof = makeBotGateProof(rosterBot, BOT_GATE_ACTIONS.actionRegister, NOW_MS, reusedCommitment);
   const firstWithProof = await h.callApp({
     path: "/v1/actions",
     session: botSess,
-    body: {
-      networkId: PINNED_NETWORK_ID,
-      chainId: PINNED_CHAIN_ID,
-      actionType: "stamp",
-      sender: rosterBot.address,
-      projectId: "proj-roster-ok",
-      details: {
-        botId: "synth-roster-1",
-        projectFingerprint: randomHex(32),
-        projectDescription: "Roster with proof",
-        revisionHash: randomHex(32),
-        changeDescription: "init",
-        sample: false, sourceChainId: 84532,
-      },
-      botGate: reusedProof,
-    },
+    bindBotGate: false,
+    body: { ...replayBody, botGate: reusedProof },
   });
   assert.equal(firstWithProof.status, 201, JSON.stringify(firstWithProof.body));
 
   const replayed = await h.callApp({
     path: "/v1/actions",
     session: botSess,
-    body: {
-      networkId: PINNED_NETWORK_ID,
-      chainId: PINNED_CHAIN_ID,
-      actionType: "stamp",
-      sender: rosterBot.address,
-      projectId: "proj-roster-replay",
-      details: {
-        botId: "synth-roster-1",
-        projectFingerprint: randomHex(32),
-        projectDescription: "Replay attempt",
-        revisionHash: randomHex(32),
-        changeDescription: "init",
-        sample: false, sourceChainId: 84532,
-      },
-      botGate: reusedProof,
-    },
+    bindBotGate: false,
+    body: { ...replayBody, botGate: reusedProof },
   });
   assert.equal(replayed.status, 403, JSON.stringify(replayed.body));
   assert.equal(replayed.body.error.details.gateCode, "proof_replayed");
@@ -745,14 +787,14 @@ test("operator attestation remains required alongside the bot gate for roster bo
   await h.openSeason();
   const b = await h.provisionBuilder(rosterBot);
   const sess = await h.startSession(rosterBot, { proofWallet: rosterBot });
-  const agentId = await h.registerAgent(rosterBot, agentWallet, sess, { proofWallet: rosterBot });
+  const agentId = await h.registerAgent(rosterBot, agentWallet, sess, { proofWallet: agentWallet });
   const act = await h.submitConfirmedAction({
     wallet: rosterBot,
     session: sess,
     projectId: "proj-ms",
     agentId,
     milestones: ["B3"],
-    proofWallet: rosterBot,
+    proofWallet: agentWallet,
   });
   const b1Reward = act.submission.rewards.find((r) => r.rule === "B3");
   assert.ok(b1Reward);
@@ -787,7 +829,7 @@ test("operator attestation remains required alongside the bot gate for roster bo
         demoUrl: "https://example.test/demo",
         changeSummary: "Synthetic milestone evidence",
       },
-      botGate: makeBotGateProof(rosterBot, BOT_GATE_ACTIONS.actionEvidence, h.now()),
+      botGate: makeBotGateProof(agentWallet, BOT_GATE_ACTIONS.actionEvidence, h.now()),
     },
   });
   assert.equal(evRes.status, 202, JSON.stringify(evRes.body));
@@ -938,4 +980,212 @@ test("payment-time status check blocks signing, automatic retry, and manual rebr
   assert.equal(rebroadcastRefused.status, 409, JSON.stringify(rebroadcastRefused.body));
   assert.match(rebroadcastRefused.body.error.message, /bot registration gate/i);
   assert.equal(h.broadcasts.length, 0);
+});
+
+test("bot proof commitment is bound to the request and challenge message", async () => {
+  const attestor = generateWallet();
+  const rosterBot = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-bind", botWallet: rosterBot, attestor, store });
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: store,
+    rosterStore: createSnapshotRosterStore({ version: 1, bots: [{ botId: "synth-bind", address: rosterBot.address }] }),
+    replayStore: createLedgerReplayStore(new MemoryStorage(), { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const h = createGateHarness({ botGate: gate });
+  await h.openSeason();
+  await h.provisionBuilder(rosterBot);
+
+  const unbound = await h.callApp({
+    path: "/v1/challenges",
+    bindBotGate: false,
+    body: {
+      purpose: "session",
+      publicKey: rosterBot.publicKeyHex,
+      botGate: makeBotGateProof(rosterBot, BOT_GATE_ACTIONS.challengeCreate, NOW_MS),
+    },
+  });
+  assert.equal(unbound.status, 403, JSON.stringify(unbound.body));
+  assert.equal(unbound.body.error.details.gateCode, "bad_bot_proof");
+
+  const bodyA = { purpose: "session", publicKey: rosterBot.publicKeyHex };
+  const commitmentA = computeBotGateCommitment({
+    app: "agent-bv",
+    action: BOT_GATE_ACTIONS.challengeCreate,
+    pathParams: {},
+    body: bodyA,
+  });
+  const proofA = makeBotGateProof(rosterBot, BOT_GATE_ACTIONS.challengeCreate, NOW_MS, commitmentA);
+  const otherWallet = generateWallet();
+  const sessionForMismatch = await h.startSession(rosterBot, { proofWallet: rosterBot });
+  const wrongBody = await h.callApp({
+    path: "/v1/challenges",
+    session: sessionForMismatch,
+    bindBotGate: false,
+    body: { purpose: "register_agent", publicKey: otherWallet.publicKeyHex, botGate: proofA },
+  });
+  assert.equal(wrongBody.status, 403, JSON.stringify(wrongBody.body));
+  assert.equal(wrongBody.body.error.details.gateCode, "bad_bot_proof");
+
+  const matchingBody = await h.callApp({
+    path: "/v1/challenges",
+    bindBotGate: false,
+    body: { ...bodyA, botGate: proofA },
+  });
+  assert.equal(matchingBody.status, 201, JSON.stringify(matchingBody.body));
+
+  const otherPurpose = await h.callApp({
+    path: "/v1/challenges",
+    bindBotGate: false,
+    body: { purpose: "session", publicKey: rosterBot.publicKeyHex, botGate: proofA },
+  });
+  assert.equal(otherPurpose.status, 403, JSON.stringify(otherPurpose.body));
+  assert.equal(otherPurpose.body.error.details.gateCode, "proof_replayed");
+
+  const sessChallenge = await h.callApp({
+    path: "/v1/challenges",
+    body: {
+      purpose: "session",
+      publicKey: rosterBot.publicKeyHex,
+      botGate: makeBotGateProof(rosterBot, BOT_GATE_ACTIONS.challengeCreate, NOW_MS),
+    },
+  });
+  assert.equal(sessChallenge.status, 201, JSON.stringify(sessChallenge.body));
+  const completeBody = {
+    proofs: [{ publicKey: rosterBot.publicKeyHex, signature: signRewardsMsg(rosterBot, sessChallenge.body.message) }],
+  };
+  const withoutMessage = computeBotGateCommitment({
+    app: "agent-bv",
+    action: BOT_GATE_ACTIONS.challengeComplete,
+    pathParams: { challengeId: sessChallenge.body.challengeId },
+    body: completeBody,
+  });
+  const unboundComplete = await h.callApp({
+    path: "/v1/challenges/" + sessChallenge.body.challengeId + "/complete",
+    bindBotGate: false,
+    body: {
+      ...completeBody,
+      botGate: makeBotGateProof(rosterBot, BOT_GATE_ACTIONS.challengeComplete, NOW_MS, withoutMessage),
+    },
+  });
+  assert.equal(unboundComplete.status, 403, JSON.stringify(unboundComplete.body));
+  assert.equal(unboundComplete.body.error.details.gateCode, "bad_bot_proof");
+
+  const withMessage = computeBotGateCommitment({
+    app: "agent-bv",
+    action: BOT_GATE_ACTIONS.challengeComplete,
+    pathParams: { challengeId: sessChallenge.body.challengeId },
+    body: completeBody,
+    challengeMessage: sessChallenge.body.message,
+  });
+  assert.notEqual(withMessage, withoutMessage);
+  const boundComplete = await h.callApp({
+    path: "/v1/challenges/" + sessChallenge.body.challengeId + "/complete",
+    bindBotGate: false,
+    body: {
+      ...completeBody,
+      botGate: makeBotGateProof(rosterBot, BOT_GATE_ACTIONS.challengeComplete, NOW_MS, withMessage),
+    },
+  });
+  assert.equal(boundComplete.status, 200, JSON.stringify(boundComplete.body));
+
+  const helper = computeBotGateCommitment({
+    app: "agent-bv",
+    action: BOT_GATE_ACTIONS.actionRegister,
+    pathParams: {},
+    body: { b: 2, a: 1, botGate: { ignored: true } },
+  });
+  const helperAgain = computeBotGateCommitment({
+    app: "agent-bv",
+    action: BOT_GATE_ACTIONS.actionRegister,
+    pathParams: {},
+    body: { a: 1, b: 2 },
+  });
+  assert.equal(helper, helperAgain);
+  assert.match(helper, /^[0-9a-f]{64}$/);
+});
+
+test("a different roster bot cannot vouch for another involved roster key", async () => {
+  const attestor = generateWallet();
+  const rosterBot = generateWallet();
+  const otherBot = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-vouch-a", botWallet: rosterBot, attestor, store });
+  await issueSyntheticStamp({ profileId: "synth-vouch-b", botWallet: otherBot, attestor, store });
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: store,
+    rosterStore: createSnapshotRosterStore({
+      version: 1,
+      bots: [
+        { botId: "synth-vouch-a", address: rosterBot.address },
+        { botId: "synth-vouch-b", address: otherBot.address },
+      ],
+    }),
+    replayStore: createLedgerReplayStore(new MemoryStorage(), { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const h = createGateHarness({ botGate: gate });
+  await h.openSeason();
+  await h.provisionBuilder(rosterBot);
+  const vouched = await h.callApp({
+    path: "/v1/challenges",
+    body: {
+      purpose: "session",
+      publicKey: rosterBot.publicKeyHex,
+      botGate: makeBotGateProof(otherBot, BOT_GATE_ACTIONS.challengeCreate, NOW_MS),
+    },
+  });
+  assert.equal(vouched.status, 403, JSON.stringify(vouched.body));
+  assert.equal(vouched.body.error.details.gateCode, "bot_key_mismatch");
+});
+
+test("an outside bot that only has a stamp stays on operator attestation", async () => {
+  const attestor = generateWallet();
+  const rosterBot = generateWallet();
+  const outside = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-roster-only", botWallet: rosterBot, attestor, store });
+  await issueSyntheticStamp({ profileId: "synth-outside-stamp", botWallet: outside, attestor, store });
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: store,
+    rosterStore: createSnapshotRosterStore({ version: 1, bots: [{ botId: "synth-roster-only", address: rosterBot.address }] }),
+    replayStore: createLedgerReplayStore(new MemoryStorage(), { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const h = createGateHarness({ botGate: gate });
+  await h.openSeason();
+  await h.provisionBuilder(outside);
+  const session = await h.startSession(outside);
+  const act = await h.submitConfirmedAction({ wallet: outside, session, projectId: "proj-outside-stamp" });
+  assert.ok(act.action.actionId);
+});
+
+test("a historical stamp address of a roster bot stays enforced after the current key changes", async () => {
+  const attestor = generateWallet();
+  const current = generateWallet();
+  const historical = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  const loaded = await issueSyntheticStamp({ profileId: "synth-hist", botWallet: current, attestor, store });
+  const records = await store.listRecords();
+  const record = records[0];
+  record.history = [{ botAddress: historical.address, fingerprintHash: record.fingerprintHash, sequence: 1 }];
+  const historyStore = createSnapshotStampStore({
+    version: 1,
+    records: { [record.fingerprintHash]: record },
+  });
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: historyStore,
+    rosterStore: createSnapshotRosterStore({ version: 1, bots: [{ botId: "synth-hist", address: current.address }] }),
+    replayStore: createLedgerReplayStore(new MemoryStorage(), { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const status = await gate.checkStatus({ candidateAddresses: [historical.address], nowMs: NOW_MS });
+  assert.equal(status.ok, false, JSON.stringify(status));
+  assert.ok((status.matchedKeys || []).includes(historical.address));
+  assert.ok(loaded);
 });

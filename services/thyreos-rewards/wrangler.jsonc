@@ -42,7 +42,8 @@
   //     (when BOT_GATE_ATTESTOR_VK_B64 is omitted, loads key from BOT_GATE_ROSTER_KV or AGENTBV_STAMP_STORE
   //      under BOT_GATE_ATTESTOR_VK_KEY, default "agentbv-attestor-vk", and verifies the pin)
   //   AGENTBV_STAMP_STORE (KV namespace binding) or AGENTBV_STAMP_STORE_JSON
-  //   BOT_GATE_ROSTER_KV (KV namespace binding, key BOT_GATE_ROSTER_KEY default "agentbv-bot-roster") or BOT_GATE_ROSTER_JSON
+  //   BOT_GATE_ROSTER_KV (KV namespace binding, key BOT_GATE_ROSTER_KEY default "agentbv-bot-roster"). KV is the expected roster source.
+  //   BOT_GATE_ROSTER_JSON is only for small local or test rosters. A 65-address JSON roster is close to the 5 KB Worker variable limit.
   //   BOT_GATE_DENYLIST_JSON: optional JSON array of denied fingerprint hashes
   // Never store a private key in any bot gate config. verifyOnChain stays false.
   // Do not auto-deploy. Testnet only.

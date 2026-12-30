@@ -55,7 +55,7 @@ import {
   sha256Hex,
   verifyMlDsa87,
 } from "./crypto.mjs";
-import { BOT_GATE_ACTIONS, createRewardsBotGate } from "./botGateAdapter.mjs";
+import { BOT_GATE_ACTIONS, computeBotGateCommitment, createRewardsBotGate } from "./botGateAdapter.mjs";
 
 const LEGACY_STATE_KEY = "rewards_ledger_state_v1";
 const RECORD_PREFIX = "rewards:v2:";
@@ -1145,13 +1145,57 @@ export class RewardsService {
     return [...out];
   }
 
-  async _enforceBotGateRequest(state, { candidateAddresses, botGate, expectedAction, nowMs, actor, context }) {
+  _collectAgentKeys(state, { builder = null, action = null, extraAgents = [] } = {}) {
+    const out = new Set();
+    const add = (raw) => {
+      const addr = normalizeHex(raw, 32);
+      if (addr && !isAllZeroHex(addr)) out.add(addr);
+    };
+    for (const k of extraAgents || []) add(k);
+    if (action?.agentId) {
+      const ag = state.agents[action.agentId];
+      if (ag) add(ag.agentAddress);
+    }
+    const resolvedBuilder = builder || (action ? state.builders[action.builderId] : null);
+    if (Array.isArray(resolvedBuilder?.agents)) {
+      for (const aid of resolvedBuilder.agents) {
+        const ag = state.agents[aid];
+        if (ag) add(ag.agentAddress);
+      }
+    }
+    return [...out];
+  }
+
+  async _enforceBotGateRequest(state, {
+    candidateAddresses,
+    agentAddresses = [],
+    requestAgentAddress = null,
+    botGate,
+    expectedAction,
+    app,
+    body,
+    pathParams = {},
+    challengeMessage,
+    nowMs,
+    actor,
+    context,
+  }) {
     let res;
     try {
+      const expectedCommitment = computeBotGateCommitment({
+        app,
+        action: expectedAction,
+        pathParams,
+        body,
+        ...(challengeMessage === undefined ? {} : { challengeMessage }),
+      });
       res = await this.botGate.checkRequest({
         candidateAddresses,
+        agentAddresses,
+        requestAgentAddress,
         botGate,
         expectedAction,
+        expectedCommitment,
         nowMs,
       });
     } catch (err) {
@@ -1316,8 +1360,16 @@ export class RewardsService {
 
       await this._enforceBotGateRequest(state, {
         candidateAddresses: this._collectPartyKeys(state, { builder, extraKeys: [targetAddress] }),
+        agentAddresses: this._collectAgentKeys(state, {
+          builder,
+          extraAgents: purpose === "register_agent" ? [targetAddress] : [],
+        }),
+        requestAgentAddress: purpose === "register_agent" ? targetAddress : null,
         botGate: body.botGate,
         expectedAction: BOT_GATE_ACTIONS.challengeCreate,
+        app,
+        body,
+        pathParams: {},
         nowMs,
         actor: builder.builderId,
         context: "create_challenge",
@@ -1420,8 +1472,17 @@ export class RewardsService {
           builder,
           extraKeys: [...verifiedAddresses, ch.targetAddress, ch.payoutWallet],
         }),
+        agentAddresses: this._collectAgentKeys(state, {
+          builder,
+          extraAgents: ch.purpose === "register_agent" ? [ch.targetAddress] : [],
+        }),
+        requestAgentAddress: ch.purpose === "register_agent" ? ch.targetAddress : null,
         botGate: body.botGate,
         expectedAction: BOT_GATE_ACTIONS.challengeComplete,
+        app,
+        body,
+        pathParams: { challengeId },
+        challengeMessage: ch.message,
         nowMs,
         actor: builder.builderId,
         context: "complete_challenge",
@@ -1649,8 +1710,16 @@ export class RewardsService {
           builder,
           extraKeys: [sender, agentId ? state.agents[agentId]?.agentAddress : null],
         }),
+        agentAddresses: this._collectAgentKeys(state, {
+          builder,
+          extraAgents: [agentId ? state.agents[agentId]?.agentAddress : null],
+        }),
+        requestAgentAddress: agentId ? state.agents[agentId]?.agentAddress || null : null,
         botGate: body.botGate,
         expectedAction: BOT_GATE_ACTIONS.actionRegister,
+        app,
+        body,
+        pathParams: {},
         nowMs: registerGateNowMs,
         actor: builder.builderId,
         context: "register_action",
@@ -2179,8 +2248,13 @@ export class RewardsService {
 
       await this._enforceBotGateRequest(state, {
         candidateAddresses: this._collectPartyKeys(state, { builder, action }),
+        agentAddresses: this._collectAgentKeys(state, { builder, action }),
+        requestAgentAddress: action.agentId ? state.agents[action.agentId]?.agentAddress || null : null,
         botGate: body.botGate,
         expectedAction: BOT_GATE_ACTIONS.actionSubmit,
+        app,
+        body,
+        pathParams: { actionId },
         nowMs,
         actor: builder.builderId,
         context: "submit_transaction",
@@ -2333,8 +2407,17 @@ export class RewardsService {
           action,
           extraKeys: evidenceProofAddress ? [evidenceProofAddress] : [],
         }),
+        agentAddresses: this._collectAgentKeys(state, {
+          builder,
+          action,
+          extraAgents: evidenceProofAddress ? [evidenceProofAddress] : [],
+        }),
+        requestAgentAddress: action.agentId ? state.agents[action.agentId]?.agentAddress || null : null,
         botGate: body.botGate,
         expectedAction: BOT_GATE_ACTIONS.actionEvidence,
+        app,
+        body,
+        pathParams: { actionId },
         nowMs,
         actor: builder.builderId,
         context: "submit_evidence",
@@ -2403,8 +2486,13 @@ export class RewardsService {
       }
       await this._enforceBotGateRequest(state, {
         candidateAddresses: this._collectPartyKeys(state, { builder, action }),
+        agentAddresses: this._collectAgentKeys(state, { builder, action }),
+        requestAgentAddress: action.agentId ? state.agents[action.agentId]?.agentAddress || null : null,
         botGate: body.botGate,
         expectedAction: BOT_GATE_ACTIONS.actionAppeal,
+        app,
+        body,
+        pathParams: { actionId },
         nowMs: this.now(),
         actor: builder.builderId,
         context: "appeal_reward",
