@@ -137,16 +137,27 @@ export function createThyreosChainClient({
     if (!addr) throw new ChainClientError("invalid_request", "Invalid Thyreos address.");
     await getHeight();
     const body = await getJson(`/v1/nonce/${addr}`);
-    const confirmed = Number(body.confirmed);
-    const pending = Number(body.pending ?? 0);
-    if (!Number.isInteger(confirmed) || confirmed < 0) {
-      throw new ChainClientError("chain_unavailable", "Upstream nonce response missing confirmed nonce.");
-    }
+    const parseNonce = (value, field) => {
+      const number = typeof value === "number"
+        ? value
+        : typeof value === "string" && /^[0-9]+$/.test(value)
+          ? Number(value)
+          : NaN;
+      if (!Number.isSafeInteger(number) || number < 0) {
+        throw new ChainClientError(
+          "chain_unavailable",
+          "Upstream nonce response has missing or invalid " + field + " nonce.",
+        );
+      }
+      return number;
+    };
+    const confirmed = parseNonce(body.confirmed, "confirmed");
+    const pending = parseNonce(body.pending, "pending");
     return {
       address: addr,
       confirmed,
-      pending: Number.isInteger(pending) && pending >= 0 ? pending : 0,
-      next: Number.isInteger(pending) && pending > confirmed ? pending : confirmed,
+      pending,
+      next: pending > confirmed ? pending : confirmed,
     };
   }
 

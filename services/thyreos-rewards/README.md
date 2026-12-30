@@ -75,6 +75,20 @@ Configure `REWARDS_OPERATOR_CREDENTIALS` as a Worker secret containing a JSON ob
 
 Builder session tokens are stored under SHA-256 hashes. Every request hashes the presented token before lookup; presenting a stored hash does not authenticate a session or scope an idempotent replay. The session token returned by session completion is sealed in the idempotency record with a key derived from that app's HMAC secret, so a storage export does not contain the live token, while an idempotent replay can still return the original token.
 
+## Reservation expiry
+
+A reservation expires 1 hour after registration. A first submission at exactly the expiration time is still accepted. After that, submitting returns `410 expired` with `retryable: false`, and the message says: "This reservation expired. This reward can no longer be earned from that stamp. Create a new reservation and anchor its new stamp."
+
+For an expired reservation with no submitted transaction, the next tick releases the reserved reward and maximum fee, sets the reward to `expired` with reason `reservation_expired`, and clears its reserved amounts. The Durable Object ticks every 10 minutes, and an operator can run an immediate tick. This release happens whether or not the sender's nonce changed. If it changed, the service records `uncertain_expiry_nonce_advanced`. If the chain read fails or the nonce response is malformed, the reservation remains held with `uncertain_expiry_chain_unavailable`, and later ticks retry. A transaction submitted in time keeps its reservation during verification and review.
+
+A stamp not submitted within the hour loses its reward and must be anchored again under a new reservation.
+
+Both `confirmed` and `pending` in a `GET /v1/nonce/{address}` response are required and must each be a non-negative safe integer or a string of ASCII digits representing a safe integer. A missing or invalid value fails the read with `chain_unavailable`.
+
+Authenticated operators can see flagged reservations with `GET /v1/admin/status`:
+- `flaggedExpiryReservations` contains `total` (the number of all flagged expiry reservations) and `items` (at most 100). Held reservations come first, and each group is ordered newest first by expiration time. Entries are reservations flagged with a moved sender nonce or a failed chain read during expiry. Normally expired reservations without a flag are omitted.
+- Each item has only `actionId`, `app`, `builderId`, `rewardIds`, `rewardStatuses` (in the same order as `rewardIds`), `expiresAt` (UTC timestamp), `reason`, and `reservationState`. `reason` is `uncertain_expiry_chain_unavailable` or `uncertain_expiry_nonce_advanced`. `reservationState` is `held` while any reward is still `reserved`, otherwise `released`. This list is returned only by this signed admin route.
+
 ## Stalled payout recovery
 
 POST /v1/admin/batches/{batchId}/recover with mode rebroadcast or release, a reason, and optional replacementTx is an operator route. rebroadcast resubmits the same stored signed transaction while it can still land. It refuses pause, a denylisted or excluded party, and a denied, revoked, expired, or missing milestone attestation. Automatic retry after HTTP 429 or reason cap uses those same checks and reuses the stored signed transfer.
