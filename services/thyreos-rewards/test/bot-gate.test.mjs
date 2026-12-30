@@ -1912,3 +1912,404 @@ for (const siblingCase of ["expired", "denied", "rotated"]) {
     assert.equal(h.broadcasts.length, 1);
   });
 }
+
+
+async function expiryFixture({ fee = "5" } = {}) {
+  const h = createGateHarness({ botGate: createRewardsBotGate({ mode: "off" }) });
+  await h.openSeason();
+  const wallet = generateWallet();
+  const builder = await h.provisionBuilder(wallet);
+  let session = await h.startSession(wallet);
+  if (fee !== "0") {
+    const s = await h.service._loadState();
+    const res = await h.callAdmin({
+      path: "/v1/admin/season",
+      body: { seasonId: s.season.id, status: "open", maxFeePerPayout: fee },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+  }
+  let n = 0;
+  const f = {
+    h, wallet, builder,
+    get session() { return session; },
+    async renew() { session = await h.startSession(wallet); },
+    async register({ agentId = null, milestones = [] } = {}) {
+      n += 1;
+      return h.callApp({
+        path: "/v1/actions",
+        session,
+        body: {
+          networkId: PINNED_NETWORK_ID,
+          chainId: PINNED_CHAIN_ID,
+          actionType: "stamp",
+          sender: wallet.address,
+          projectId: "proj-expiry-" + n,
+          ...(agentId ? { agentId } : {}),
+          ...(milestones.length ? { milestones } : {}),
+          details: {
+            botId: "bot-desc",
+            projectFingerprint: randomHex(32),
+            projectDescription: "Synthetic expiry project",
+            revisionHash: randomHex(32),
+            changeDescription: "Initial commit",
+            sample: false,
+            sourceChainId: 84532,
+          },
+        },
+      });
+    },
+    anchor(reg) {
+      const tx = randomHex(32);
+      h.chain.putTx(tx, {
+        included: true,
+        failed: false,
+        sender: wallet.address,
+        nonce: 0,
+        amount: "0",
+        commitment: reg.body.commitment,
+        finality: "NODE-CLAIMED FINAL",
+        confirmations: 100,
+        blockHeight: 201,
+      });
+      return tx;
+    },
+    submit(actionId, tx) {
+      return h.callApp({
+        path: "/v1/actions/" + actionId + "/submission",
+        session,
+        body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx },
+      });
+    },
+    async action(id) {
+      return (await h.service._loadState()).actions[id];
+    },
+    async rewards(id) {
+      const s = await h.service._loadState();
+      return s.actions[id].rewardIds.map((rid) => s.rewards[rid]);
+    },
+    async setOffset(actionId, offset) {
+      const a = await f.action(actionId);
+      h.advance(a.expiresAtMs + offset - h.now());
+    },
+    async noPayout() {
+      const s = await h.service._loadState();
+      assert.equal(Object.keys(s.payoutBatches).length, 0);
+      assert.equal(h.broadcasts.length, 0);
+    },
+  };
+  return f;
+}
+
+function assertExpiredRewards(rewards) {
+  assert.ok(rewards.length > 0);
+  for (const r of rewards) {
+    assert.deepEqual(
+      { status: r.status, reason: r.reason, reservedAmount: r.reservedAmount, reservedMaxFee: r.reservedMaxFee },
+      { status: "expired", reason: "reservation_expired", reservedAmount: "0", reservedMaxFee: "0" },
+    );
+  }
+}
+
+test("expired reservation release: moved sender nonce releases A1 and allows a new first registration", async () => {
+  const f = await expiryFixture();
+  const { h } = f;
+  const old = await f.register();
+  assert.equal(old.status, 201, JSON.stringify(old.body));
+  assert.equal(old.body.rewards[0].rule, "A1");
+  const oldTx = f.anchor(old);
+
+  h.chain.setNonce(f.wallet.address, 1);
+  await f.setOffset(old.body.actionId, 1);
+  const first = await h.service.tick();
+
+  await f.renew();
+  const fresh = await f.register();
+  assert.equal(fresh.status, 201, "new first registration after expiry: " + JSON.stringify(fresh.body));
+  assert.equal(fresh.body.rewards[0].rule, "A1");
+  assert.equal(first.expired, 1);
+  assert.equal(first.flaggedUncertainExpiry, 1);
+  assertExpiredRewards(await f.rewards(old.body.actionId));
+  assert.equal((await f.action(old.body.actionId)).operatorFlag, "uncertain_expiry_nonce_advanced");
+
+  const late = await f.submit(old.body.actionId, oldTx);
+  assert.equal(late.status, 410, JSON.stringify(late.body));
+  assert.equal(late.body.error.code, "expired");
+
+  const reused = await f.submit(fresh.body.actionId, oldTx);
+  assert.equal(reused.status, 202, JSON.stringify(reused.body));
+  await h.service.tick();
+  for (const r of await f.rewards(fresh.body.actionId)) {
+    assert.equal(r.status, "rejected", JSON.stringify(r));
+    assert.equal(r.reason, "commitment_mismatch");
+    assert.equal(r.reservedAmount, "0");
+  }
+
+  for (let i = 0; i < 2; i++) {
+    const later = await h.service.tick();
+    assert.equal(later.expired, 0);
+    assert.equal(later.flaggedUncertainExpiry, 0);
+  }
+  assertExpiredRewards(await f.rewards(old.body.actionId));
+  assert.equal((await f.action(old.body.actionId)).operatorFlag, "uncertain_expiry_nonce_advanced");
+  await f.noPayout();
+});
+
+
+test("expired reservation release: A2 and milestone return builder limits, pool funds, fees, and bucket capacity once", async (t) => {
+  const f = await expiryFixture({ fee: "5" });
+  const { h } = f;
+  const first = await f.register();
+  assert.equal(first.status, 201);
+  const firstSub = await f.submit(first.body.actionId, f.anchor(first));
+  assert.equal(firstSub.status, 202, JSON.stringify(firstSub.body));
+  await h.service.tick();
+  assert.equal(h.broadcasts.length, 1);
+  const payout = h.broadcasts[0];
+  h.chain.setBalance(h.signer.address, 20000 - Number(payout.amount));
+  h.chain.putTx(payout.tx, {
+    included: true,
+    sender: h.signer.address,
+    to: f.wallet.address,
+    amount: String(payout.amount),
+    blockHeight: 202,
+    confirmations: 100,
+    finality: "NODE-CLAIMED FINAL",
+    failed: false,
+  });
+  h.chain.setNonce(h.signer.address, 1);
+  await h.service.tick();
+  const paidFirst = structuredClone((await f.rewards(first.body.actionId))[0]);
+  assert.equal(paidFirst.status, "paid", JSON.stringify(paidFirst));
+  h.broadcaster.liveEnabled = false;
+
+  const agentId = await h.registerAgent(f.wallet, generateWallet(), f.session);
+  const snapshot = async () => {
+    const s = await h.service._loadState();
+    const builder = s.builders[paidFirst.builderId];
+    const allowance = h.service._computeAllowance(s, builder, "agent-bv", h.now());
+    const pool = h.service._poolMetrics(s);
+    return {
+      routineRemaining24h: allowance.routineRemaining24h.toString(),
+      seasonRemaining: allowance.seasonRemaining.toString(),
+      poolOutstanding: pool.totalOutstandingRewards.toString(),
+      reservedFees: pool.totalOutstandingFees.toString(),
+      priority70Remaining: pool.buckets.priority70.remaining.toString(),
+      other30Remaining: pool.buckets.other30.remaining.toString(),
+    };
+  };
+
+  const baseline = await snapshot();
+  const second = await f.register({ agentId, milestones: ["B3"] });
+  assert.equal(second.status, 201, JSON.stringify(second.body));
+  const secondRewards = structuredClone(await f.rewards(second.body.actionId));
+  assert.deepEqual(secondRewards.map((r) => r.rule).sort(), ["A2", "B3"]);
+  for (const r of secondRewards) {
+    assert.equal(r.status, "reserved");
+    assert.ok(BigInt(r.reservedAmount) > 0n);
+    assert.ok(BigInt(r.reservedMaxFee) > 0n);
+  }
+  const sum = (items, key) => items.reduce((n, r) => n + BigInt(r[key]), 0n);
+  const routine = sum(secondRewards.filter((r) => r.rule === "A2"), "reservedAmount");
+  const total = sum(secondRewards, "reservedAmount");
+  const fees = sum(secondRewards, "reservedMaxFee");
+
+  h.chain.setNonce(f.wallet.address, 1);
+  await f.setOffset(second.body.actionId, 1);
+  const before = await snapshot();
+  const changed = (key, delta) => (BigInt(baseline[key]) + delta).toString();
+  assert.deepEqual(before, {
+    ...baseline,
+    routineRemaining24h: changed("routineRemaining24h", -routine),
+    seasonRemaining: changed("seasonRemaining", -total),
+    poolOutstanding: changed("poolOutstanding", total),
+    reservedFees: changed("reservedFees", fees),
+    priority70Remaining: changed("priority70Remaining", -total),
+  });
+
+  const released = await h.service.tick();
+  assert.equal(released.expired, 1);
+  assert.equal(released.flaggedUncertainExpiry, 1);
+  assertExpiredRewards(await f.rewards(second.body.actionId));
+  const after = await snapshot();
+  assert.deepEqual(after, baseline);
+  t.diagnostic("expiry accounting " + JSON.stringify({
+    reserved: secondRewards.map(({ rule, reservedAmount, reservedMaxFee }) => ({ rule, reservedAmount, reservedMaxFee })),
+    baseline, before, after,
+  }));
+
+  for (let i = 0; i < 2; i++) {
+    const again = await h.service.tick();
+    assert.equal(again.expired, 0);
+    assert.equal(again.flaggedUncertainExpiry, 0);
+    assert.deepEqual(await snapshot(), baseline);
+    assertExpiredRewards(await f.rewards(second.body.actionId));
+    assert.equal((await f.action(second.body.actionId)).operatorFlag, "uncertain_expiry_nonce_advanced");
+  }
+  assert.deepEqual((await f.rewards(first.body.actionId))[0], paidFirst);
+  assert.equal(h.broadcasts.length, 1);
+});
+
+for (const order of ["submit-first", "tick-first"]) {
+  for (const offset of [-1, 0, 1]) {
+    for (const moved of [false, true]) {
+      test("expired reservation release race: " + order + ", offset " + offset + " ms, nonce moved " + moved, async () => {
+        const f = await expiryFixture();
+        const { h } = f;
+        h.broadcaster.liveEnabled = false;
+        const reg = await f.register();
+        assert.equal(reg.status, 201);
+        const id = reg.body.actionId;
+        // Leave the anchor unconfirmed so a successful submission remains pending verification.
+        const tx = randomHex(32);
+        if (moved) h.chain.setNonce(f.wallet.address, 1);
+        await f.setOffset(id, offset);
+        await f.renew();
+
+        let unblock;
+        const blocked = new Promise((resolve) => { unblock = resolve; });
+        const blocker = h.service.enqueue(() => blocked);
+        const submit = () => h.service.submitTransaction({
+          app: "agent-bv",
+          sessionToken: f.session,
+          actionId: id,
+          body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx },
+        }).then(
+          (res) => ({ status: res.status, code: null }),
+          (err) => ({ status: err.status, code: err.code }),
+        );
+        let subP, tickP;
+        if (order === "submit-first") {
+          subP = submit();
+          tickP = h.service.tick();
+        } else {
+          tickP = h.service.tick();
+          subP = submit();
+        }
+        unblock();
+        await blocker;
+        const [sub, tick] = await Promise.all([subP, tickP]);
+
+        const check = async () => {
+          const s = await h.service._loadState();
+          const a = s.actions[id];
+          const rewards = a.rewardIds.map((rid) => s.rewards[rid]);
+          if (offset <= 0) {
+            assert.deepEqual(sub, { status: 202, code: null });
+            assert.equal(a.tx, tx);
+            assert.equal(s.txToAction[PINNED_CHAIN_ID + ":" + tx], id);
+            for (const r of rewards) {
+              assert.equal(r.status, "pending");
+              assert.equal(r.reservedAmount, "2000");
+              assert.equal(r.reservedMaxFee, "5");
+            }
+          } else {
+            assert.deepEqual(sub, { status: 410, code: "expired" });
+            assert.ok(!a.tx);
+            assert.equal(s.txToAction[PINNED_CHAIN_ID + ":" + tx], undefined);
+            assertExpiredRewards(rewards);
+          }
+          for (const r of rewards) {
+            if (["paid", "pending", "review", "approved", "paying", "held"].includes(r.status)) {
+              assert.ok(BigInt(r.reservedAmount) > 0n);
+            }
+          }
+        };
+        await check();
+        assert.equal(tick.expired, offset > 0 ? 1 : 0);
+        assert.equal(tick.flaggedUncertainExpiry, offset > 0 && moved ? 1 : 0);
+        if (offset <= 0) {
+          const expectedChecks = order === "submit-first" ? 1 : 0;
+          assert.equal(tick.verifiedChecked, expectedChecks);
+        }
+
+        await f.setOffset(id, 2);
+        const later = await h.service.tick();
+        assert.equal(later.expired, 0);
+        assert.equal(later.flaggedUncertainExpiry, 0);
+        if (offset <= 0) assert.equal(later.verifiedChecked, 1);
+        await check();
+        await f.noPayout();
+      });
+    }
+  }
+}
+
+test("expired reservation release race: clock crosses expiry while queued requests wait", async () => {
+  for (const order of ["submit-first", "tick-first"]) {
+    const f = await expiryFixture();
+    const { h } = f;
+    h.broadcaster.liveEnabled = false;
+    const reg = await f.register();
+    const id = reg.body.actionId;
+    h.chain.setNonce(f.wallet.address, 1);
+    await f.setOffset(id, 0);
+    await f.renew();
+
+    let unblock;
+    const blocked = new Promise((resolve) => { unblock = resolve; });
+    const blocker = h.service.enqueue(() => blocked);
+    const submit = () => h.service.submitTransaction({
+      app: "agent-bv",
+      sessionToken: f.session,
+      actionId: id,
+      body: { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, tx: randomHex(32) },
+    }).then((res) => res.status, (err) => err.status);
+    let subP, tickP;
+    if (order === "submit-first") {
+      subP = submit();
+      tickP = h.service.tick();
+    } else {
+      tickP = h.service.tick();
+      subP = submit();
+    }
+    h.advance(1);
+    unblock();
+    await blocker;
+    const [status, tick] = await Promise.all([subP, tickP]);
+    assert.equal(status, 410);
+    assert.equal(tick.expired, 1);
+    assert.ok(!(await f.action(id)).tx);
+    assertExpiredRewards(await f.rewards(id));
+    await f.noPayout();
+  }
+});
+
+for (const moved of [false, true]) {
+  test("expired reservation release: failed chain read holds reservation until a later successful tick, nonce moved " + moved, async () => {
+    const f = await expiryFixture();
+    const { h } = f;
+    const reg = await f.register();
+    assert.equal(reg.status, 201);
+    const id = reg.body.actionId;
+    const original = structuredClone(await f.rewards(id));
+    await f.setOffset(id, 1);
+    const getNonce = h.chain.getNonce.bind(h.chain);
+    h.chain.getNonce = async (addr) => {
+      if (addr.toLowerCase() === f.wallet.address.toLowerCase()) throw new Error("synthetic chain unavailable");
+      return getNonce(addr);
+    };
+    for (let i = 0; i < 2; i++) {
+      const failed = await h.service.tick();
+      assert.equal(failed.expired, 0);
+      assert.equal(failed.flaggedUncertainExpiry, 1);
+      assert.deepEqual(await f.rewards(id), original);
+      assert.equal((await f.action(id)).operatorFlag, "uncertain_expiry_chain_unavailable");
+    }
+
+    h.chain.getNonce = getNonce;
+    if (moved) h.chain.setNonce(f.wallet.address, 1);
+    const recovered = await h.service.tick();
+    assert.equal(recovered.expired, 1);
+    assert.equal(recovered.flaggedUncertainExpiry, moved ? 1 : 0);
+    assertExpiredRewards(await f.rewards(id));
+    const expectedFlag = moved ? "uncertain_expiry_nonce_advanced" : null;
+    assert.equal((await f.action(id)).operatorFlag, expectedFlag);
+
+    const later = await h.service.tick();
+    assert.equal(later.expired, 0);
+    assert.equal(later.flaggedUncertainExpiry, 0);
+    assert.equal((await f.action(id)).operatorFlag, expectedFlag);
+    await f.renew();
+    assert.equal((await f.register()).status, 201);
+  });
+}

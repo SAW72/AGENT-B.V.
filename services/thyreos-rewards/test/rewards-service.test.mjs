@@ -1289,7 +1289,7 @@ test("Concurrent duplicate registration race, partial routine cap (acceptPartial
   h.advance(RESERVATION_TTL_MS + 1000);
   const uncTick = await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
   assert.equal(uncTick.body.flaggedUncertainExpiry, 1);
-  assert.equal(uncTick.body.expired, 0);
+  assert.equal(uncTick.body.expired, 1);
 });
 
 async function registerAgent(h, session, payout) {
