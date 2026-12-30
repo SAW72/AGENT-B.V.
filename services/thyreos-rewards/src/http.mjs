@@ -35,6 +35,9 @@ function errorResponse(err) {
     };
     if (err.details !== undefined) payload.error.details = err.details;
     const headers = err.code === "request_in_progress" ? { "retry-after": "2" } : {};
+    if (Number.isInteger(err.retryAfterSeconds) && err.retryAfterSeconds > 0) {
+      headers["retry-after"] = String(err.retryAfterSeconds);
+    }
     return jsonResponse(err.status, payload, headers);
   }
   if (err instanceof AuthError) {

@@ -33,6 +33,10 @@ import {
   RULES_VERSION,
   SESSION_TTL_MS,
   SHARED_LIMITS,
+  REGISTRATION_CHAIN_ATTEMPT_LIMIT,
+  REGISTRATION_CHAIN_ATTEMPT_WINDOW_MS,
+  REGISTRATION_ATTEMPT_PREFIX,
+  REGISTRATION_ATTEMPT_PRUNE_LIMIT,
   TERMINAL_REWARD_STATUSES,
   PAYOUT_SUBMIT_MIN_INTERVAL_MS,
   PAYOUT_SUBMIT_MAX_PER_CYCLE,
@@ -87,13 +91,14 @@ function decodeRecordId(encoded) {
 }
 
 export class ApiError extends Error {
-  constructor(status, code, message, { retryable = false, details = undefined } = {}) {
+  constructor(status, code, message, { retryable = false, details = undefined, retryAfterSeconds = undefined } = {}) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.retryable = retryable;
     this.details = details;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -427,7 +432,7 @@ export class RewardsService {
     replacement.reservedFee = "0";
   }
 
-  async _saveState(state) {
+  async _saveState(state, extra = undefined) {
     for (const b of Object.values(state.payoutBatches || {})) {
       if (b.status === "paying" && b.nonceReplacement?.reserveAddress) {
         this._assertReserveAddressUnchanged(state, state.pool?.reserveAddress);
@@ -437,6 +442,9 @@ export class RewardsService {
     this._pruneEphemeral(state);
     this._state = state;
     if (typeof this.storage.list !== "function" || typeof this.storage.commit !== "function") {
+      if (extra && extra.puts && Object.keys(extra.puts).length > 0) {
+        throw new ApiError(503, "storage_unavailable", "Atomic storage commit is unavailable.", { retryable: true });
+      }
       await this.storage.put(LEGACY_STATE_KEY, state);
       return;
     }
@@ -452,6 +460,9 @@ export class RewardsService {
       if (!flat.has(key)) deletes.push(key);
     }
     if (this._legacyPresent) deletes.push(LEGACY_STATE_KEY);
+    if (extra && extra.puts && typeof extra.puts === "object") {
+      for (const [key, value] of Object.entries(extra.puts)) puts[key] = value;
+    }
     if (Object.keys(puts).length > 0 || deletes.length > 0) {
       try {
         await this.storage.commit({ puts, deletes });
@@ -1347,7 +1358,7 @@ export class RewardsService {
         }
       }
 
-      await this._enforceBotGateRequest(state, {
+      const createGateRes = await this._enforceBotGateRequest(state, {
         candidateAddresses: this._collectPartyKeys(state, { builder, extraKeys: [targetAddress] }),
         agentAddresses: this._collectAgentKeys(state, {
           builder,
@@ -1362,6 +1373,7 @@ export class RewardsService {
         nowMs,
         actor: builder.builderId,
         context: "create_challenge",
+        deferConsume: true,
       });
 
       const challengeId = this._nextId(state, "challenge", "ch");
@@ -1393,7 +1405,7 @@ export class RewardsService {
         expiresAt,
         used: false,
       };
-      await this._saveState(state);
+      await this._saveStateWithDeferredProof(state, createGateRes);
       return {
         status: 201,
         body: {
@@ -1456,7 +1468,7 @@ export class RewardsService {
         throw new ApiError(401, "invalid_proof", "Target wallet or agent signature is required.");
       }
 
-      await this._enforceBotGateRequest(state, {
+      const completeGateRes = await this._enforceBotGateRequest(state, {
         candidateAddresses: this._collectPartyKeys(state, {
           builder,
           extraKeys: [...verifiedAddresses, ch.targetAddress, ch.payoutWallet],
@@ -1475,6 +1487,7 @@ export class RewardsService {
         nowMs,
         actor: builder.builderId,
         context: "complete_challenge",
+        deferConsume: true,
       });
 
       if (ch.purpose === "link_wallet") {
@@ -1499,7 +1512,7 @@ export class RewardsService {
           expiresAtMs,
           expiresAt,
         };
-        await this._saveState(state);
+        await this._saveStateWithDeferredProof(state, completeGateRes);
         return {
           status: 200,
           body: {
@@ -1524,7 +1537,7 @@ export class RewardsService {
           state.walletToBuilder[ch.targetAddress] = builder.builderId;
         }
         this._audit(state, builder.builderId, "wallet_linked", { wallet: ch.targetAddress, app });
-        await this._saveState(state);
+        await this._saveStateWithDeferredProof(state, completeGateRes);
         return {
           status: 200,
           body: {
@@ -1546,7 +1559,7 @@ export class RewardsService {
       };
       builder.agents.push(agentId);
       this._audit(state, builder.builderId, "agent_registered", { agentId, agentAddress: ch.targetAddress, app });
-      await this._saveState(state);
+      await this._saveStateWithDeferredProof(state, completeGateRes);
       return {
         status: 200,
         body: {
@@ -1608,6 +1621,143 @@ export class RewardsService {
         disclaimer: DISCLAIMER,
       };
     });
+  }
+
+
+
+  async _saveStateWithDeferredProof(state, gateRes) {
+    if (!gateRes || typeof gateRes.prepareProof !== "function") {
+      await this._saveState(state);
+      return;
+    }
+    let prepared;
+    try {
+      prepared = await gateRes.prepareProof();
+    } catch {
+      throw new ApiError(503, "bot_gate_unconfigured", "Bot proof replay store could not record this proof.", {
+        retryable: true,
+      });
+    }
+    if (!prepared || prepared.ok !== true) {
+      throw new ApiError(403, "bot_gate_denied", prepared?.reason || "This bot proof nonce was already used.", {
+        details: { gateCode: prepared?.code || "proof_replayed" },
+      });
+    }
+    const replayStorage = this.botGate && this.botGate.replayStorage;
+    if (replayStorage && replayStorage !== this.storage && typeof replayStorage.put === "function") {
+      await replayStorage.put(prepared.key, prepared.record);
+      await this._saveState(state);
+      return;
+    }
+    await this._saveState(state, { puts: { [prepared.key]: prepared.record } });
+  }
+
+  _registrationAttemptKeys(builderId, botAddress) {
+    const keys = [REGISTRATION_ATTEMPT_PREFIX + "builder:" + encodeURIComponent(builderId)];
+    const bot = normalizeHex(botAddress, 32);
+    if (bot && !isAllZeroHex(bot)) keys.push(REGISTRATION_ATTEMPT_PREFIX + "bot:" + bot);
+    return keys;
+  }
+
+  _attemptTimes(record, nowMs) {
+    if (record == null) return [];
+    if (!record || typeof record !== "object" || !Array.isArray(record.attempts)) {
+      throw new ApiError(503, "storage_unavailable", "Registration attempt counter is unreadable.", { retryable: true });
+    }
+    const times = [];
+    for (const value of record.attempts) {
+      if (!Number.isFinite(value)) {
+        throw new ApiError(503, "storage_unavailable", "Registration attempt counter is unreadable.", { retryable: true });
+      }
+      if (nowMs - value < REGISTRATION_CHAIN_ATTEMPT_WINDOW_MS) times.push(value);
+    }
+    times.sort((a, b) => a - b);
+    return times;
+  }
+
+  async _assertRegistrationAttemptsAllowed(keys) {
+    const nowMs = this.now();
+    let retryAt = null;
+    try {
+      for (const key of keys) {
+        const times = this._attemptTimes(await this.storage.get(key), nowMs);
+        if (times.length >= REGISTRATION_CHAIN_ATTEMPT_LIMIT) {
+          const until = times[times.length - REGISTRATION_CHAIN_ATTEMPT_LIMIT] + REGISTRATION_CHAIN_ATTEMPT_WINDOW_MS;
+          retryAt = retryAt == null ? until : Math.max(retryAt, until);
+        }
+      }
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+      throw new ApiError(503, "storage_unavailable", "Registration attempt counter could not be read.", { retryable: true });
+    }
+    if (retryAt == null) return;
+    const retryAfterSeconds = Math.max(1, Math.ceil((retryAt - nowMs) / 1000));
+    throw new ApiError(
+      429,
+      "rate_limited",
+      "Too many registration attempts reached the chain. Retry later.",
+      {
+        retryable: true,
+        retryAfterSeconds,
+        details: {
+          retryAfterSeconds,
+          limit: REGISTRATION_CHAIN_ATTEMPT_LIMIT,
+          windowSeconds: REGISTRATION_CHAIN_ATTEMPT_WINDOW_MS / 1000,
+        },
+      },
+    );
+  }
+
+  async _recordFailedRegistrationAttempt(keys) {
+    const nowMs = this.now();
+    const puts = {};
+    for (const key of keys) {
+      const times = this._attemptTimes(await this.storage.get(key), nowMs);
+      times.push(nowMs);
+      puts[key] = { attempts: times.slice(-REGISTRATION_CHAIN_ATTEMPT_LIMIT) };
+    }
+    if (typeof this.storage.commit === "function") await this.storage.commit({ puts, deletes: [] });
+    else {
+      for (const [key, value] of Object.entries(puts)) await this.storage.put(key, value);
+    }
+  }
+
+  async _clearRegistrationAttempts(keys) {
+    try {
+      if (typeof this.storage.commit === "function") await this.storage.commit({ puts: {}, deletes: keys });
+      else for (const key of keys) await this.storage.delete(key);
+    } catch {
+      // A failed reset leaves the earlier failure count. That is conservative.
+    }
+  }
+
+  async _pruneRegistrationAttempts() {
+    if (!this.storage || typeof this.storage.listPage !== "function" || typeof this.storage.commit !== "function") return;
+    const cursorKey = "rewards-maintenance:reg-attempt-prune";
+    const saved = await this.storage.get(cursorKey);
+    const cursor =
+      saved && typeof saved.after === "string" && saved.after.startsWith(REGISTRATION_ATTEMPT_PREFIX) ? saved.after : null;
+    const page = await this.storage.listPage(REGISTRATION_ATTEMPT_PREFIX, {
+      limit: REGISTRATION_ATTEMPT_PRUNE_LIMIT,
+      ...(cursor ? { startAfter: cursor } : {}),
+    });
+    const entries = Object.entries(page || {}).slice(0, REGISTRATION_ATTEMPT_PRUNE_LIMIT);
+    const nowMs = this.now();
+    const deletes = [];
+    for (const [key, record] of entries) {
+      if (!key.startsWith(REGISTRATION_ATTEMPT_PREFIX)) continue;
+      let times;
+      try {
+        times = this._attemptTimes(record, nowMs);
+      } catch {
+        continue;
+      }
+      if (times.length === 0) deletes.push(key);
+    }
+    const next = entries.length === REGISTRATION_ATTEMPT_PRUNE_LIMIT ? entries[entries.length - 1][0] : null;
+    const puts = {};
+    if (next !== cursor) puts[cursorKey] = { after: next };
+    if (deletes.length > 0 || Object.keys(puts).length > 0) await this.storage.commit({ puts, deletes });
   }
 
   async registerAction({ app, sessionToken, body }) {
@@ -2021,6 +2171,20 @@ export class RewardsService {
         });
       }
 
+      const attemptKeys = this._registrationAttemptKeys(
+        builder.builderId,
+        registerGateRes.verifiedBot?.botAddress || null,
+      );
+      await this._assertRegistrationAttemptsAllowed(attemptKeys);
+      try {
+        await this._recordFailedRegistrationAttempt(attemptKeys);
+      } catch {
+        throw new ApiError(503, "storage_unavailable", "Registration attempt counter could not be saved.", {
+          retryable: true,
+        });
+      }
+      let registrationSaved = false;
+      try {
       // Refresh live on-chain pool balances & reconcile paying batches before solvency check
       await this._refreshPoolBalancesLocked(state, nowMs);
       const maxFeePerPayout = BigInt(state.pool.maxFeePerPayout || "0");
@@ -2077,20 +2241,26 @@ export class RewardsService {
         );
       }
 
-      if (typeof registerGateRes.commitProof === "function") {
-        let consumed;
+      let proofPut = null;
+      if (typeof registerGateRes.prepareProof === "function") {
+        let prepared;
         try {
-          consumed = await registerGateRes.commitProof();
+          prepared = await registerGateRes.prepareProof();
         } catch {
           throw new ApiError(503, "bot_gate_unconfigured", "Bot proof replay store could not record this proof.", {
             retryable: true,
           });
         }
-        if (!consumed || consumed.ok !== true) {
-          throw new ApiError(403, "bot_gate_denied", consumed?.reason || "This bot proof nonce was already used.", {
-            details: { gateCode: consumed?.code || "proof_replayed" },
+        if (!prepared || prepared.ok !== true) {
+          throw new ApiError(403, "bot_gate_denied", prepared?.reason || "This bot proof nonce was already used.", {
+            details: { gateCode: prepared?.code || "proof_replayed" },
           });
         }
+        proofPut = { key: prepared.key, record: prepared.record, prepare: registerGateRes.prepareProof };
+      } else if (typeof registerGateRes.commitProof === "function") {
+        throw new ApiError(503, "bot_gate_unconfigured", "Bot proof replay store cannot prepare a proof record.", {
+          retryable: true,
+        });
       }
 
       const actionId = this._nextId(state, "action", "act");
@@ -2210,12 +2380,42 @@ export class RewardsService {
         rules: plannedRewards.map((p) => p.rule),
         totalReserved: totalPlannedAmount.toString(),
       });
-      await this._saveState(state);
+      if (proofPut) {
+        let again;
+        try {
+          again = await proofPut.prepare();
+        } catch {
+          throw new ApiError(503, "bot_gate_unconfigured", "Bot proof replay store could not record this proof.", {
+            retryable: true,
+          });
+        }
+        if (!again || again.ok !== true) {
+          throw new ApiError(403, "bot_gate_denied", again?.reason || "This bot proof nonce was already used.", {
+            details: { gateCode: again?.code || "proof_replayed" },
+          });
+        }
+        proofPut = { key: again.key, record: again.record };
+      }
+      const replayStorage = this.botGate && this.botGate.replayStorage;
+      const sameReplayStorage = !proofPut || replayStorage === this.storage || replayStorage == null;
+      if (proofPut && !sameReplayStorage && typeof replayStorage.put === "function") {
+        // Test harnesses sometimes keep replay records on a different MemoryStorage.
+        // The worker builds the replay store on the ledger storage, so this path is not used there.
+        await replayStorage.put(proofPut.key, proofPut.record);
+        await this._saveState(state);
+      } else {
+        await this._saveState(state, proofPut ? { puts: { [proofPut.key]: proofPut.record } } : undefined);
+      }
+      registrationSaved = true;
+      await this._clearRegistrationAttempts(attemptKeys);
 
       return {
         status: 201,
         body: this._formatAction(state, actionRecord, { includeRegistrationFields: true }),
       };
+      } catch (err) {
+        throw err;
+      }
     });
   }
 
@@ -2252,7 +2452,7 @@ export class RewardsService {
         throw new ApiError(410, "expired", "This reservation expired. This reward can no longer be earned from that stamp. Create a new reservation and anchor its new stamp.");
       }
 
-      await this._enforceBotGateRequest(state, {
+      const submitGateRes = await this._enforceBotGateRequest(state, {
         candidateAddresses: this._collectPartyKeys(state, { builder, action }),
         agentAddresses: this._collectAgentKeys(state, { builder, action }),
         requestAgentAddress: action.agentId ? state.agents[action.agentId]?.agentAddress || null : null,
@@ -2264,6 +2464,7 @@ export class RewardsService {
         nowMs,
         actor: builder.builderId,
         context: "submit_transaction",
+        deferConsume: true,
       });
 
       if (app === "migration" && body.sourceTx !== undefined && body.sourceTx !== null) {
@@ -2301,7 +2502,7 @@ export class RewardsService {
 
       this._audit(state, builder.builderId, "tx_submitted", { actionId, tx });
       await this._verifyActionLocked(state, action, nowMs);
-      await this._saveState(state);
+      await this._saveStateWithDeferredProof(state, submitGateRes);
 
       return { status: 202, body: this._formatAction(state, action) };
     });
@@ -2407,7 +2608,7 @@ export class RewardsService {
         };
       }
 
-      await this._enforceBotGateRequest(state, {
+      const evidenceGateRes = await this._enforceBotGateRequest(state, {
         candidateAddresses: this._collectPartyKeys(state, {
           builder,
           action,
@@ -2427,6 +2628,7 @@ export class RewardsService {
         nowMs,
         actor: builder.builderId,
         context: "submit_evidence",
+        deferConsume: true,
       });
 
       if (evidenceProofAddress) {
@@ -2444,7 +2646,7 @@ export class RewardsService {
         hasMilestone: Boolean(body.milestoneEvidence),
       });
       await this._verifyActionLocked(state, action, nowMs);
-      await this._saveState(state);
+      await this._saveStateWithDeferredProof(state, evidenceGateRes);
 
       return { status: 202, body: this._formatAction(state, action) };
     });
@@ -2490,7 +2692,7 @@ export class RewardsService {
           "Only held rewards or rewards cancelled for confirmed abuse can be appealed.",
         );
       }
-      await this._enforceBotGateRequest(state, {
+      const appealGateRes = await this._enforceBotGateRequest(state, {
         candidateAddresses: this._collectPartyKeys(state, { builder, action }),
         agentAddresses: this._collectAgentKeys(state, { builder, action }),
         requestAgentAddress: action.agentId ? state.agents[action.agentId]?.agentAddress || null : null,
@@ -2502,6 +2704,7 @@ export class RewardsService {
         nowMs: this.now(),
         actor: builder.builderId,
         context: "appeal_reward",
+        deferConsume: true,
       });
 
       reward.appealUsed = true;
@@ -2514,7 +2717,7 @@ export class RewardsService {
         actionId,
         rewardId: reward.rewardId,
       });
-      await this._saveState(state);
+      await this._saveStateWithDeferredProof(state, appealGateRes);
       return { status: 202, body: this._formatAction(state, action) };
     });
   }
@@ -3080,6 +3283,7 @@ export class RewardsService {
       });
       try {
         await pruneExpiredBotReplayRecords(this.storage, { now: this.now });
+      await this._pruneRegistrationAttempts();
       } catch {
         // Do not log the raw error: storage errors can contain sensitive data.
         // Keep the records and retry on a later regular tick without changing alarm scheduling.
