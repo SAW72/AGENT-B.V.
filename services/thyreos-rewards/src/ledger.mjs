@@ -3049,6 +3049,7 @@ export class RewardsService {
 
   _isUnadmittedPaying(batch) {
     if (!batch || batch.status !== "paying") return false;
+    if (batch.nonceReplacement) return true;
     if (batch.submitAdmitted === true) return false;
     if (batch.admissionTracked === true) return true;
     return batch.submitRetryLater === true || batch.submitUncertain === true || batch.submitRetryExhausted === true || batch.submitRefused === true;
@@ -3345,20 +3346,72 @@ export class RewardsService {
   }
 
 
+
+  _assertNonceReplacement(batch, replacement) {
+    const signed = replacement?.signedTx;
+    const fail = (message) => {
+      throw new ApiError(409, "tx_mismatch", message, { retryable: false });
+    };
+    let payload = null;
+    if (typeof signed?.payloadHex === "string" && /^[0-9a-fA-F]{240}$/.test(signed.payloadHex)) {
+      payload = hexToBytes(signed.payloadHex);
+    }
+    if (!payload) fail("Stored nonce replacement payload is missing or invalid; nonce consumption is refused.");
+    if (
+      signed.payloadHex.slice(0, 64).toLowerCase() !== PINNED_CHAIN_ID ||
+      (signed.chainId !== undefined && signed.chainId !== PINNED_CHAIN_ID) ||
+      (signed.networkId !== undefined && signed.networkId !== PINNED_NETWORK_ID)
+    ) {
+      throw new ApiError(409, "wrong_network", "Stored nonce replacement does not match the pinned Thyreos testnet.", { retryable: false });
+    }
+    const txId = computeTransferTxId(payload);
+    if (txId !== replacement.tx || signed.tx !== replacement.tx) {
+      fail("Stored nonce replacement transaction id does not match its payload.");
+    }
+    const readLe = (bytes) => {
+      let value = 0n;
+      for (let i = bytes.length - 1; i >= 0; i -= 1) value = (value << 8n) | BigInt(bytes[i]);
+      return value;
+    };
+    const sender = signed.payloadHex.slice(64, 128).toLowerCase();
+    const to = signed.payloadHex.slice(128, 192).toLowerCase();
+    const amount = readLe(payload.slice(96, 112));
+    const nonce = readLe(payload.slice(112, 120));
+    if (
+      signed.to !== to ||
+      String(signed.amount) !== amount.toString() ||
+      String(signed.nonce) !== nonce.toString()
+    ) {
+      fail("Stored nonce replacement transfer fields do not match its payload.");
+    }
+    const signerAddress = String(this.signer.address).toLowerCase();
+    if (sender !== signerAddress || to !== signerAddress || amount !== 1n || nonce !== BigInt(batch.nonce)) {
+      fail("Stored nonce replacement is not a transfer of 1 back to this payout signer at the blocked nonce.");
+    }
+  }
+
   async _consumeBlockedNonceLocked(state, batch, operatorId, body, outcome) {
+    if (state.paused) {
+      throw new ApiError(503, "service_paused", "Service is paused; nonce consumption is refused.", { retryable: false });
+    }
     if (outcome.included || outcome.failed || outcome.paid) {
       throw new ApiError(409, "invalid_state", "The original payout is included on chain; nonce consumption is refused.");
     }
     if (!this.signer || !this.broadcaster?.liveEnabled) {
       throw new ApiError(503, "live_payout_disabled", "Live payout is disabled; nonce consumption is refused.");
     }
-    const denylisted = (batch.rewardIds || []).some((rid) => {
-      const reward = state.rewards[rid];
-      const action = reward ? state.actions[reward.actionId] : null;
-      return !action || this._isPartyDenylisted(state, action);
-    });
-    if (!denylisted) {
-      throw new ApiError(409, "invalid_state", "Nonce consumption is only for a payout whose party is denylisted.");
+    if (!batch.signerAddress || batch.signerAddress !== this.signer.address) {
+      throw new ApiError(409, "invalid_state", "Nonce consumption is refused because the batch signer does not match this payout signer.");
+    }
+    if (!batch.nonceReplacement) {
+      const denylisted = (batch.rewardIds || []).some((rid) => {
+        const reward = state.rewards[rid];
+        const action = reward ? state.actions[reward.actionId] : null;
+        return !action || this._isPartyDenylisted(state, action);
+      });
+      if (!denylisted) {
+        throw new ApiError(409, "invalid_state", "Nonce consumption is only for a payout whose party is denylisted.");
+      }
     }
     const lower = this._lowestUnadmitted(state, this.signer.address);
     if (lower && lower.batchId !== batch.batchId && lower.nonce < batch.nonce) {
@@ -3403,8 +3456,12 @@ export class RewardsService {
       });
       await this._saveState(state);
     }
+    this._assertNonceReplacement(batch, batch.nonceReplacement);
+    if (batch.nonceReplacement.admitted === true) {
+      return { batchId: batch.batchId, status: batch.status, mode: "consume_nonce", replacementTx: batch.nonceReplacement.tx };
+    }
     const stored = batch.nonceReplacement.signedTx;
-    if (this._submitGate(state, this.now()) && batch.nonceReplacement.admitted !== true) {
+    if (this._submitGate(state, this.now())) {
       throw new ApiError(503, "rate_limited", "Payout submissions are paced; retry nonce consumption later.", { retryable: true });
     }
     try {
@@ -3416,6 +3473,10 @@ export class RewardsService {
       });
       batch.nonceReplacement.admitted = true;
     } catch (err) {
+      if (err?.retryLater) {
+        this._noteSubmitThrottle(state, this.now(), err, batch.nonceReplacement.throttleRetryCount || 0);
+        batch.nonceReplacement.throttleRetryCount = (batch.nonceReplacement.throttleRetryCount || 0) + 1;
+      }
       this._audit(state, "operator:" + operatorId, "payout_nonce_replacement_uncertain", {
         batchId: batch.batchId,
         replacementTx: batch.nonceReplacement.tx,

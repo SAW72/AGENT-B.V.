@@ -3525,7 +3525,7 @@ test("operator consume_nonce signs a self transfer once and keeps a denylisted r
   });
   assert.equal(second.status, 200, JSON.stringify(second.body));
   assert.equal(second.body.replacementTx, replacementTx);
-  assert.equal(h.broadcasts.at(-1).signatureHex, h.broadcasts.at(-2).signatureHex);
+  assert.equal(h.broadcasts.filter((b) => b.tx === replacementTx).length, 1);
 
   h.advance(10_000);
   const originalRetry = await h.callAdmin({
@@ -3552,4 +3552,156 @@ test("operator consume_nonce signs a self transfer once and keeps a denylisted r
   assert.equal(released.status, 200, JSON.stringify(released.body));
   const after = await h.service._loadState();
   assert.equal(after.rewards[routine.rewardId].status, "held");
+});
+
+async function stalledDenylistedBatch(h, projectId) {
+  const routine = await approvedRoutine(h, projectId);
+  h.setFailNextBroadcastUncertain(true);
+  await h.service.tick();
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  const action = state.actions[routine.reg.body.actionId];
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: { denylistTarget: action.builderId, denied: true },
+  });
+  h.advance(10_000);
+  return { routine, batch, action };
+}
+
+test("consume_nonce is refused while paused and when the batch signer differs", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const { batch } = await stalledDenylistedBatch(h, "proj-consume-paused");
+  await h.callAdmin({ method: "POST", path: "/v1/admin/pause", body: { paused: true, reason: "hold" } });
+  const paused = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "consume_nonce", reason: "paused" },
+  });
+  assert.equal(paused.status, 503, JSON.stringify(paused.body));
+  assert.equal(paused.body.error.code, "service_paused");
+  let state = await h.service._loadState();
+  assert.equal(state.payoutBatches[batch.batchId].nonceReplacement, undefined);
+
+  await h.callAdmin({ method: "POST", path: "/v1/admin/pause", body: { paused: false, reason: "resume" } });
+  state = await h.service._loadState();
+  state.payoutBatches[batch.batchId].signerAddress = "11".repeat(32);
+  await h.service._saveState(state);
+  const mismatch = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "consume_nonce", reason: "wrong signer" },
+  });
+  assert.equal(mismatch.status, 409, JSON.stringify(mismatch.body));
+});
+
+test("consume_nonce retry reuses a stored replacement after the denylist is lifted and rejects a tampered one", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const { batch, action } = await stalledDenylistedBatch(h, "proj-consume-lifted");
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 1000 });
+  };
+  const failed = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "consume_nonce", reason: "denylisted" },
+  });
+  assert.equal(failed.status, 503, JSON.stringify(failed.body));
+  let state = await h.service._loadState();
+  const issued = state.payoutBatches[batch.batchId].nonceReplacement;
+  assert.equal(issued.admitted, false);
+  assert.ok(state.payoutSubmit.backoffUntilMs >= h.now() + 60000);
+
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: { denylistTarget: action.builderId, denied: false },
+  });
+  h.advance(60000);
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    return { ok: true, tx: signed.tx };
+  };
+  const retry = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "consume_nonce", reason: "retry stored replacement" },
+  });
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.equal(retry.body.replacementTx, issued.tx);
+  assert.equal(h.broadcasts.at(-1).signatureHex, issued.signedTx.signatureHex);
+
+  const before = h.broadcasts.length;
+  h.advance(10000);
+  const admitted = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "consume_nonce", reason: "already admitted" },
+  });
+  assert.equal(admitted.status, 200, JSON.stringify(admitted.body));
+  assert.equal(admitted.body.replacementTx, issued.tx);
+  assert.equal(h.broadcasts.length, before);
+
+  state = await h.service._loadState();
+  state.payoutBatches[batch.batchId].nonceReplacement.admitted = false;
+  state.payoutBatches[batch.batchId].nonceReplacement.signedTx.amount = "2";
+  await h.service._saveState(state);
+  h.advance(10000);
+  const tampered = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "consume_nonce", reason: "tampered" },
+  });
+  assert.equal(tampered.status, 409, JSON.stringify(tampered.body));
+  assert.equal(h.broadcasts.length, before);
+});
+
+test("a legacy paying batch with a nonce replacement blocks later nonces until release", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const { batch } = await stalledDenylistedBatch(h, "proj-legacy-consume-a");
+  let state = await h.service._loadState();
+  const stored = state.payoutBatches[batch.batchId];
+  delete stored.admissionTracked;
+  delete stored.submitAdmitted;
+  delete stored.submitUncertain;
+  delete stored.submitRetryLater;
+  delete stored.submitRetryExhausted;
+  delete stored.submitRefused;
+  await h.service._saveState(state);
+
+  const consumed = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "consume_nonce", reason: "denylisted legacy" },
+  });
+  assert.equal(consumed.status, 200, JSON.stringify(consumed.body));
+  const before = h.broadcasts.length;
+  await approvedRoutine(h, "proj-legacy-consume-b");
+  h.advance(10000);
+  await h.service.tick();
+  assert.equal(h.broadcasts.length, before);
+
+  const built = replacementPayload({ sender: h.signer.address, to: h.signer.address, nonce: batch.nonce });
+  h.chain.putTx(built.tx, {
+    included: true,
+    failed: false,
+    payload: built.payloadHex,
+    finality: "NODE-CLAIMED FINAL",
+    confirmations: 4,
+    blockHeight: 100,
+  });
+  const released = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "release", reason: "replacement landed", replacementTx: built.tx },
+  });
+  assert.equal(released.status, 200, JSON.stringify(released.body));
+  h.advance(10000);
+  await h.service.tick();
+  assert.equal(h.broadcasts.length, before + 1);
 });
