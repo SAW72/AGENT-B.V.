@@ -257,3 +257,22 @@ jobs:
       - name: Thyreos rewards tests (offline mocks, no network, no deploy)
         working-directory: services/thyreos-rewards
         run: npm test
+
+  bot-registration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: bot_registration/package-lock.json
+      - name: Install bot registration deps
+        working-directory: bot_registration
+        run: npm ci
+      - name: Bot registration tests (offline, no network, no deploy)
+        working-directory: bot_registration
+        run: npm test
