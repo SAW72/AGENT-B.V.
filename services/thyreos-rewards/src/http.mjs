@@ -342,23 +342,33 @@ export function createRewardsHttpHandler({ service, appSecrets, operatorSecrets 
           const evMatch = path.match(/^\/v1\/actions\/([A-Za-z0-9._:-]+)\/evidence$/);
           const appMatch = path.match(/^\/v1\/actions\/([A-Za-z0-9._:-]+)\/appeal$/);
 
+          const idempotency = {
+            key: idemScope.key,
+            method,
+            path,
+            contentHash,
+            seal: (body) => sealSessionToken(body, appSecrets[app]),
+          };
+
           if (path === "/v1/challenges") {
-            result = await service.createChallenge({ app, sessionToken: builderSession, body: json });
+            result = await service.createChallenge({ app, sessionToken: builderSession, body: json, idempotency });
           } else if (chCompleteMatch) {
             result = await service.completeChallenge({
               app,
               sessionToken: builderSession,
               challengeId: chCompleteMatch[1],
               body: json,
+              idempotency,
             });
           } else if (path === "/v1/actions") {
-            result = await service.registerAction({ app, sessionToken: builderSession, body: json });
+            result = await service.registerAction({ app, sessionToken: builderSession, body: json, idempotency });
           } else if (subMatch) {
             result = await service.submitTransaction({
               app,
               sessionToken: builderSession,
               actionId: subMatch[1],
               body: json,
+              idempotency,
             });
           } else if (evMatch) {
             result = await service.submitEvidence({
@@ -366,6 +376,7 @@ export function createRewardsHttpHandler({ service, appSecrets, operatorSecrets 
               sessionToken: builderSession,
               actionId: evMatch[1],
               body: json,
+              idempotency,
             });
           } else if (appMatch) {
             result = await service.appealReward({
@@ -373,24 +384,11 @@ export function createRewardsHttpHandler({ service, appSecrets, operatorSecrets 
               sessionToken: builderSession,
               actionId: appMatch[1],
               body: json,
+              idempotency,
             });
           } else {
             throw new ApiError(404, "not_found", "Route not found.");
           }
-
-          // Persist successful idempotency record
-          await service.enqueue(async () => {
-            const state = await service._loadState();
-            state.idempotency[idemScope.key] = {
-              method,
-              path,
-              contentHash,
-              status: result.status,
-              body: await sealSessionToken(result.body, appSecrets[app]),
-              createdAt: new Date(service.now()).toISOString(),
-            };
-            await service._saveState(state);
-          });
 
           return jsonResponse(result.status, result.body);
         } finally {

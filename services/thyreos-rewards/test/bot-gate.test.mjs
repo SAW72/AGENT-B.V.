@@ -232,7 +232,7 @@ function createGateHarness({ botGate, liveEnabled = true, storage: providedStora
   const operatorSecrets = { "op-1": "secret-op-1" };
   const handler = createRewardsHttpHandler({ service, appSecrets, operatorSecrets });
 
-  async function callApp({ app = "agent-bv", method = "POST", path: reqPath, body = null, session = null, bindBotGate = true }) {
+  async function callApp({ app = "agent-bv", method = "POST", path: reqPath, body = null, session = null, bindBotGate = true, idempotencyKey: fixedIdempotencyKey = null }) {
     if (bindBotGate && body && body.botGate && body.botGate.botProof && body.botGate.botProof.commitment === undefined) {
       const signerWallet = walletsByPublicKey.get(body.botGate.botPublicKeyHex);
       const action = routeActionForPath(reqPath);
@@ -259,7 +259,7 @@ function createGateHarness({ botGate, liveEnabled = true, storage: providedStora
     const rawBody = body === null ? "" : JSON.stringify(body);
     const ts = String(Math.floor(nowMs / 1000));
     const nonce = randomHex(16);
-    const idempotencyKey = method === "POST" ? "idem_" + randomHex(8) : "";
+    const idempotencyKey = method === "POST" ? (fixedIdempotencyKey || "idem_" + randomHex(8)) : "";
     const sig = signAppRequest(appSecrets[app], {
       app,
       method,
@@ -282,7 +282,7 @@ function createGateHarness({ botGate, liveEnabled = true, storage: providedStora
     }
     if (session) headers["x-builder-session"] = session;
     const res = await handler(new Request("https://rewards.test" + reqPath, { method, headers, body: method === "POST" ? rawBody : undefined }));
-    return { status: res.status, body: await res.json() };
+    return { status: res.status, body: await res.json(), headers: res.headers };
   }
 
   async function callAdmin({ method = "POST", path: reqPath, body = null }) {
@@ -3820,4 +3820,620 @@ test("retry limit: same verified bot under a different builder is still limited"
   assert.equal(counts.reads, 0);
   assert.equal(await h.storage.get("rewards:reg-attempt:builder:" + encodeURIComponent(secondId)), undefined);
   assert.equal(Object.keys(await h.storage.list("rewards:bot-replay:")).length, beforeReplay);
+});
+
+function idempotencyKeys(state) {
+  return Object.keys(state.idempotency || {});
+}
+
+function failCommitsWritingIdempotency(storage) {
+  const original = storage.commit.bind(storage);
+  storage.commit = async (change) => {
+    const keys = Object.keys(change?.puts || {});
+    if (keys.some((key) => key.startsWith("rewards:v2:idempotency:"))) {
+      throw new Error("synthetic idempotency save failure");
+    }
+    return original(change);
+  };
+  return () => {
+    storage.commit = original;
+  };
+}
+
+test("atomic reply: failed reply save leaves no reservation, no reply, and a usable proof", async () => {
+  const f = await proofRetryFixture({ sharedReplayStorage: true });
+  const { h } = f;
+  const key = "idem-atomic-register";
+  const restore = failCommitsWritingIdempotency(h.storage);
+  const beforeReplay = await f.replayCount();
+  const failed = await h.callApp({
+    path: "/v1/actions",
+    session: f.session,
+    bindBotGate: false,
+    idempotencyKey: key,
+    body: { ...f.body, botGate: f.proof },
+  });
+  restore();
+  assert.equal(failed.status, 500, JSON.stringify(failed.body));
+  const state = await h.service._loadState();
+  assert.equal(Object.keys(state.actions).length, 0, "reservation survived the failed reply save");
+  assert.equal(idempotencyKeys(state).some((k) => k.endsWith(":" + key)), false, "reply was stored");
+  assert.equal(await f.replayCount(), beforeReplay, "proof was used up");
+  const retry = await h.callApp({
+    path: "/v1/actions",
+    session: f.session,
+    bindBotGate: false,
+    idempotencyKey: key,
+    body: { ...f.body, botGate: f.proof },
+  });
+  assert.equal(retry.status, 201, JSON.stringify(retry.body));
+  assert.equal(Object.keys((await h.service._loadState()).actions).length, 1);
+});
+
+test("atomic reply: lost response replays the original enforce reply for the same key", async () => {
+  const f = await proofRetryFixture({ sharedReplayStorage: true });
+  const { h } = f;
+  const key = "idem-lost-response";
+  const first = await h.callApp({
+    path: "/v1/actions",
+    session: f.session,
+    bindBotGate: false,
+    idempotencyKey: key,
+    body: { ...f.body, botGate: f.proof },
+  });
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  const replay = await h.callApp({
+    path: "/v1/actions",
+    session: f.session,
+    bindBotGate: false,
+    idempotencyKey: key,
+    body: { ...f.body, botGate: f.proof },
+  });
+  assert.equal(replay.status, 201, JSON.stringify(replay.body));
+  assert.equal(replay.headers.get("idempotency-replayed"), "true");
+  assert.deepEqual(replay.body, first.body);
+  assert.equal(Object.keys((await h.service._loadState()).actions).length, 1);
+});
+
+test("atomic reply: same key with different fields stays idempotency_conflict", async () => {
+  const f = await proofRetryFixture({ sharedReplayStorage: true });
+  const { h } = f;
+  const key = "idem-conflict-key";
+  const first = await h.callApp({
+    path: "/v1/actions",
+    session: f.session,
+    bindBotGate: false,
+    idempotencyKey: key,
+    body: { ...f.body, botGate: f.proof },
+  });
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  const conflict = await h.callApp({
+    path: "/v1/actions",
+    session: f.session,
+    bindBotGate: false,
+    idempotencyKey: key,
+    body: { ...f.body, projectId: "proj-other", botGate: f.proof },
+  });
+  assert.equal(conflict.status, 409, JSON.stringify(conflict.body));
+  assert.equal(conflict.body.error.code, "idempotency_conflict");
+});
+
+function fakeDurableObjectStorage({ withTransaction = true, failAfterPuts = null } = {}) {
+  const data = new Map();
+  let puts = 0;
+  const api = {
+    data,
+    async get(key) {
+      const value = data.get(key);
+      return value === undefined ? undefined : structuredClone(value);
+    },
+    async put(keyOrEntries, value) {
+      const entries = typeof keyOrEntries === "string" ? { [keyOrEntries]: value } : keyOrEntries;
+      for (const [key, entry] of Object.entries(entries)) {
+        puts += 1;
+        data.set(key, structuredClone(entry));
+        if (failAfterPuts !== null && puts >= failAfterPuts) {
+          throw new Error("synthetic durable object write failure");
+        }
+      }
+    },
+    async delete(keyOrKeys) {
+      for (const key of Array.isArray(keyOrKeys) ? keyOrKeys : [keyOrKeys]) data.delete(key);
+    },
+    async list({ prefix = "", limit = Infinity, startAfter } = {}) {
+      const out = new Map();
+      const keys = [...data.keys()].filter((key) => key.startsWith(prefix) && (!startAfter || key > startAfter)).sort();
+      for (const key of keys.slice(0, limit)) out.set(key, structuredClone(data.get(key)));
+      return out;
+    },
+    async getAlarm() { return null; },
+    async setAlarm() {},
+  };
+  if (withTransaction) {
+    api.transaction = async (fn) => {
+      const snapshot = new Map([...data.entries()].map(([key, value]) => [key, structuredClone(value)]));
+      try {
+        return await fn(api);
+      } catch (err) {
+        data.clear();
+        for (const [key, value] of snapshot) data.set(key, value);
+        throw err;
+      }
+    };
+  }
+  return api;
+}
+
+test("atomic storage: missing transaction is refused in enforce mode with nothing written", async () => {
+  const fake = fakeDurableObjectStorage({ withTransaction: false });
+  const adapter = new DurableObjectStorageAdapter(fake);
+  const attestor = generateWallet();
+  const bot = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-no-txn", botWallet: bot, attestor, store });
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: store,
+    rosterStore: createSnapshotRosterStore({ version: 1, bots: [{ botId: "synth-no-txn", address: bot.address }] }),
+    replayStore: createLedgerReplayStore(adapter, { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const h = createGateHarness({ botGate: gate, storage: adapter });
+  const before = [...fake.data.keys()];
+  const refused = await h.callAdmin({ path: "/v1/admin/pause", body: { paused: false } });
+  assert.equal(refused.status, 503, JSON.stringify(refused.body));
+  assert.deepEqual([...fake.data.keys()], before);
+});
+
+test("atomic storage: a save that fails after the first 128-key chunk rolls back", async () => {
+  const fake = fakeDurableObjectStorage({ withTransaction: true });
+  const adapter = new DurableObjectStorageAdapter(fake);
+  const attestor = generateWallet();
+  const bot = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-chunk", botWallet: bot, attestor, store });
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: store,
+    rosterStore: createSnapshotRosterStore({ version: 1, bots: [{ botId: "synth-chunk", address: bot.address }] }),
+    replayStore: createLedgerReplayStore(adapter, { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const h = createGateHarness({ botGate: gate, storage: adapter });
+  await h.openSeason();
+  await h.provisionBuilder(bot);
+  const session = await h.startSession(bot, { proofWallet: bot });
+
+  const originalCommit = adapter.commit.bind(adapter);
+  adapter.commit = async (change) => {
+    const keys = Object.keys(change?.puts || {});
+    if (keys.some((key) => key.startsWith("rewards:v2:actions:"))) {
+      const puts = { ...change.puts };
+      for (let i = 0; i < 140; i += 1) puts["rewards:chunk-probe:" + String(i).padStart(3, "0")] = { i };
+      return originalCommit({ puts, deletes: change.deletes });
+    }
+    return originalCommit(change);
+  };
+
+  const before = new Map([...fake.data.entries()].map(([k, v]) => [k, JSON.stringify(v)]));
+  const originalPut = fake.put.bind(fake);
+  const sizes = [];
+  let failedChunk = false;
+  fake.put = async (keyOrEntries, value) => {
+    const size = typeof keyOrEntries === "string" ? 1 : Object.keys(keyOrEntries).length;
+    sizes.push(size);
+    if (failedChunk === false && sizes.filter((n) => n === 128).length === 1 && size < 128 && sizes.length > 1) {
+      failedChunk = true;
+      throw new Error("synthetic failure on second chunk");
+    }
+    return originalPut(keyOrEntries, value);
+  };
+
+  const body = {
+    networkId: PINNED_NETWORK_ID,
+    chainId: PINNED_CHAIN_ID,
+    actionType: "stamp",
+    sender: bot.address,
+    projectId: "proj-chunk",
+    details: {
+      botId: "synth-chunk",
+      projectFingerprint: randomHex(32),
+      projectDescription: "Synthetic chunk rollback",
+      revisionHash: randomHex(32),
+      changeDescription: "init",
+      sample: false,
+      sourceChainId: 84532,
+    },
+  };
+  const commitment = computeBotGateCommitment({
+    app: "agent-bv",
+    action: BOT_GATE_ACTIONS.actionRegister,
+    pathParams: {},
+    body,
+  });
+  const proof = makeBotGateProof(bot, BOT_GATE_ACTIONS.actionRegister, h.now(), commitment);
+  const replayKey = "rewards:bot-replay:" + bot.address + ":" + proof.botProof.nonce;
+  const failed = await h.callApp({
+    path: "/v1/actions",
+    session,
+    bindBotGate: false,
+    body: { ...body, botGate: proof },
+  });
+  fake.put = originalPut;
+  assert.equal(failed.status, 500, JSON.stringify(failed.body));
+  assert.equal(failedChunk, true, "second chunk was not reached: " + sizes.join(","));
+  assert.ok(sizes.includes(128), "first chunk of 128 was not written");
+  const after = new Map([...fake.data.entries()].map(([k, v]) => [k, JSON.stringify(v)]));
+  assert.equal([...after.keys()].some((key) => key.startsWith("rewards:chunk-probe:")), false);
+  assert.equal(after.has(replayKey), false);
+  assert.equal([...after.keys()].some((key) => key.startsWith("rewards:v2:actions:")), false);
+  for (const [key, value] of before) {
+    if (key.startsWith("rewards:reg-attempt:")) continue;
+    assert.equal(after.get(key), value, key);
+  }
+});
+
+
+test("atomic reply: parallel request with the same key gets request_in_progress", async () => {
+  const f = await proofRetryFixture({ sharedReplayStorage: true });
+  const { h } = f;
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const original = h.service.registerAction.bind(h.service);
+  let entered = false;
+  h.service.registerAction = async (args) => {
+    entered = true;
+    await held;
+    return original(args);
+  };
+  const key = "idem-parallel-same-key";
+  const first = h.callApp({
+    path: "/v1/actions",
+    session: f.session,
+    bindBotGate: false,
+    idempotencyKey: key,
+    body: { ...f.body, botGate: f.proof },
+  });
+  for (let i = 0; i < 50 && !entered; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(entered, true);
+  const second = await h.callApp({
+    path: "/v1/actions",
+    session: f.session,
+    bindBotGate: false,
+    idempotencyKey: key,
+    body: { ...f.body, botGate: f.proof },
+  });
+  release();
+  const done = await first;
+  h.service.registerAction = original;
+  assert.equal(done.status, 201, JSON.stringify(done.body));
+  assert.equal(second.status, 409, JSON.stringify(second.body));
+  assert.equal(second.body.error.code, "request_in_progress");
+});
+
+test("atomic reply: session token is sealed in the stored reply", async () => {
+  const f = await proofRetryFixture({ sharedReplayStorage: true });
+  const { h } = f;
+  const ch = await h.callApp({
+    path: "/v1/challenges",
+    idempotencyKey: "idem-session-challenge",
+    body: {
+      purpose: "session",
+      publicKey: f.bot.publicKeyHex,
+      botGate: makeBotGateProof(f.bot, BOT_GATE_ACTIONS.challengeCreate, h.now()),
+    },
+  });
+  assert.equal(ch.status, 201, JSON.stringify(ch.body));
+  const key = "idem-session-complete";
+  const completeBody = {
+    proofs: [{ publicKey: f.bot.publicKeyHex, signature: signRewardsMsg(f.bot, ch.body.message) }],
+  };
+  const completeCommitment = computeBotGateCommitment({
+    app: "agent-bv",
+    action: BOT_GATE_ACTIONS.challengeComplete,
+    pathParams: { challengeId: ch.body.challengeId },
+    body: completeBody,
+    challengeMessage: ch.body.message,
+  });
+  completeBody.botGate = makeBotGateProof(f.bot, BOT_GATE_ACTIONS.challengeComplete, h.now(), completeCommitment);
+  const complete = await h.callApp({
+    path: "/v1/challenges/" + ch.body.challengeId + "/complete",
+    idempotencyKey: key,
+    bindBotGate: false,
+    body: completeBody,
+  });
+  assert.equal(complete.status, 200, JSON.stringify(complete.body));
+  assert.equal(typeof complete.body.sessionToken, "string");
+  const state = await h.service._loadState();
+  const stored = Object.entries(state.idempotency).find(([k]) => k.endsWith(":" + key));
+  assert.ok(stored, "session completion reply was not stored");
+  assert.equal(stored[1].body.sessionToken, undefined);
+  assert.equal(typeof stored[1].body.sealedSessionToken, "string");
+  assert.equal(JSON.stringify(stored[1]).includes(complete.body.sessionToken), false);
+  const replay = await h.callApp({
+    path: "/v1/challenges/" + ch.body.challengeId + "/complete",
+    idempotencyKey: key,
+    bindBotGate: false,
+    body: completeBody,
+  });
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.equal(replay.headers.get("idempotency-replayed"), "true");
+  assert.equal(replay.body.sessionToken, complete.body.sessionToken);
+});
+
+test("atomic reply: duplicate submission stores its reply with the same key", async () => {
+  const f = await proofRetryFixture({ sharedReplayStorage: true });
+  const { h } = f;
+  const registered = await f.register();
+  assert.equal(registered.status, 201, JSON.stringify(registered.body));
+  const tx = randomHex(32);
+  const subBody = {
+    networkId: PINNED_NETWORK_ID,
+    chainId: PINNED_CHAIN_ID,
+    tx,
+    botGate: makeBotGateProof(f.bot, BOT_GATE_ACTIONS.actionSubmit, h.now()),
+  };
+  const submitted = await h.callApp({
+    path: "/v1/actions/" + registered.body.actionId + "/submission",
+    session: f.session,
+    body: subBody,
+  });
+  assert.equal(submitted.status, 202, JSON.stringify(submitted.body));
+  const key = "idem-duplicate-submission";
+  const duplicateBody = {
+    networkId: PINNED_NETWORK_ID,
+    chainId: PINNED_CHAIN_ID,
+    tx,
+    botGate: makeBotGateProof(f.bot, BOT_GATE_ACTIONS.actionSubmit, h.now()),
+  };
+  const again = await h.callApp({
+    path: "/v1/actions/" + registered.body.actionId + "/submission",
+    session: f.session,
+    idempotencyKey: key,
+    bindBotGate: false,
+    body: duplicateBody,
+  });
+  assert.equal(again.status, 200, JSON.stringify(again.body));
+  const replay = await h.callApp({
+    path: "/v1/actions/" + registered.body.actionId + "/submission",
+    session: f.session,
+    idempotencyKey: key,
+    bindBotGate: false,
+    body: duplicateBody,
+  });
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.equal(replay.headers.get("idempotency-replayed"), "true");
+  assert.deepEqual(replay.body, again.body);
+});
+
+
+async function enforceBotFixture(profileId) {
+  const attestor = generateWallet();
+  const bot = generateWallet();
+  const agent = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId, botWallet: bot, attestor, store });
+  await issueSyntheticStamp({ profileId: profileId + "-agent", botWallet: agent, attestor, store });
+  const storage = new MemoryStorage();
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: store,
+    rosterStore: createSnapshotRosterStore({
+      version: 1,
+      bots: [
+        { botId: profileId, address: bot.address },
+        { botId: profileId + "-agent", address: agent.address },
+      ],
+    }),
+    replayStore: createLedgerReplayStore(storage, { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const h = createGateHarness({ botGate: gate, storage });
+  await h.openSeason();
+  const builder = await h.provisionBuilder(bot);
+  const session = await h.startSession(bot, { proofWallet: bot });
+  return { h, bot, agent, session, builder, storage };
+}
+
+function failLedgerCommit(storage) {
+  const original = storage.commit.bind(storage);
+  storage.commit = async (change) => {
+    const keys = Object.keys(change?.puts || {});
+    if (keys.some((key) => key.startsWith("rewards:v2:") && !key.startsWith("rewards:v2:usedNonces:"))) {
+      throw new Error("synthetic ledger commit failure");
+    }
+    return original(change);
+  };
+  return () => { storage.commit = original; };
+}
+
+test("atomic proof save: failed evidence save leaves nothing changed and the proof usable", async () => {
+  const f = await enforceBotFixture("synth-evidence-fail");
+  const { h } = f;
+  const agentId = await h.registerAgent(f.bot, f.agent, f.session, { proofWallet: f.agent });
+  const act = await h.submitConfirmedAction({
+    wallet: f.bot,
+    session: f.session,
+    projectId: "proj-evidence-fail",
+    agentId,
+    milestones: ["B3"],
+    proofWallet: f.agent,
+  });
+  const toolHash = randomHex(32);
+  const signedEvMsg = canonicalJson({
+    domain: "thyreos/rewards/agent-evidence/v1",
+    chainId: PINNED_CHAIN_ID,
+    app: "agent-bv",
+    builderId: f.builder.builderId,
+    actionId: act.action.actionId,
+    taskId: act.action.agentTask.taskId,
+    nonce: act.action.agentTask.nonce,
+    tx: act.tx,
+    toolActionsHash: toolHash,
+  });
+  const body = {
+    agentEvidence: {
+      taskId: act.action.agentTask.taskId,
+      nonce: act.action.agentTask.nonce,
+      tx: act.tx,
+      toolActionsHash: toolHash,
+      proof: {
+        publicKey: f.agent.publicKeyHex,
+        signature: signRewardsMsg(f.agent, signedEvMsg),
+      },
+    },
+    milestoneEvidence: {
+      artifactHash: randomHex(32),
+      demoUrl: "https://example.test/demo",
+      changeSummary: "Synthetic milestone evidence",
+    },
+  };
+  const commitment = computeBotGateCommitment({
+    app: "agent-bv",
+    action: BOT_GATE_ACTIONS.actionEvidence,
+    pathParams: { actionId: act.action.actionId },
+    body,
+  });
+  body.botGate = makeBotGateProof(f.agent, BOT_GATE_ACTIONS.actionEvidence, h.now(), commitment);
+  const replayKey = "rewards:bot-replay:" + f.agent.address + ":" + body.botGate.botProof.nonce;
+  const snapshot = async () => {
+    const all = await h.storage.list("");
+    for (const key of Object.keys(all)) {
+      if (key.startsWith("rewards:v2:usedNonces:")) delete all[key];
+    }
+    return JSON.stringify(all);
+  };
+  const before = await snapshot();
+  const restore = failLedgerCommit(h.storage);
+  const failed = await h.callApp({
+    path: "/v1/actions/" + act.action.actionId + "/evidence",
+    session: f.session,
+    bindBotGate: false,
+    body,
+  });
+  restore();
+  assert.equal(failed.status, 500, JSON.stringify(failed.body));
+  assert.equal(await snapshot(), before);
+  assert.equal(await h.storage.get(replayKey), undefined);
+  const retry = await h.callApp({
+    path: "/v1/actions/" + act.action.actionId + "/evidence",
+    session: f.session,
+    bindBotGate: false,
+    body,
+  });
+  assert.equal(retry.status, 202, JSON.stringify(retry.body));
+  assert.ok(await h.storage.get(replayKey));
+});
+
+test("atomic proof save: failed appeal save leaves nothing changed and the proof usable", async () => {
+  const f = await enforceBotFixture("synth-appeal-fail");
+  const { h } = f;
+  const registered = await h.callApp({
+    path: "/v1/actions",
+    session: f.session,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: f.bot.address,
+      projectId: "proj-appeal-fail",
+      details: {
+        botId: "synth-appeal-fail",
+        projectFingerprint: randomHex(32),
+        projectDescription: "Synthetic appeal failure",
+        revisionHash: randomHex(32),
+        changeDescription: "init",
+        sample: false,
+        sourceChainId: 84532,
+      },
+      botGate: makeBotGateProof(f.bot, BOT_GATE_ACTIONS.actionRegister, h.now()),
+    },
+  });
+  assert.equal(registered.status, 201, JSON.stringify(registered.body));
+  const rewardId = registered.body.rewards[0].rewardId;
+  const cancel = await h.callAdmin({
+    path: "/v1/admin/reviews/" + rewardId,
+    body: { decision: "cancel_abuse" },
+  });
+  assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
+  const body = { rewardId, reason: "not abuse" };
+  const commitment = computeBotGateCommitment({
+    app: "agent-bv",
+    action: BOT_GATE_ACTIONS.actionAppeal,
+    pathParams: { actionId: registered.body.actionId },
+    body,
+  });
+  body.botGate = makeBotGateProof(f.bot, BOT_GATE_ACTIONS.actionAppeal, h.now(), commitment);
+  const replayKey = "rewards:bot-replay:" + f.bot.address + ":" + body.botGate.botProof.nonce;
+  const before = JSON.stringify((await h.service._loadState()).rewards[rewardId]);
+  const restore = failLedgerCommit(h.storage);
+  const failed = await h.callApp({
+    path: "/v1/actions/" + registered.body.actionId + "/appeal",
+    session: f.session,
+    bindBotGate: false,
+    body,
+  });
+  restore();
+  assert.equal(failed.status, 500, JSON.stringify(failed.body));
+  assert.equal(JSON.stringify((await h.service._loadState()).rewards[rewardId]), before);
+  assert.equal((await h.service._loadState()).rewards[rewardId].appealUsed, false);
+  assert.equal(await h.storage.get(replayKey), undefined);
+  const retry = await h.callApp({
+    path: "/v1/actions/" + registered.body.actionId + "/appeal",
+    session: f.session,
+    bindBotGate: false,
+    body,
+  });
+  assert.equal(retry.status, 202, JSON.stringify(retry.body));
+  assert.equal((await h.service._loadState()).rewards[rewardId].appealUsed, true);
+});
+
+test("bot proof: one proof sent to two different routes is refused by the second route", async () => {
+  async function setup() {
+    const f = await proofRetryFixture({ sharedReplayStorage: true });
+    const challengeBody = {
+      purpose: "session",
+      publicKey: f.bot.publicKeyHex,
+      botGate: f.proof,
+    };
+    return { f, challengeBody };
+  }
+  async function challenge(f, challengeBody) {
+    return f.h.callApp({
+      path: "/v1/challenges",
+      bindBotGate: false,
+      body: challengeBody,
+    });
+  }
+  async function register(f) {
+    return f.h.callApp({
+      path: "/v1/actions",
+      session: f.session,
+      bindBotGate: false,
+      body: { ...f.body, botGate: f.proof },
+    });
+  }
+
+  const first = await setup();
+  const reg = await register(first.f);
+  assert.equal(reg.status, 201, JSON.stringify(reg.body));
+  const other = await challenge(first.f, first.challengeBody);
+  assert.equal(other.status, 403, JSON.stringify(other.body));
+  assert.equal(other.body.error.details.gateCode, "bad_bot_proof");
+
+  const second = await setup();
+  const created = await challenge(second.f, second.challengeBody);
+  assert.equal(created.status, 403, JSON.stringify(created.body));
+  assert.equal(created.body.error.details.gateCode, "bad_bot_proof");
+  const later = await register(second.f);
+  assert.equal(later.status, 201, JSON.stringify(later.body));
+
+  const third = await setup();
+  const [a, b] = await Promise.all([
+    register(third.f),
+    challenge(third.f, third.challengeBody),
+  ]);
+  const statuses = [a.status, b.status].sort();
+  assert.deepEqual(statuses, [201, 403], JSON.stringify([a.body, b.body]));
+  assert.equal(b.body.error.details.gateCode, "bad_bot_proof");
 });
