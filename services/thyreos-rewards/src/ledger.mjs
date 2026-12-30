@@ -36,6 +36,8 @@ import {
   PAYOUT_SUBMIT_MIN_INTERVAL_MS,
   PAYOUT_SUBMIT_MAX_PER_CYCLE,
   PAYOUT_SUBMIT_BACKOFF_MS,
+  PAYOUT_SUBMIT_MAX_THROTTLE_RETRIES,
+  PAYOUT_SUBMIT_MAX_BACKOFF_MS,
 } from "./constants.mjs";
 import {
   canonicalJson,
@@ -2476,27 +2478,45 @@ export class RewardsService {
               tx: batch.tx,
             });
           } catch (err) {
-            this._audit(state, "system", "payout_batch_retry_failed", {
-              batchId: batch.batchId,
-              tx: batch.tx,
-              error: err?.code || "broadcast_error",
-            });
+            this._auditRetryFailureOnce(state, batch, err?.code || "broadcast_error");
             if (err?.code === "live_payout_disabled") {
               summary.livePayoutDisabled = true;
               stopSubmits = true;
               break;
             }
             if (err?.retryLater) {
-              this._noteSubmitThrottle(state, nowMs, err);
+              batch.throttleRetryCount = (batch.throttleRetryCount || 0) + 1;
+              if (batch.throttleRetryCount >= PAYOUT_SUBMIT_MAX_THROTTLE_RETRIES) {
+                batch.submitRetryLater = false;
+                batch.submitRetryExhausted = true;
+                this._audit(state, "system", "payout_batch_retry_exhausted", {
+                  batchId: batch.batchId,
+                  tx: batch.tx,
+                  attempts: batch.throttleRetryCount,
+                });
+                stopSubmits = true;
+                break;
+              }
+              this._noteSubmitThrottle(state, nowMs, err, batch.throttleRetryCount);
               batch.submitRetryLater = true;
               stopSubmits = true;
               deferredByPace = true;
               break;
             }
+            // An uncertain retry is left paying for operator recovery, like an uncertain first submit.
+            batch.submitRetryLater = false;
+            batch.submitUncertain = true;
+            stopSubmits = true;
+            break;
           }
         }
 
-        if (byRecipient.size > 0) {
+        const blockedByUncertain = Object.values(state.payoutBatches).some(
+          (b) => b.status === "paying" && (b.submitUncertain === true || b.submitRetryExhausted === true),
+        );
+        if (blockedByUncertain) {
+          deferredByPace = false;
+        } else if (byRecipient.size > 0) {
           let chainNonce;
           try {
             chainNonce = await this.chainClient.getNonce(this.signer.address);
@@ -2603,9 +2623,12 @@ export class RewardsService {
                 nextNonce += 1;
                 if (err?.retryLater) {
                   batch.submitRetryLater = true;
-                  this._noteSubmitThrottle(state, nowMs, err);
+                  batch.throttleRetryCount = 0;
+                  this._noteSubmitThrottle(state, nowMs, err, 0);
                   stopSubmits = true;
                   deferredByPace = true;
+                } else {
+                  batch.submitUncertain = true;
                 }
                 this._audit(state, "system", "payout_batch_uncertain", {
                   batchId,
@@ -3017,6 +3040,22 @@ export class RewardsService {
     if (state.paused || state.season?.status !== "open") return null;
     if (!this.broadcaster?.liveEnabled || flags.livePayoutDisabled || flags.poolRefreshFailed) return null;
     if (!flags.deferredByPace) return null;
+    const blocked = Object.values(state.payoutBatches).some(
+      (b) => b.status === "paying" && (b.submitUncertain === true || b.submitRetryExhausted === true),
+    );
+    const retryEligible = Object.values(state.payoutBatches).some((b) => {
+      if (b.status !== "paying" || b.submitRetryLater !== true || !b.signedTx) return false;
+      if (this._rebroadcastRefusal(state, b, nowMs)) return false;
+      try {
+        this._assertRebroadcastPinned(b, b.signedTx);
+      } catch {
+        return false;
+      }
+      return true;
+    });
+    const approvedWaiting = Object.values(state.rewards).some((r) => r.status === "approved");
+    if (blocked && !retryEligible) return null;
+    if (!retryEligible && !approvedWaiting) return null;
     const gate = state.payoutSubmit || { lastSubmitAtMs: 0, backoffUntilMs: 0 };
     const pacedAt = gate.lastSubmitAtMs ? gate.lastSubmitAtMs + PAYOUT_SUBMIT_MIN_INTERVAL_MS : nowMs + PAYOUT_SUBMIT_MIN_INTERVAL_MS;
     const backoffAt = gate.backoffUntilMs || 0;
@@ -3036,10 +3075,22 @@ export class RewardsService {
     state.payoutSubmit.lastSubmitAtMs = nowMs;
   }
 
-  _noteSubmitThrottle(state, nowMs, err) {
+  _noteSubmitThrottle(state, nowMs, err, retryCount = 0) {
     state.payoutSubmit = state.payoutSubmit || { lastSubmitAtMs: 0, backoffUntilMs: 0 };
-    const wait = Number(err?.retryAfterMs) > 0 ? Number(err.retryAfterMs) : PAYOUT_SUBMIT_BACKOFF_MS;
+    const base = Number(err?.retryAfterMs) > 0 ? Number(err.retryAfterMs) : PAYOUT_SUBMIT_BACKOFF_MS;
+    const grown = base * (2 ** Math.max(0, retryCount));
+    const wait = Math.min(Math.max(grown, PAYOUT_SUBMIT_MIN_INTERVAL_MS), PAYOUT_SUBMIT_MAX_BACKOFF_MS);
     state.payoutSubmit.backoffUntilMs = nowMs + wait;
+  }
+
+  _auditRetryFailureOnce(state, batch, error) {
+    if (batch.retryFailureLogged === error) return;
+    batch.retryFailureLogged = error;
+    this._audit(state, "system", "payout_batch_retry_failed", {
+      batchId: batch.batchId,
+      tx: batch.tx,
+      error,
+    });
   }
 
   async _priorPayoutMayStillLand(state, reward, replacementTx) {

@@ -3261,3 +3261,74 @@ test("refused automatic retry writes one audit entry per refusal state", async (
   const refusals = after.auditLog.filter((e) => e.action === "payout_batch_retry_refused");
   assert.equal(refusals.length, 1);
 });
+
+test("uncertain retry after 429 stops automatic retry and holds later payouts", async () => {
+  for (const code of ["submit_uncertain", "submit_timeout"]) {
+    const h = createHarness();
+    await h.openFundedSeason("80000", "20000");
+    await approvedRoutine(h, "proj-uncertain-a-" + code);
+    await approvedRoutine(h, "proj-uncertain-b-" + code);
+    await approvedRoutine(h, "proj-uncertain-c-" + code);
+    let calls = 0;
+    h.service.broadcaster.submitTransfer = async (signed) => {
+      h.broadcasts.push(signed);
+      calls += 1;
+      if (calls === 1) {
+        throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 60_000 });
+      }
+      throw Object.assign(new Error("uncertain"), { code });
+    };
+    let tick = await h.service.tick();
+    assert.equal(h.broadcasts.length, 1);
+    h.advance(60_000);
+    tick = await h.service.tick();
+    assert.equal(h.broadcasts.length, 2);
+    assert.equal(tick.payoutFollowUpAtMs, null, code);
+    const state = await h.service._loadState();
+    const batch = Object.values(state.payoutBatches).find((b) => b.nonce === h.broadcasts[0].nonce);
+    assert.equal(batch.status, "paying");
+    assert.equal(batch.submitRetryLater, false);
+    assert.equal(batch.submitUncertain, true);
+    h.advance(10_000);
+    tick = await h.service.tick();
+    assert.equal(h.broadcasts.length, 2, code);
+    assert.equal(tick.payoutFollowUpAtMs, null, code);
+    const after = await h.service._loadState();
+    assert.equal(Object.values(after.rewards).filter((r) => r.status === "approved").length, 2, code);
+    assert.equal(Object.values(after.payoutBatches).length, 1, code);
+  }
+});
+
+test("repeated throttles use growing backoff and stop after the retry cap", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  await approvedRoutine(h, "proj-cap-a");
+  await approvedRoutine(h, "proj-cap-b");
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 60_000 });
+  };
+  const start = h.now();
+  let tick = await h.service.tick();
+  assert.equal(tick.payoutFollowUpAtMs, start + 60_000);
+  const waits = [];
+  for (let i = 0; i < 5; i += 1) {
+    h.advance(tick.payoutFollowUpAtMs - h.now());
+    const before = h.now();
+    tick = await h.service.tick();
+    waits.push(tick.payoutFollowUpAtMs == null ? null : tick.payoutFollowUpAtMs - before);
+  }
+  assert.deepEqual(waits, [120_000, 240_000, 480_000, 900_000, null]);
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  assert.equal(batch.submitRetryLater, false);
+  assert.equal(batch.submitRetryExhausted, true);
+  assert.equal(batch.status, "paying");
+  assert.equal(Object.values(state.rewards).filter((r) => r.status === "approved").length, 1);
+  const failures = state.auditLog.filter((e) => e.action === "payout_batch_retry_failed");
+  assert.equal(failures.length, 1);
+  h.advance(10 * 60 * 1000);
+  tick = await h.service.tick();
+  assert.equal(tick.payoutFollowUpAtMs, null);
+  assert.equal(h.broadcasts.length, 6);
+});

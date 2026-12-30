@@ -12,6 +12,8 @@ export const PINNED_HTTP_BASE = "https://testnet.thyreos.dev";
 export const PAYOUT_SUBMIT_MIN_INTERVAL_MS = 10_000;
 export const PAYOUT_SUBMIT_MAX_PER_CYCLE = 3;
 export const PAYOUT_SUBMIT_BACKOFF_MS = 60_000;
+export const PAYOUT_SUBMIT_MAX_THROTTLE_RETRIES = 5;
+export const PAYOUT_SUBMIT_MAX_BACKOFF_MS = 15 * 60_000;
 
 export const DISCLAIMER =
   "Testnet only. These tokens have no monetary value. No conversion to a future mainnet token is promised.";
