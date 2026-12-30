@@ -117,6 +117,8 @@ The rewards service wires in `bot_registration/src/botGate.mjs` through `src/bot
 Scope and rules:
 - Outside agents and builders stay on operator attestation alone. Enforcement is the durable roster plus historical addresses recorded in the stamp store for a bot that shares at least one address with that roster. A bot that merely has a stamp, and is not on the durable roster, is not enforced.
 - Known roster bot keys must pass the gate even when `agentId` is omitted. Every key involved in a request or payout is checked: agent, sender, builder wallets, payout wallet, and any signing proof key (including historical roster keys).
+- The bot gate checks the sender, payout wallet, builder wallets, the action's botGateAddress and proofKeyAddresses, the action's own agent, and the register_agent target. Other agents of the same builder are not checked unless they are otherwise involved, so an invalid stamp on one agent does not block the builder's other agents.
+- The bot proof uses abv/bot-auth/v1; thyreos/rewards/v1 is only for challenges and evidence.
 - Operator attestation remains required alongside the bot gate for roster bot milestones.
 - `verifyOnChain` stays `false`.
 - Durable roster membership is supplied at runtime so membership does not disappear when a stamp is revoked, expired, or removed from the stamp store. KV is the expected roster source: bind `BOT_GATE_ROSTER_KV` (or `AGENTBV_STAMP_STORE`) and store the roster at `BOT_GATE_ROSTER_KEY` (default `agentbv-bot-roster`). `BOT_GATE_ROSTER_JSON` is only for small local or test rosters. A 65-address JSON roster is close to the 5 KB Worker variable limit, so do not put the production roster in a Worker var.
@@ -149,6 +151,8 @@ Status checks accept a result only when ok is true, kind is status, and the retu
 ### Returning held bot rewards to review
 
 return_to_review: only for a reward in held with reason bot_gate_failed. POST /v1/admin/reviews/{rewardId} with {"decision": "return_to_review", "reason": "..."} (reason is optional, 1 to 500 characters). The service reruns the bot status check for every involved key. It refuses in off mode, when the status check fails (including a failure recorded in observe mode), and when the gate is unavailable (503 bot_gate_unconfigured). It also refuses if the original reservation is missing, an earlier payout may still land, or another action owns the uniqueness index. Success moves the reward to review with reason bot_gate_returned_to_review, keeps the existing reservation and fee counted once, preserves uniqueness indexes and idempotency records, and writes a review_decision audit entry. Repeating the call while the reward is still in that review state returns the current reward without another change. A separate approve decision is required, and the normal approval and signing-time checks still apply.
+
+A restored reward whose action has no agentId needs operatorAttestationOverride set to true, with a reason, to be approved, because an operator attestation can be recorded only for an action with an agentId.
 
 ### Pruning replay records
 

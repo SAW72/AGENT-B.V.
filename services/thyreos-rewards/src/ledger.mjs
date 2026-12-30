@@ -1135,12 +1135,6 @@ export class RewardsService {
       if (Array.isArray(resolvedBuilder.wallets)) {
         for (const w of resolvedBuilder.wallets) add(w);
       }
-      if (Array.isArray(resolvedBuilder.agents)) {
-        for (const aid of resolvedBuilder.agents) {
-          const ag = state.agents[aid];
-          if (ag) add(ag.agentAddress);
-        }
-      }
     }
     return [...out];
   }
@@ -1155,13 +1149,6 @@ export class RewardsService {
     if (action?.agentId) {
       const ag = state.agents[action.agentId];
       if (ag) add(ag.agentAddress);
-    }
-    const resolvedBuilder = builder || (action ? state.builders[action.builderId] : null);
-    if (Array.isArray(resolvedBuilder?.agents)) {
-      for (const aid of resolvedBuilder.agents) {
-        const ag = state.agents[aid];
-        if (ag) add(ag.agentAddress);
-      }
     }
     return [...out];
   }
@@ -3073,8 +3060,9 @@ export class RewardsService {
       try {
         await pruneExpiredBotReplayRecords(this.storage, { now: this.now });
       } catch {
-        // Pruning is maintenance. Keep the records and retry on a later regular tick.
-        // Do not change payout alarm scheduling.
+        // Do not log the raw error: storage errors can contain sensitive data.
+        // Keep the records and retry on a later regular tick without changing alarm scheduling.
+        console.error("thyreos_rewards_bot_replay_prune_failed: expired replay records could not be pruned; retrying on a later tick.");
       }
       await this._saveState(state);
       return summary;
