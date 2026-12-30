@@ -1614,9 +1614,20 @@ test("tick prunes a bounded page of expired replay records without removing vali
   assert.equal(expired.ok, false);
   assert.equal(expired.code, "proof_expired");
 
-  h.storage.listPage = async () => { throw new Error("maintenance read failed"); };
-  const failedPrune = await h.service.tick();
+  h.storage.listPage = async () => { throw new Error("maintenance read failed: synthetic-secret-value"); };
+  const pruneLogs = [];
+  const originalError = console.error;
+  let failedPrune;
+  console.error = (...args) => { pruneLogs.push(args.map(String).join(" ")); };
+  try {
+    failedPrune = await h.service.tick();
+  } finally {
+    console.error = originalError;
+  }
   assert.equal(failedPrune.payoutFollowUpAtMs, null);
+  assert.equal(pruneLogs.length, 1);
+  assert.match(pruneLogs[0], /thyreos_rewards_bot_replay_prune_failed/);
+  assert.ok(!pruneLogs[0].includes("synthetic-secret-value"));
 });
 
 test("durable object replay pruning lists only a bounded page", async () => {
@@ -1656,3 +1667,248 @@ test("durable object replay pruning lists only a bounded page", async () => {
   assert.deepEqual(second, { scanned: 5, deleted: 5 });
   assert.equal(lists[1].startAfter, "rewards:bot-replay:" + String(REPLAY_PRUNE_LIMIT - 1).padStart(4, "0"));
 });
+
+for (const siblingCase of ["expired", "denied", "rotated"]) {
+  test("invalid sibling roster agent does not block the builder's other agents: " + siblingCase, async () => {
+    const attestor = generateWallet();
+    const builderWallet = generateWallet();
+    const good = generateWallet();
+    const bad = generateWallet();
+    const unregisteredBad = generateWallet();
+    const replacement = generateWallet();
+
+    const initial = createSnapshotStampStore({ version: 1, records: {} });
+    await issueSyntheticStamp({ profileId: "synth-sibling-good", botWallet: good, attestor, store: initial, ttlSeconds: 7 * 86400 });
+    await issueSyntheticStamp({
+      profileId: "synth-sibling-bad",
+      botWallet: bad,
+      attestor,
+      store: initial,
+      ...(siblingCase === "expired" ? { nowSec: NOW_SEC - 30 * 24 * 3600 + 15 * 60 } : {}),
+    });
+    await issueSyntheticStamp({
+      profileId: "synth-sibling-unregistered",
+      botWallet: unregisteredBad,
+      attestor,
+      store: initial,
+      ttlSeconds: 7 * 86400,
+    });
+
+    let active = initial;
+    const dynamicStore = {
+      loadStamp: (fp) => active.loadStamp(fp),
+      loadStampByBotId: (id) => active.loadStampByBotId(id),
+      loadStampByBotAddress: (addr) => active.loadStampByBotAddress(addr),
+      listRecords: () => active.listRecords(),
+      loadDenylist: () => active.loadDenylist(),
+    };
+    let h;
+    const gate = createRewardsBotGate({
+      mode: "enforce",
+      stampStore: dynamicStore,
+      rosterStore: createSnapshotRosterStore({
+        version: 1,
+        bots: [
+          { botId: "synth-sibling-good", address: good.address },
+          { botId: "synth-sibling-bad", address: bad.address },
+          { botId: "synth-sibling-unregistered", address: unregisteredBad.address },
+        ],
+      }),
+      replayStore: createLedgerReplayStore(new MemoryStorage(), { now: () => (h ? h.now() : NOW_MS) }),
+      attestorVkB64: toBase64(attestor.publicKey),
+    });
+    h = createGateHarness({ botGate: gate });
+    await h.openSeason();
+    await h.provisionBuilder(builderWallet);
+    let session = await h.startSession(builderWallet);
+    // Finish a seed first-time reward locally so the builder can have several repeat actions.
+    const seed = await h.submitConfirmedAction({ wallet: builderWallet, session, projectId: "proj-sibling-seed" });
+    let state = await h.service._loadState();
+    for (const rid of state.actions[seed.action.actionId].rewardIds) {
+      state.rewards[rid].status = "paid";
+      state.rewards[rid].reservedAmount = "0";
+      state.rewards[rid].reservedMaxFee = "0";
+    }
+    await h.service._saveState(state);
+
+    const goodId = await h.registerAgent(builderWallet, good, session, { proofWallet: good });
+    const badId = await h.registerAgent(builderWallet, bad, session, { proofWallet: bad });
+
+    const badAction = await h.submitConfirmedAction({
+      wallet: builderWallet, session, projectId: "proj-sibling-bad", agentId: badId, proofWallet: bad,
+    });
+
+    const queuedGood = await h.submitConfirmedAction({
+      wallet: builderWallet, session, projectId: "proj-sibling-good-queued", agentId: goodId, proofWallet: good,
+    });
+
+    const goodRec = (await initial.loadStampByBotAddress(good.address)).record;
+    const badRec = (await initial.loadStampByBotAddress(bad.address)).record;
+    const otherRec = (await initial.loadStampByBotAddress(unregisteredBad.address)).record;
+    const records = {
+      [goodRec.fingerprintHash]: goodRec,
+      [badRec.fingerprintHash]: badRec,
+      [otherRec.fingerprintHash]: otherRec,
+    };
+    const denylist = [otherRec.fingerprintHash];
+    if (siblingCase === "denied") {
+      denylist.push(badRec.fingerprintHash);
+    } else if (siblingCase === "rotated") {
+      const rotatedStore = createSnapshotStampStore({ version: 1, records: {} });
+      await issueSyntheticStamp({
+        profileId: "synth-sibling-bad", botWallet: replacement, attestor, store: rotatedStore, ttlSeconds: 7 * 86400,
+      });
+      const rotated = structuredClone((await rotatedStore.loadStampByBotAddress(replacement.address)).record);
+      rotated.history = [{ botAddress: bad.address, fingerprintHash: badRec.fingerprintHash, sequence: 1 }];
+      delete records[badRec.fingerprintHash];
+      records[rotated.fingerprintHash] = rotated;
+    } else {
+      h.advance(16 * 60 * 1000);
+    }
+    active = createSnapshotStampStore({ version: 1, records, denylist });
+    const invalidated = await gate.checkStatus({ candidateAddresses: [bad.address], nowMs: h.now() });
+    assert.equal(invalidated.ok, false, siblingCase + " sibling must fail its own status check: " + JSON.stringify(invalidated));
+
+    const refusedRegistration = await h.callApp({
+      path: "/v1/challenges",
+      session,
+      body: {
+        purpose: "register_agent",
+        publicKey: unregisteredBad.publicKeyHex,
+        botGate: makeBotGateProof(unregisteredBad, BOT_GATE_ACTIONS.challengeCreate, h.now()),
+      },
+    });
+
+    const refusedBadAction = await h.callApp({
+      path: "/v1/actions",
+      session,
+      body: {
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        actionType: "stamp",
+        sender: builderWallet.address,
+        projectId: "proj-sibling-bad-again",
+        agentId: badId,
+        details: {
+          botId: "bot-desc",
+          projectFingerprint: randomHex(32),
+          projectDescription: "Synthetic project",
+          revisionHash: randomHex(32),
+          changeDescription: "Initial commit",
+          sample: false,
+          sourceChainId: 84532,
+        },
+        botGate: makeBotGateProof(bad, BOT_GATE_ACTIONS.actionRegister, h.now()),
+      },
+    });
+    assert.equal(refusedBadAction.status, 403, JSON.stringify(refusedBadAction.body));
+
+    const goodBody = {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: builderWallet.address,
+      projectId: "proj-sibling-good",
+      agentId: goodId,
+      details: {
+        botId: "bot-desc",
+        projectFingerprint: randomHex(32),
+        projectDescription: "Synthetic project",
+        revisionHash: randomHex(32),
+        changeDescription: "Initial commit",
+        sample: false,
+        sourceChainId: 84532,
+      },
+    };
+    const goodReg = await h.callApp({
+      path: "/v1/actions",
+      session,
+      body: { ...goodBody, botGate: makeBotGateProof(good, BOT_GATE_ACTIONS.actionRegister, h.now()) },
+    });
+
+    let goodRewardIds = [];
+    if (goodReg.status === 201) {
+      const tx = randomHex(32);
+      h.chain.putTx(tx, {
+        included: true,
+        failed: false,
+        sender: builderWallet.address,
+        nonce: 0,
+        amount: "0",
+        commitment: goodReg.body.commitment,
+        finality: "NODE-CLAIMED FINAL",
+        confirmations: 100,
+        blockHeight: 201,
+      });
+      const sub = await h.callApp({
+        path: "/v1/actions/" + goodReg.body.actionId + "/submission",
+        session,
+        body: {
+          networkId: PINNED_NETWORK_ID,
+          chainId: PINNED_CHAIN_ID,
+          tx,
+          botGate: makeBotGateProof(good, BOT_GATE_ACTIONS.actionSubmit, h.now()),
+        },
+      });
+      assert.equal(sub.status, 202, JSON.stringify(sub.body));
+      goodRewardIds = sub.body.rewards.map((r) => r.rewardId);
+    }
+
+    h.advance(11 * 60 * 1000);
+    const ticks = await h.service.tick();
+    state = await h.service._loadState();
+
+    const badRewards = state.actions[badAction.action.actionId].rewardIds.map((id) => state.rewards[id]);
+    for (const r of badRewards) {
+      assert.deepEqual(
+        { status: r.status, reason: r.reason },
+        { status: "held", reason: "bot_gate_failed" },
+      );
+    }
+    const queuedIds = state.actions[queuedGood.action.actionId].rewardIds;
+    const queued = queuedIds.map((id) => ({ status: state.rewards[id].status, reason: state.rewards[id].reason }));
+    assert.deepEqual(
+      {
+        goodActionStatus: goodReg.status,
+        goodActionError: goodReg.status === 201 ? null : goodReg.body.error,
+        queuedGoodPayout: queued,
+      },
+      {
+        goodActionStatus: 201,
+        goodActionError: null,
+        queuedGoodPayout: queuedIds.map(() => ({ status: "paying", reason: null })),
+      },
+      siblingCase + " sibling blocked the good agent's action or payout_sign",
+    );
+    assert.equal(
+      goodReg.status,
+      201,
+      siblingCase + " sibling blocked the good agent's action: " + JSON.stringify(goodReg.body),
+    );
+    assert.equal(refusedRegistration.status, 403, JSON.stringify(refusedRegistration.body));
+    assert.equal(refusedRegistration.body.error.code, "bot_gate_denied");
+
+    const batchGate = await h.service._checkBatchBotGateStatus(
+      state,
+      { recipient: builderWallet.address, rewardIds: goodRewardIds },
+      h.now(),
+      "test_good_batch",
+    );
+    assert.equal(batchGate.ok, true, JSON.stringify(batchGate));
+
+    for (const id of goodRewardIds) {
+      const r = state.rewards[id];
+      assert.equal(r.status, "paying", siblingCase + " sibling blocked payout_sign: " + JSON.stringify({ status: r.status, reason: r.reason, ticks }));
+      const batch = state.payoutBatches[r.payoutBatchId];
+      assert.equal(batch.status, "paying");
+      for (const badReward of badRewards) assert.ok(!batch.rewardIds.includes(badReward.rewardId));
+    }
+    for (const id of queuedIds) {
+      const batch = state.payoutBatches[state.rewards[id].payoutBatchId];
+      assert.equal(batch.status, "paying");
+      for (const badReward of badRewards) assert.ok(!batch.rewardIds.includes(badReward.rewardId));
+    }
+    assert.ok(goodRewardIds.length > 0);
+    assert.equal(h.broadcasts.length, 1);
+  });
+}
