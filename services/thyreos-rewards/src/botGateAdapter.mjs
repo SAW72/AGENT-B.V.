@@ -364,8 +364,12 @@ export function createSnapshotRosterStore(raw) {
 
 export const BOT_GATE_KV_READ_TIMEOUT_MS = 3000;
 
+const kvTimeoutErrors = new WeakSet();
+
 function kvReadTimeoutError(label) {
-  return Object.assign(new Error(label + " timed out."), { code: "bot_gate_unconfigured" });
+  const err = Object.assign(new Error(label + " timed out."), { code: "bot_gate_unconfigured" });
+  kvTimeoutErrors.add(err);
+  return err;
 }
 
 async function readKvWithTimeout(read, label, timeoutMs = BOT_GATE_KV_READ_TIMEOUT_MS) {
@@ -393,6 +397,70 @@ async function readKvWithTimeout(read, label, timeoutMs = BOT_GATE_KV_READ_TIMEO
   } finally {
     clearTimeout(timer);
   }
+}
+
+const STAMP_STORE_READ_METHODS = new Set([
+  "listRecords",
+  "loadStamp",
+  "loadStampByBotId",
+  "loadStampByBotAddress",
+  "loadDenylist",
+  "snapshot",
+  "lookupKnownBotAddress",
+]);
+
+// One deadline for every stamp-store read in one rewards gate check.
+// The original store is not changed, so other users of bot_registration keep its behavior.
+function createTimedStampStore(original) {
+  let deadline = null;
+  let timeoutError = null;
+  if (!original || typeof original !== "object") {
+    return { store: original, timeout: () => null };
+  }
+
+  async function timedRead(name, args) {
+    if (timeoutError) throw timeoutError;
+    const now = performance.now();
+    if (deadline === null) {
+      deadline = now + BOT_GATE_KV_READ_TIMEOUT_MS;
+    }
+    const remaining = deadline - now;
+    if (remaining <= 0) {
+      timeoutError = kvReadTimeoutError("Stamp store read");
+      throw timeoutError;
+    }
+    try {
+      const value = await readKvWithTimeout(
+        () => original[name](...args),
+        "Stamp store read",
+        Math.ceil(remaining),
+      );
+      if (timeoutError) throw timeoutError;
+      if (performance.now() >= deadline) {
+        timeoutError = kvReadTimeoutError("Stamp store read");
+        throw timeoutError;
+      }
+      return value;
+    } catch (err) {
+      if (kvTimeoutErrors.has(err)) {
+        timeoutError = err;
+        throw err;
+      }
+      if (timeoutError) throw timeoutError;
+      throw err;
+    }
+  }
+
+  const store = { ...original };
+  for (const [name, value] of Object.entries(store)) {
+    if (typeof value === "function") store[name] = value.bind(original);
+  }
+  for (const name of STAMP_STORE_READ_METHODS) {
+    if (typeof original[name] === "function") {
+      store[name] = (...args) => timedRead(name, args);
+    }
+  }
+  return { store, timeout: () => timeoutError };
 }
 
 export function createKvRosterStore(kvNamespace, key = DEFAULT_ROSTER_KV_KEY) {
@@ -752,10 +820,10 @@ export function createRewardsBotGate({
    * stamp store for a bot whose current or historical address is on that roster.
    * A stamp alone never makes an outside bot a roster bot.
    */
-  async function loadEnforcementSet(rosterAddresses) {
+  async function loadEnforcementSet(rosterAddresses, store = stampStore) {
     const enforced = new Set(rosterAddresses);
-    if (typeof stampStore.listRecords !== "function") return enforced;
-    const records = await stampStore.listRecords();
+    if (typeof store.listRecords !== "function") return enforced;
+    const records = await store.listRecords();
     if (!Array.isArray(records)) {
       throw Object.assign(new Error("Stamp store records are unreadable."), { code: "bot_gate_unconfigured" });
     }
@@ -816,7 +884,7 @@ export function createRewardsBotGate({
     );
   }
 
-  return {
+  const gate = {
     mode: parsedMode.mode,
     modeValid: parsedMode.valid,
     configError: staticConfigError,
@@ -852,7 +920,7 @@ export function createRewardsBotGate({
       expectedCommitment,
       nowMs,
       deferConsume = false,
-    }) {
+    }, timedStamps) {
       const validatedProof = validateBotGateProofInput(botGate);
       const deferred = deferConsume === true && parsedMode.valid && parsedMode.mode === "enforce";
       let pendingConsume = null;
@@ -873,7 +941,7 @@ export function createRewardsBotGate({
       let matchedKeys;
       try {
         deps = await loadDependencies({ requireReplayStore: true });
-        matchedKeys = matchedRosterKeys(candidateAddresses, await loadEnforcementSet(deps.rosterAddresses));
+        matchedKeys = matchedRosterKeys(candidateAddresses, await loadEnforcementSet(deps.rosterAddresses, timedStamps.store));
       } catch (err) {
         const failure = {
           ok: false,
@@ -921,9 +989,10 @@ export function createRewardsBotGate({
             botPublicKeyHex: validatedProof.botPublicKeyHex,
             botProof: validatedProof.botProof,
             now: nowSec,
-            store: stampStore,
+            store: timedStamps.store,
             replayStore: {
               async consume(args) {
+                if (timedStamps.timeout()) throw timedStamps.timeout();
                 const full = {
                   ...args,
                   proofTimestamp: Number(validatedProof.botProof.timestamp),
@@ -999,7 +1068,7 @@ export function createRewardsBotGate({
           try {
             status = await checkRegisteredBotStatus({
               botAddressHex: addr,
-              store: stampStore,
+              store: timedStamps.store,
               trustedAttestorVkHex: deps.trustedAttestorVkHex,
               denylist: parsedDenylist,
               now: nowSec,
@@ -1048,7 +1117,7 @@ export function createRewardsBotGate({
      * Payment-time / review-time status check (no fresh bot signature required).
      * Checks every involved roster key (including historical keys) with checkRegisteredBotStatus.
      */
-    async checkStatus({ candidateAddresses, nowMs }) {
+    async checkStatus({ candidateAddresses, nowMs }, timedStamps) {
       if (parsedMode.valid && parsedMode.mode === "off") {
         return { ok: true, enforced: false, observedFailure: null, matchedKeys: [] };
       }
@@ -1066,7 +1135,7 @@ export function createRewardsBotGate({
       let matchedKeys;
       try {
         deps = await loadDependencies({ requireReplayStore: true });
-        matchedKeys = matchedRosterKeys(candidateAddresses, await loadEnforcementSet(deps.rosterAddresses));
+        matchedKeys = matchedRosterKeys(candidateAddresses, await loadEnforcementSet(deps.rosterAddresses, timedStamps.store));
       } catch (err) {
         const failure = {
           ok: false,
@@ -1092,7 +1161,7 @@ export function createRewardsBotGate({
         try {
           status = await checkRegisteredBotStatus({
             botAddressHex: addr,
-            store: stampStore,
+            store: timedStamps.store,
             trustedAttestorVkHex: deps.trustedAttestorVkHex,
             denylist: parsedDenylist,
             now: nowSec,
@@ -1132,6 +1201,38 @@ export function createRewardsBotGate({
       return { ok: true, enforced: parsedMode.mode === "enforce", observedFailure: null, matchedKeys };
     },
   };
+  function withStampTimeout(name) {
+    const check = gate[name];
+    return async (args) => {
+      const timedStamps = createTimedStampStore(stampStore);
+      let result;
+      try {
+        result = await check(args, timedStamps);
+      } catch (err) {
+        if (!timedStamps.timeout()) throw err;
+        result = null;
+      }
+      const timeoutError = timedStamps.timeout();
+      if (!timeoutError) return result;
+      const matchedKeys = result?.matchedKeys || [];
+      const failure = {
+        ok: false,
+        unconfigured: true,
+        code: "bot_gate_unconfigured",
+        reason: timeoutError.message,
+        matchedKeys,
+      };
+      if (parsedMode.mode === "observe") {
+        const observed = { ok: true, enforced: false, observedFailure: failure, matchedKeys };
+        if (name === "checkRequest") observed.verifiedBot = null;
+        return observed;
+      }
+      return failure;
+    };
+  }
+  gate.checkRequest = withStampTimeout("checkRequest");
+  gate.checkStatus = withStampTimeout("checkStatus");
+  return gate;
 }
 
 /**

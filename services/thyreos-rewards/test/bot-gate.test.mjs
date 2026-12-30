@@ -3019,3 +3019,380 @@ test("proof retry: flagged expiry paging reaches every entry", async () => {
   const app = await h.callApp({ method: "GET", path: "/v1/admin/status?limit=10" });
   assert.ok([401, 403].includes(app.status), JSON.stringify(app.body));
 });
+
+
+async function stampTimeoutFixture(t, { mode = "enforce" } = {}) {
+  const { createKvStampStore, KV_LAYOUT_KEY } = await import("../../../bot_registration/src/stampStore.mjs");
+  const attestor = generateWallet();
+  const bot = generateWallet();
+  const snapshot = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-stamp-timeout", botWallet: bot, attestor, store: snapshot });
+  const loaded = await snapshot.loadStampByBotAddress(bot.address);
+  const data = new Map();
+  const pending = [];
+  const control = { hang: false, op: "all", afterList: false };
+  const calls = { get: 0, list: 0 };
+  function read(op, fn) {
+    calls[op] += 1;
+    if (control.hang && (control.op === "all" || control.op === op)) {
+      return new Promise((resolve, reject) => pending.push({ resolve, reject, fn }));
+    }
+    return fn();
+  }
+  const kv = {
+    async get(key) { return read("get", () => data.has(key) ? data.get(key) : null); },
+    async list() { return read("list", () => ({ keys: [...data.keys()].map((name) => ({ name })), list_complete: true })); },
+    async put(key, value) { data.set(key, value); },
+  };
+  const kvStore = createKvStampStore(kv, { allowInitialize: true });
+  await kvStore.putRecord(loaded.record);
+  const store = { ...kvStore };
+  for (const name of Object.keys(store)) {
+    if (typeof kvStore[name] === "function") store[name] = (...args) => kvStore[name](...args);
+  }
+  store.listRecords = async () => {
+    const result = await kvStore.listRecords();
+    if (control.afterList) {
+      control.hang = true;
+      control.op = "all";
+    }
+    return result;
+  };
+
+  let clock = NOW_MS;
+  const replayStorage = new MemoryStorage();
+  const gate = createRewardsBotGate({
+    mode,
+    stampStore: store,
+    rosterStore: createSnapshotRosterStore({
+      version: 1,
+      bots: [{ botId: "synth-stamp-timeout", address: bot.address }],
+    }),
+    replayStore: createLedgerReplayStore(replayStorage, { now: () => clock }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const h = createGateHarness({ botGate: gate });
+  await h.openSeason();
+  await h.provisionBuilder(bot);
+  const session = await h.startSession(bot, { proofWallet: bot });
+
+  const unhandled = [];
+  const onUnhandled = (err) => unhandled.push(err);
+  process.on("unhandledRejection", onUnhandled);
+
+  let hiddenLayout = null;
+  function recover(kind = "none") {
+    control.hang = false;
+    control.afterList = false;
+    control.op = "all";
+    if (hiddenLayout !== null) {
+      data.set(KV_LAYOUT_KEY, hiddenLayout);
+      hiddenLayout = null;
+    }
+    for (const p of pending.splice(0)) {
+      if (kind === "reject") p.reject(new Error("synthetic late stamp read failure"));
+      else p.resolve(p.fn());
+    }
+  }
+  t.after(() => {
+    recover("resolve");
+    process.off("unhandledRejection", onUnhandled);
+  });
+
+  function hang(where = "get") {
+    if (where === "list") {
+      hiddenLayout = data.get(KV_LAYOUT_KEY);
+      data.delete(KV_LAYOUT_KEY);
+      control.hang = true;
+      control.op = "list";
+    } else if (where === "after-list") {
+      control.afterList = true;
+    } else {
+      control.hang = true;
+      control.op = "get";
+    }
+  }
+
+  async function bounded(promise) {
+    let timer;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            recover("resolve");
+            reject(new Error("operation did not finish within the bounded test time"));
+          }, 6000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const body = {
+    networkId: PINNED_NETWORK_ID,
+    chainId: PINNED_CHAIN_ID,
+    actionType: "stamp",
+    sender: bot.address,
+    projectId: "proj-stamp-timeout",
+    details: {
+      botId: "synth-stamp-timeout",
+      projectFingerprint: randomHex(32),
+      projectDescription: "Synthetic stamp timeout",
+      revisionHash: randomHex(32),
+      changeDescription: "init",
+      sample: false,
+      sourceChainId: 84532,
+    },
+  };
+  const commitment = computeBotGateCommitment({
+    app: "agent-bv",
+    action: BOT_GATE_ACTIONS.actionRegister,
+    pathParams: {},
+    body,
+  });
+  const proof = makeBotGateProof(bot, BOT_GATE_ACTIONS.actionRegister, h.now(), commitment);
+  const counter = countPayoutSignatures(h);
+
+  return {
+    h, bot, session, control, calls, pending, hang, recover, bounded, unhandled, counter, data, store,
+    register() {
+      return h.callApp({
+        path: "/v1/actions",
+        session,
+        bindBotGate: false,
+        body: { ...body, botGate: proof },
+      });
+    },
+    async submit(reg) {
+      const tx = randomHex(32);
+      h.chain.putTx(tx, {
+        included: true,
+        failed: false,
+        sender: bot.address,
+        nonce: 0,
+        amount: "0",
+        commitment: reg.body.commitment,
+        finality: "NODE-CLAIMED FINAL",
+        confirmations: 100,
+        blockHeight: 201,
+      });
+      const sub = await h.callApp({
+        path: "/v1/actions/" + reg.body.actionId + "/submission",
+        session,
+        body: {
+          networkId: PINNED_NETWORK_ID,
+          chainId: PINNED_CHAIN_ID,
+          tx,
+          botGate: makeBotGateProof(bot, BOT_GATE_ACTIONS.actionSubmit, h.now()),
+        },
+      });
+      assert.equal(sub.status, 202, JSON.stringify(sub.body));
+      return sub;
+    },
+    async replayCount() {
+      return Object.keys(await replayStorage.listPage("rewards:bot-replay:", { limit: 1000 })).length;
+    },
+    advance(ms) {
+      h.advance(ms);
+      clock = h.now();
+    },
+    async flushLate() {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.deepEqual(unhandled, []);
+    },
+  };
+}
+
+for (const where of ["get", "list", "after-list"]) {
+  test("stamp timeout enforce: " + where + " refuses without registering or using the proof", async (t) => {
+    const f = await stampTimeoutFixture(t);
+    const before = await f.replayCount();
+    f.hang(where);
+    const failed = await f.bounded(f.register());
+    assert.equal(failed.status, 503, JSON.stringify(failed.body));
+    assert.equal(failed.body.error.code, "bot_gate_unconfigured");
+    assert.match(failed.body.error.message, /timed out/i);
+    assert.ok(f.pending.length > 0);
+    let s = await f.h.service._loadState();
+    assert.equal(Object.keys(s.actions).length, 0);
+    assert.equal(Object.keys(s.rewards).length, 0);
+    assert.equal(await f.replayCount(), before);
+
+    f.recover(where === "list" ? "reject" : "resolve");
+    await f.flushLate();
+    s = await f.h.service._loadState();
+    assert.equal(Object.keys(s.actions).length, 0);
+    assert.equal(await f.replayCount(), before);
+
+    const retry = await f.bounded(f.register());
+    assert.equal(retry.status, 201, JSON.stringify(retry.body));
+    assert.equal(await f.replayCount(), before + 1);
+  });
+}
+
+test("stamp timeout observe: request proceeds and records an observed failure", async (t) => {
+  const f = await stampTimeoutFixture(t, { mode: "observe" });
+  const before = await f.replayCount();
+  f.hang("get");
+  const res = await f.bounded(f.register());
+  assert.equal(res.status, 201, JSON.stringify(res.body));
+  const s = await f.h.service._loadState();
+  const observed = s.auditLog.filter((e) => e.action === "bot_gate_observe_failed");
+  assert.equal(observed.length, 1, JSON.stringify(s.auditLog));
+  assert.equal(observed[0].details.code, "bot_gate_unconfigured");
+  assert.match(observed[0].details.reason, /timed out/i);
+  f.recover("reject");
+  await f.flushLate();
+  assert.equal(Object.keys((await f.h.service._loadState()).actions).length, 1);
+  assert.equal(await f.replayCount(), before);
+});
+
+test("stamp timeout payout: signing check leaves reward approved until recovery", async (t) => {
+  const f = await stampTimeoutFixture(t);
+  const reg = await f.register();
+  assert.equal(reg.status, 201, JSON.stringify(reg.body));
+  await f.submit(reg);
+  f.hang("get");
+  const tick = await f.bounded(f.h.service.tick());
+  assert.equal(tick.botGateUnavailable, true);
+  assert.equal(f.counter.nonces.length, 0);
+  assert.equal(f.h.broadcasts.length, 0);
+  let s = await f.h.service._loadState();
+  let reward = s.rewards[s.actions[reg.body.actionId].rewardIds[0]];
+  assert.equal(reward.status, "approved");
+  assert.equal(reward.reservedAmount, "2000");
+  assert.equal(Object.keys(s.payoutBatches).length, 0);
+
+  f.recover("reject");
+  await f.flushLate();
+  assert.equal(f.h.broadcasts.length, 0);
+  await f.bounded(f.h.service.tick());
+  s = await f.h.service._loadState();
+  reward = s.rewards[reward.rewardId];
+  assert.equal(reward.status, "paying");
+  assert.equal(f.counter.nonces.length, 1);
+  assert.equal(f.h.broadcasts.length, 1);
+});
+
+for (const mode of ["retry", "rebroadcast"]) {
+  test("stamp timeout payout: " + mode + " sends nothing until recovery", async (t) => {
+    const f = await stampTimeoutFixture(t);
+    const reg = await f.register();
+    assert.equal(reg.status, 201, JSON.stringify(reg.body));
+    await f.submit(reg);
+    const original = f.h.service.broadcaster.submitTransfer;
+    f.h.service.broadcaster.submitTransfer = async () => {
+      throw Object.assign(new Error("429"), { code: "rate_limited", retryLater: true, retryAfterMs: 60000 });
+    };
+    await f.h.service.tick();
+    f.h.service.broadcaster.submitTransfer = original;
+    f.advance(70_000);
+
+    let s = await f.h.service._loadState();
+    const batch = Object.values(s.payoutBatches)[0];
+    assert.ok(batch, "payout batch exists");
+    const rewardId = s.actions[reg.body.actionId].rewardIds[0];
+    assert.equal(s.rewards[rewardId].status, "paying");
+    assert.equal(f.counter.nonces.length, 1);
+
+    const recover = () => f.h.callAdmin({
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "rebroadcast", reason: "Synthetic stamp timeout check" },
+    });
+    f.hang("list");
+    if (mode === "retry") {
+      const tick = await f.bounded(f.h.service.tick());
+      assert.equal(tick.botGateUnavailable, true);
+    } else {
+      const res = await f.bounded(recover());
+      assert.equal(res.status, 503, JSON.stringify(res.body));
+      assert.equal(res.body.error.code, "bot_gate_unconfigured");
+    }
+    f.recover("resolve");
+    await f.flushLate();
+    s = await f.h.service._loadState();
+    assert.equal(f.h.broadcasts.length, 0);
+    assert.equal(f.counter.nonces.length, 1);
+    assert.equal(s.rewards[rewardId].status, "paying");
+    assert.equal(s.payoutBatches[batch.batchId].status, "paying");
+    assert.equal(s.payoutBatches[batch.batchId].submitRetryLater, true);
+    assert.notEqual(s.payoutBatches[batch.batchId].submitRefused, true);
+    assert.equal(s.payoutBatches[batch.batchId].tx, batch.tx);
+
+    if (mode === "retry") {
+      await f.bounded(f.h.service.tick());
+    } else {
+      const res = await f.bounded(recover());
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+    }
+    assert.equal(f.h.broadcasts.length, 1);
+    assert.equal(f.h.broadcasts[0].tx, batch.tx);
+    assert.equal(f.counter.nonces.length, 1);
+  });
+}
+
+
+test("stamp timeout: several matched keys share one deadline", async (t) => {
+  const attestor = generateWallet();
+  const bots = [generateWallet(), generateWallet(), generateWallet()];
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  for (let i = 0; i < bots.length; i += 1) {
+    await issueSyntheticStamp({ profileId: "synth-shared-" + i, botWallet: bots[i], attestor, store });
+  }
+  let slow = false;
+  let calls = 0;
+  const timers = new Set();
+  t.after(() => {
+    for (const timer of timers) clearTimeout(timer);
+  });
+  const delayed = { ...store };
+  for (const name of ["listRecords", "loadStamp", "loadStampByBotId", "loadStampByBotAddress", "loadDenylist", "snapshot"]) {
+    delayed[name] = async (...args) => {
+      if (slow) {
+        calls += 1;
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            timers.delete(timer);
+            resolve();
+          }, 700);
+          timers.add(timer);
+        });
+      }
+      return store[name](...args);
+    };
+  }
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: delayed,
+    rosterStore: createSnapshotRosterStore({
+      version: 1,
+      bots: bots.map((b, i) => ({ botId: "synth-shared-" + i, address: b.address })),
+    }),
+    replayStore: createLedgerReplayStore(new MemoryStorage(), { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const args = { candidateAddresses: bots.map((b) => b.address), nowMs: NOW_MS };
+  const normal = await gate.checkStatus(args);
+  assert.equal(normal.ok, true, JSON.stringify(normal));
+  assert.equal(normal.matchedKeys.length, 3);
+
+  slow = true;
+  const started = performance.now();
+  const result = await gate.checkStatus(args);
+  const elapsed = performance.now() - started;
+  assert.equal(result.ok, false);
+  assert.equal(result.unconfigured, true);
+  assert.equal(result.code, "bot_gate_unconfigured");
+  assert.match(result.reason, /timed out/i);
+  assert.ok(elapsed >= 2900 && elapsed < 5000, "elapsed " + elapsed);
+  assert.ok(calls >= 4 && calls <= 5, "calls " + calls);
+  const callsAtTimeout = calls;
+  slow = false;
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  assert.equal(calls, callsAtTimeout, "late reply must not start another stamp read");
+
+  const recovered = await gate.checkStatus(args);
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+});
