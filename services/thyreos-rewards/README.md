@@ -64,6 +64,7 @@ Nothing is funded by this repository. Do not add minting; fund strictly from an 
 
 ```bash
 cd services/thyreos-rewards
+npm install --prefix ../../bot_registration
 npm install
 npm test
 ```
@@ -103,3 +104,68 @@ A new consume_nonce replacement is refused with 409 if the original payout was a
 While a paying batch has an issued nonce replacement, POST /v1/admin/season returns 409 for a different reserveAddress, and every ledger save rejects a reserve address that differs from the one recorded on that replacement. Submitting the same reserve address is allowed. If the stored reserve is empty on load during this period, the service restores the reserve recorded on the replacement instead of using THYREOS_POOL_RESERVE_ADDRESS. The address can change after the batch is released, or after reconciliation marks the original payout paid or failed.
 
 Before signing a new nonce replacement, the service refreshes live pool balances and checks solvency. The pool must cover all existing effective commitments plus maxFeePerPayout, and the payout hot wallet must cover the 1 token, that fee, and other pending paying transfers. Otherwise it returns 503 and signs nothing. The replacement and its fee reservation are saved together before submission. Retries reuse the same reservation. Raising maxFeePerPayout also raises pending consume fee reservations after checking solvency. A reserve replacement issued by an earlier version without a stored fee counts the current maxFeePerPayout. Once the original or the replacement is included, live balances already reflect the debit, so the consume fee is not subtracted again from available funds. Releasing the batch with the issued replacement as proof marks the fee reservation settled. Releasing it with another transaction, or reconciling the original payout as paid or failed, marks the reservation released. In each case the remaining consume fee reservation is set to zero and feeSettlement records the outcome.
+
+## Bot registration gate
+
+The rewards service wires in `bot_registration/src/botGate.mjs` through `src/botGateAdapter.mjs` with three modes controlled by `BOT_GATE_MODE`:
+
+- `off` (default when unset): no bot gate checks run; private key fields in `botGate` are still refused with 400 `signing_key_refused`.
+- `observe`: runs the full gate checks and records `bot_gate_observe_failed` audit entries without blocking requests or payouts.
+- `enforce`: enforces the gate for known roster bot keys (including historical roster keys) and fails closed with 503 `bot_gate_unconfigured` if the stamp store, durable roster, attestor verifying key, or replay store is missing or unreadable.
+- Any unknown `BOT_GATE_MODE` value fails closed (never silently becomes `off`).
+
+Scope and rules:
+- Outside agents and builders stay on operator attestation alone. Enforcement is the durable roster plus historical addresses recorded in the stamp store for a bot that shares at least one address with that roster. A bot that merely has a stamp, and is not on the durable roster, is not enforced.
+- Known roster bot keys must pass the gate even when `agentId` is omitted. Every key involved in a request or payout is checked: agent, sender, builder wallets, payout wallet, and any signing proof key (including historical roster keys).
+- Operator attestation remains required alongside the bot gate for roster bot milestones.
+- `verifyOnChain` stays `false`.
+- Durable roster membership is supplied at runtime so membership does not disappear when a stamp is revoked, expired, or removed from the stamp store. KV is the expected roster source: bind `BOT_GATE_ROSTER_KV` (or `AGENTBV_STAMP_STORE`) and store the roster at `BOT_GATE_ROSTER_KEY` (default `agentbv-bot-roster`). `BOT_GATE_ROSTER_JSON` is only for small local or test rosters. A 65-address JSON roster is close to the 5 KB Worker variable limit, so do not put the production roster in a Worker var.
+- Attestor verifying key (2,592 bytes, 5,184 hex chars): supply base64 in `BOT_GATE_ATTESTOR_VK_B64` (3,456 chars, under the 5 KB Cloudflare Worker var/secret limit), or pin its 64-hex SHA-256 hash in `BOT_GATE_ATTESTOR_VK_SHA256` and load the key from KV (`BOT_GATE_ROSTER_KV` or `AGENTBV_STAMP_STORE`, key `BOT_GATE_ATTESTOR_VK_KEY`, default `agentbv-attestor-vk`). Length is strictly validated (2,592 bytes) and private keys or seeds are refused.
+- Replay protection uses the Durable Object's own durable storage under prefix `rewards:bot-replay:`.
+- Payment-time status checks (`checkRegisteredBotStatus`) run before signing a new payout batch, before automatic retry of a throttled batch, and before manual `rebroadcast`. Failed roster rewards move to `held` (`reason: "bot_gate_failed"`), failed automatic retries set `submitRefused = true` (preserving nonce ordering), and `payoutFollowUpAtMs` returns `null` so alarms do not busy-loop.
+
+Proof binding:
+The server computes expectedCommitment and requires botProof.commitment to equal it. The same value is passed to verifyRegisteredBot. The helper computeBotGateCommitment is exported from src/botGateAdapter.mjs.
+
+Canonicalization, exactly:
+1. Build an object with domain = thyreos-rewards/bot-gate-commitment/v1, app = the app name from the authenticated app credential (agent-bv, pos, or migration), action = the route action below, pathParams, and body.
+2. body is the parsed JSON request body with the top-level botGate field removed. Nested fields are unchanged. botGate is not part of the hash.
+3. pathParams is {} for POST /v1/challenges and POST /v1/actions, { "challengeId": "<id>" } for challenge completion, and { "actionId": "<id>" } for submission, evidence, and appeal. Use the path id exactly as sent.
+4. For challenge completion only, also include challengeMessage: the exact message string returned by POST /v1/challenges for that challenge. Do not include challengeMessage on any other route.
+5. Serialize with canonicalJson: object keys sorted by UTF-16 code unit order, no whitespace, object members whose value is undefined omitted, array order kept, and strings, numbers, booleans, and null encoded as JSON.stringify does (-0 becomes 0).
+6. commitment is the lowercase hex SHA-256 of the UTF-8 bytes of that canonical string.
+
+The proof must be signed over that commitment, and botProof.commitment must be included on the proof object. createBotAuthProof signs the commitment into the abv/bot-auth/v1 message, but for these non-anchor actions it does not copy commitment onto the returned proof. Apps must set botProof.commitment themselves.
+
+Which key must prove:
+The proof key is not allowed to be an unrelated roster bot. It must be the required involved roster key:
+- If the request's own agent key is an involved roster key, that agent key must sign the bot proof. The request's own agent is the register_agent target on challenge create and complete, or the action's agentId agent on action register, submission, evidence, and appeal.
+- Otherwise, if any other involved agent key is a roster key, the lexicographically lowest such address (lowercase hex) must sign.
+- Otherwise the lexicographically lowest involved roster key must sign.
+A valid proof from a different roster bot is rejected with 403 bot_gate_denied and gate code bot_key_mismatch.
+
+Status checks accept a result only when ok is true, kind is status, and the returned botAddress equals the requested address. A proof result must satisfy isRegisteredBotSessionResult.
+
+App request payload:
+When a request involves a known roster bot key in `enforce` mode (or to avoid `observe` findings), the app includes an optional `botGate` object in the POST JSON body on `/v1/challenges`, `/v1/challenges/{challengeId}/complete`, `/v1/actions`, `/v1/actions/{actionId}/submission`, `/v1/actions/{actionId}/evidence`, and `/v1/actions/{actionId}/appeal`:
+```json
+{
+  "botGate": {
+    "botPublicKeyHex": "<5184-hex ML-DSA-87 verifying key>",
+    "botProof": {
+      "action": "rewards:action:register",
+      "nonce": "<16-to-128 hex single-use proof nonce>",
+      "timestamp": 1767050000,
+      "signatureHex": "<9254-hex ML-DSA-87 signature over abv/bot-auth/v1 message>",
+      "commitment": "<64-hex lowercase SHA-256 request commitment>"
+    }
+  }
+}
+```
+Expected `botProof.action` values by route:
+- `POST /v1/challenges`: `rewards:challenge:create`
+- `POST /v1/challenges/{challengeId}/complete`: `rewards:challenge:complete`
+- `POST /v1/actions`: `rewards:action:register`
+- `POST /v1/actions/{actionId}/submission`: `rewards:action:submit`
+- `POST /v1/actions/{actionId}/evidence`: `rewards:action:evidence`
+- `POST /v1/actions/{actionId}/appeal`: `rewards:action:appeal`

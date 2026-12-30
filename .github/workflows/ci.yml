@@ -250,7 +250,12 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: services/thyreos-rewards/package-lock.json
+          cache-dependency-path: |
+            services/thyreos-rewards/package-lock.json
+            bot_registration/package-lock.json
+      - name: Install bot registration deps (imported by thyreos-rewards)
+        working-directory: bot_registration
+        run: npm ci
       - name: Install Thyreos rewards deps
         working-directory: services/thyreos-rewards
         run: npm ci
