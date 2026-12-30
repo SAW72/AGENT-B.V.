@@ -1,1 +1,1 @@
-"""Cross-chain stamp codec. Test-only. No chain I/O."""
+"""Cross-chain stamp codec and hub-spoke bridge. Test-only. No chain I/O."""

@@ -26,6 +26,8 @@ export function createMlDsa87PreviewSigner(): SignerAdapter {
         "Signature length: 4627",
         `Source chain: ${stamp.sourceChainId.toString()}`,
         `Bot: ${stamp.botId}`,
+        `Tier: ${stamp.tier}`,
+        `Insurance: ${stamp.insurance}`,
         `Issued at: ${stamp.issuedAt.toString()}`,
         `Expires at: ${stamp.expiresAt.toString()}`,
         `Sequence: ${stamp.sequence.toString()}`,

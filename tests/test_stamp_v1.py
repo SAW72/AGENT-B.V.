@@ -29,6 +29,7 @@ from cross_chain.stamp_v1 import (
     require_independent_source,
     signed_message,
     thyreos_address,
+    require_quorum_attestor,
     verify_allowlist_root,
     verify_proof,
     verify_stamp,
@@ -56,6 +57,8 @@ def sample_stamp(**overrides):
         scoring_mode=1,
         attestation_grade=1,
         denied=0,
+        tier=3,
+        insurance=1,
         issued_at=1_700_000_000,
         expires_at=1_700_086_400,
         sequence=7,
@@ -71,15 +74,16 @@ def sample_stamp(**overrides):
 
 
 class FixtureSource:
-    def __init__(self, body, prior_sequence=None, include_prior=False):
+    def __init__(self, body, prior_sequence=None, include_prior=False, scorer_id="software-scorer"):
         self.body = body
         self.prior_sequence = prior_sequence
         self.include_prior = include_prior
+        self.scorer_id = scorer_id
 
     def load_stamp(self, fingerprint):
         if fingerprint != bytes([0x22]) * 32:
             return None
-        record = {"body": self.body}
+        record = {"body": self.body, "scorer_id": self.scorer_id}
         if self.include_prior:
             record["prior_sequence"] = self.prior_sequence
         return record
@@ -111,6 +115,23 @@ def _bound_stamp(vk):
     stamp = sample_stamp(attestor=thyreos_address(vk))
     body = encode_stamp_body(stamp)
     return stamp, body
+
+
+def _quorum_keys(primary):
+    keys = [primary]
+    filler = 40
+    while len(keys) < 5:
+        candidate = _vk(filler)
+        filler += 1
+        if candidate not in keys:
+            keys.append(candidate)
+    return keys
+
+
+def _registry_for(vk, revoked=()):
+    keys = _quorum_keys(vk)
+    seats = tuple(QuorumSeat(index, keys[index], "active") for index in range(5))
+    return QuorumRegistry(seats, tuple(revoked))
 
 
 def test_address_matches_tagged_sha3():
@@ -161,6 +182,7 @@ def test_refuses_mainnet_sphincs_and_ecdsa_lengths():
                 denylist=[],
                 now=stamp.issued_at,
                 backend=backend,
+                registry=_registry_for(vk),
                 allow_test_double=True,
             )
         assert caught.value.code == "algorithm_refused"
@@ -195,6 +217,7 @@ def test_fingerprint_normalization_and_denylist():
             denylist=["0x" + "22" * 32],
             now=stamp.issued_at,
             backend=RecordingBackend(),
+            registry=_registry_for(vk),
             allow_test_double=True,
         )
     assert caught.value.code == "denied"
@@ -227,9 +250,36 @@ def test_independent_source_and_sequence():
             denylist=[],
             now=stamp.issued_at,
             backend=RecordingBackend(),
+            registry=_registry_for(vk),
             allow_test_double=True,
         )
     assert caught.value.code == "sequence_regressed"
+    with pytest.raises(StampRejected) as caught:
+        verify_stamp(
+            stamp,
+            vk,
+            _sig(),
+            source=FixtureSource(body, prior_sequence=5, include_prior=True),
+            denylist=[],
+            now=stamp.issued_at,
+            backend=RecordingBackend(),
+            registry=_registry_for(vk),
+            allow_test_double=True,
+        )
+    assert caught.value.code == "sequence_regressed"
+    with pytest.raises(StampRejected) as caught:
+        verify_stamp(
+            stamp,
+            vk,
+            _sig(),
+            source=FixtureSource(body, scorer_id="bot-alpha"),
+            denylist=[],
+            now=stamp.issued_at,
+            backend=RecordingBackend(),
+            registry=_registry_for(vk),
+            allow_test_double=True,
+        )
+    assert caught.value.code == "agent_self_attestation"
     with pytest.raises(StampRejected) as caught:
         verify_stamp(
             stamp,
@@ -239,6 +289,7 @@ def test_independent_source_and_sequence():
             denylist=[],
             now=stamp.issued_at,
             backend=RecordingBackend(),
+            registry=_registry_for(vk),
             allow_test_double=True,
         )
     assert caught.value.code == "source_mismatch"
@@ -256,6 +307,7 @@ def test_verify_stamp_calls_backend_with_stamp_domain():
         denylist=[],
         now=stamp.issued_at,
         backend=backend,
+        registry=_registry_for(vk),
         allow_test_double=True,
     )
     assert len(backend.calls) == 1
@@ -273,6 +325,7 @@ def test_verify_stamp_calls_backend_with_stamp_domain():
             denylist=[],
             now=stamp.issued_at,
             backend=backend,
+            registry=_registry_for(vk),
             allow_test_double=False,
         )
     assert caught.value.code == "test_double_refused"
@@ -285,6 +338,7 @@ def test_verify_stamp_calls_backend_with_stamp_domain():
             denylist=[],
             now=stamp.expires_at,
             backend=RecordingBackend(),
+            registry=_registry_for(vk),
             allow_test_double=True,
         )
     assert caught.value.code == "expired"
@@ -336,6 +390,7 @@ def test_merkle_leaf_opens_with_sorted_sha256():
         sample_stamp(bot_id="bot-c", sequence=3, fingerprint_hash=bytes([3]) * 32),
     ]
     leaves = [encode_leaf(stamp) for stamp in stamps]
+    assert len(leaves[0]) == 93
     root = merkle_root(leaves)
     for index, leaf in enumerate(leaves):
         proof = merkle_proof(leaves, index)
@@ -424,6 +479,42 @@ def test_quorum_accepts_three_of_five_and_refuses_revocation():
             allow_test_double=True,
         )
     assert caught.value.code == "quorum_failed"
+
+
+def test_stamp_attestor_must_be_an_active_unrevoked_seat():
+    vk = _vk(9)
+    stamp, body = _bound_stamp(vk)
+    outsider = _vk(3)
+    with pytest.raises(StampRejected) as caught:
+        verify_stamp(
+            stamp,
+            vk,
+            _sig(),
+            source=FixtureSource(body),
+            denylist=[],
+            now=stamp.issued_at,
+            backend=RecordingBackend(),
+            registry=_registry_for(outsider),
+            allow_test_double=True,
+        )
+    assert caught.value.code == "quorum_failed"
+    with pytest.raises(StampRejected) as caught:
+        verify_stamp(
+            stamp,
+            vk,
+            _sig(),
+            source=FixtureSource(body),
+            denylist=[],
+            now=stamp.issued_at,
+            backend=RecordingBackend(),
+            registry=_registry_for(vk, revoked=(vk,)),
+            allow_test_double=True,
+        )
+    assert caught.value.code == "attestor_revoked"
+    require_quorum_attestor(vk, stamp.attestor, _registry_for(vk))
+    with pytest.raises(StampRejected) as caught:
+        encode_stamp_body(sample_stamp(sequence=0))
+    assert caught.value.code == "bad_sequence"
 
 
 def test_module_does_not_import_the_demo_store():

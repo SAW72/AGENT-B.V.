@@ -10,6 +10,8 @@ export type StampFields = {
   sourceChainId: bigint
   fingerprintHash: Uint8Array
   botId: string
+  tier: number
+  insurance: number
   issuedAt: bigint
   expiresAt: bigint
   sequence: bigint
@@ -51,7 +53,10 @@ export function encodeStampBody(stamp: StampFields): Uint8Array {
   }
   const bot = textEncoder.encode(stamp.botId)
   if (bot.length < 1 || bot.length > 64) throw new Error("bad_bot_id")
+  if (!Number.isInteger(stamp.tier) || stamp.tier < 0 || stamp.tier > 255) throw new Error("bad_tier")
+  if (!Number.isInteger(stamp.insurance) || stamp.insurance < 0 || stamp.insurance > 255) throw new Error("bad_insurance")
   if (stamp.expiresAt <= stamp.issuedAt) throw new Error("bad_expiry")
+  if (stamp.sequence < 1n) throw new Error("bad_sequence")
   const attestor = exact(stamp.attestor, 32, "bad_attestor")
   if (attestor.every((part) => part === 0)) throw new Error("bad_attestor")
   const head = concat([
@@ -61,7 +66,7 @@ export function encodeStampBody(stamp: StampFields): Uint8Array {
     fingerprint,
     Uint8Array.of(bot.length),
     bot,
-    Uint8Array.of(1, 1, 0),
+    Uint8Array.of(1, 1, 0, stamp.tier, stamp.insurance),
     u64(stamp.issuedAt),
     u64(stamp.expiresAt),
     u64(stamp.sequence),
