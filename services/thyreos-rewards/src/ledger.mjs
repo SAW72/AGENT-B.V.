@@ -2697,20 +2697,21 @@ export class RewardsService {
         if (!hasReserved) continue;
         try {
           const nonceInfo = await this.chainClient.getNonce(action.sender);
-          if (nonceInfo.next === action.registeredSenderNonce) {
-            for (const rid of action.rewardIds) {
-              const r = state.rewards[rid];
-              if (r.status === "reserved") {
-                r.status = "expired";
-                r.reason = "reservation_expired";
-                r.reservedAmount = "0";
-                r.reservedMaxFee = "0";
-              }
+          for (const rid of action.rewardIds) {
+            const r = state.rewards[rid];
+            if (r.status === "reserved") {
+              r.status = "expired";
+              r.reason = "reservation_expired";
+              r.reservedAmount = "0";
+              r.reservedMaxFee = "0";
             }
-            summary.expired += 1;
-          } else {
+          }
+          summary.expired += 1;
+          if (nonceInfo.next !== action.registeredSenderNonce) {
             action.operatorFlag = "uncertain_expiry_nonce_advanced";
             summary.flaggedUncertainExpiry += 1;
+          } else if (action.operatorFlag === "uncertain_expiry_chain_unavailable") {
+            action.operatorFlag = null;
           }
         } catch {
           action.operatorFlag = "uncertain_expiry_chain_unavailable";
