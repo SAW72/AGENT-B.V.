@@ -274,8 +274,15 @@ export class RewardsService {
       this._hashSessionsAtRest(this._state);
       this._persisted = loaded.persisted;
       this._legacyPresent = loaded.legacyPresent;
-      if (!this._state.pool.reserveAddress && this.poolAddresses.reserveAddress) {
-        this._state.pool.reserveAddress = normalizeHex(this.poolAddresses.reserveAddress, 32);
+      if (!this._state.pool.reserveAddress) {
+        const pendingReserve = (Object.values(this._state.payoutBatches || {}).find(
+          (b) => b.status === "paying" && b.nonceReplacement?.reserveAddress
+        ))?.nonceReplacement.reserveAddress;
+        if (pendingReserve) {
+          this._state.pool.reserveAddress = pendingReserve;
+        } else if (this.poolAddresses.reserveAddress) {
+          this._state.pool.reserveAddress = normalizeHex(this.poolAddresses.reserveAddress, 32);
+        }
       }
       if (!this._state.pool.payoutWalletAddress && this.poolAddresses.payoutWalletAddress) {
         this._state.pool.payoutWalletAddress = normalizeHex(this.poolAddresses.payoutWalletAddress, 32);
@@ -386,7 +393,41 @@ export class RewardsService {
     return flat;
   }
 
+  _assertReserveAddressUnchanged(state, nextAddress) {
+    for (const b of Object.values(state.payoutBatches || {})) {
+      const replacement = b.nonceReplacement;
+      if (b.status !== "paying" || !replacement) continue;
+      const locked = replacement.reserveAddress || state.pool?.reserveAddress;
+      if (!locked) {
+        if (nextAddress !== state.pool?.reserveAddress) {
+          throw new ApiError(409, "invalid_state", "The operator reserve address cannot change while a nonce consumption transfer is unresolved.", { retryable: false });
+        }
+        continue;
+      }
+      if (normalizeHex(nextAddress, 32) !== normalizeHex(locked, 32)) {
+        throw new ApiError(409, "invalid_state", "The operator reserve address cannot change while a nonce consumption transfer is unresolved.", { retryable: false });
+      }
+    }
+  }
+
+  _finishNonceReplacementFee(batch, status) {
+    const replacement = batch.nonceReplacement;
+    if (!replacement || replacement.feeSettlement) return;
+    const reserved = BigInt(replacement.reservedFee || "0");
+    replacement.feeSettlement = {
+      status,
+      reservedFee: reserved.toString(),
+    };
+    replacement.reservedFee = "0";
+  }
+
   async _saveState(state) {
+    for (const b of Object.values(state.payoutBatches || {})) {
+      if (b.status === "paying" && b.nonceReplacement?.reserveAddress) {
+        this._assertReserveAddressUnchanged(state, state.pool?.reserveAddress);
+        break;
+      }
+    }
     this._pruneEphemeral(state);
     this._state = state;
     if (typeof this.storage.list !== "function" || typeof this.storage.commit !== "function") {
@@ -462,6 +503,7 @@ export class RewardsService {
         if (txInfo.failed) {
           batch.status = "failed";
           batch.onChainDebited = false;
+          this._finishNonceReplacementFee(batch, "released");
           for (const rid of batch.rewardIds) {
             const r = state.rewards[rid];
             if (r && r.status === "paying") {
@@ -473,6 +515,7 @@ export class RewardsService {
         } else if (txInfo.finality === "NODE-CLAIMED FINAL") {
           batch.status = "paid";
           batch.onChainDebited = true;
+          this._finishNonceReplacementFee(batch, "released");
           batch.paidAt = new Date(nowMs).toISOString();
           for (const rid of batch.rewardIds) {
             const r = state.rewards[rid];
@@ -638,14 +681,16 @@ export class RewardsService {
 
     for (const b of Object.values(state.payoutBatches)) {
       const replacement = b.nonceReplacement;
-      if (
-        b.status === "paying" &&
-        !b.onChainDebited &&
-        replacement?.kind === "reserve_transfer" &&
-        replacement.onChainDebited !== true
-      ) {
-        // The 1 token stays inside the pool, but leaves the hot wallet when the replacement lands.
-        unDebitedPayingHot += 1n;
+      if (b.status !== "paying" || !replacement) continue;
+      const fee = replacement.feeSettlement
+        ? 0n
+        : BigInt(replacement.reservedFee ?? (replacement.kind === "reserve_transfer" ? state.pool.maxFeePerPayout || "0" : "0"));
+      totalOutstandingFees += fee;
+      if (!b.onChainDebited && replacement.onChainDebited !== true) {
+        // Fee leaves the pool. The 1 token stays inside the pool, but leaves the hot wallet.
+        effectiveOutstandingFees += fee;
+        unDebitedPayingHot += fee;
+        if (replacement.kind === "reserve_transfer") unDebitedPayingHot += 1n;
       }
     }
 
@@ -2826,6 +2871,9 @@ export class RewardsService {
       const previousMaxFee = state.pool.maxFeePerPayout;
       const previousReserve = state.pool.reserveAddress;
       const previousPayout = state.pool.payoutWalletAddress;
+      if (nextReserveAddress !== undefined && nextReserveAddress !== normalizeHex(previousReserve, 32)) {
+        this._assertReserveAddressUnchanged(state, nextReserveAddress);
+      }
 
       // Read live balances for the addresses this request would use, before applying any change.
       if (nextReserveAddress !== undefined) state.pool.reserveAddress = nextReserveAddress;
@@ -2851,7 +2899,10 @@ export class RewardsService {
           outstandingCount += 1n;
           reservedRewards += BigInt(r.reservedAmount || "0");
         }
-        if (reservedRewards + nextFee * outstandingCount > liveFunded) {
+        const pendingConsumeFees = Object.values(state.payoutBatches).filter(
+          (b) => b.status === "paying" && b.nonceReplacement && !b.nonceReplacement.feeSettlement
+        );
+        if (reservedRewards + nextFee * (BigInt(outstandingCount) + BigInt(pendingConsumeFees.length)) > liveFunded) {
           throw new ApiError(
             503,
             "pool_insufficient",
@@ -2876,6 +2927,12 @@ export class RewardsService {
         for (const r of Object.values(state.rewards)) {
           if (OUTSTANDING_REWARD_STATUSES.has(r.status)) {
             r.reservedMaxFee = nextMaxFee;
+          }
+        }
+        for (const b of Object.values(state.payoutBatches)) {
+          const replacement = b.nonceReplacement;
+          if (b.status === "paying" && replacement && !replacement.feeSettlement) {
+            replacement.reservedFee = nextMaxFee;
           }
         }
       }
@@ -3505,6 +3562,16 @@ export class RewardsService {
         throw new ApiError(409, "invalid_state", "Nonce consumption is only for a payout whose party is denylisted.");
       }
     }
+    if (!batch.nonceReplacement) {
+      if (batch.submitAdmitted === true) {
+        throw new ApiError(409, "invalid_state", "The original payout was already admitted; nonce consumption is refused.", { retryable: false });
+      }
+      const explicitUnadmitted = batch.submitRetryLater === true || batch.submitUncertain === true ||
+        batch.submitRetryExhausted === true || batch.submitRefused === true;
+      if (batch.admissionTracked !== true && !explicitUnadmitted) {
+        throw new ApiError(409, "invalid_state", "The legacy original payout has no record showing it was unadmitted; nonce consumption is refused.", { retryable: false });
+      }
+    }
     const reserveAddress = this._assertOperatorReserve(state, batch);
     if (batch.nonceReplacement) {
       this._assertNonceReplacement(batch, batch.nonceReplacement);
@@ -3521,14 +3588,33 @@ export class RewardsService {
       if (this._submitGate(state, nowMs)) {
         throw new ApiError(503, "rate_limited", "Payout submissions are paced; retry nonce consumption later.", { retryable: true });
       }
-      let hot;
-      try {
-        hot = await this.chainClient.getBalance(this.signer.address);
-      } catch {
-        throw new ApiError(503, "chain_unavailable", "Could not read the payout wallet balance; nonce consumption is refused.", { retryable: true });
+      await this._refreshPoolBalancesLocked(state, this.now());
+      if (batch.status !== "paying" || batch.onChainDebited) {
+        throw new ApiError(409, "invalid_state", "The original payout is included on chain; nonce consumption is refused.");
       }
-      if (!hot || hot.amount === undefined || hot.amount === null || BigInt(hot.amount) < 1n) {
-        throw new ApiError(503, "pool_insufficient", "The payout wallet does not have 1 token for the reserve transfer; nonce consumption is refused.");
+      const feeRaw = state.pool.maxFeePerPayout ?? "0";
+      if (!/^[0-9]+$/.test(String(feeRaw))) {
+        throw new ApiError(503, "invalid_state", "Configured maximum payout fee is invalid; nonce consumption is refused.");
+      }
+      const consumeFee = BigInt(feeRaw);
+      const metrics = this._poolMetrics(state);
+      if (metrics.funded < metrics.effectiveTotalOutstanding + consumeFee) {
+        throw new ApiError(503, "pool_insufficient", "The pool cannot cover the fee for the nonce consumption transfer; nonce consumption is refused.");
+      }
+      // The original and replacement share a nonce. Other paying batches may still debit the hot wallet.
+      let otherHot = 0n;
+      for (const other of Object.values(state.payoutBatches)) {
+        if (other.batchId === batch.batchId || other.status !== "paying" || other.onChainDebited) continue;
+        if (other.nonceReplacement) {
+          if (other.nonceReplacement.onChainDebited !== true) {
+            otherHot += 1n + BigInt(other.nonceReplacement.reservedFee || "0");
+          }
+        } else {
+          otherHot += BigInt(other.amount || "0");
+        }
+      }
+      if (metrics.hot < 1n + consumeFee + otherHot) {
+        throw new ApiError(503, "pool_insufficient", "The payout wallet cannot cover 1 token and the fee for the reserve transfer; nonce consumption is refused.");
       }
       const signed = this.signer.signTransfer({
         to: reserveAddress,
@@ -3542,6 +3628,8 @@ export class RewardsService {
         kind: "reserve_transfer",
         reserveAddress,
         amount: "1",
+        reservedFee: consumeFee.toString(),
+        feeSettlement: null,
         signedTx: {
           tx: signed.tx,
           networkId: PINNED_NETWORK_ID,
@@ -3568,6 +3656,7 @@ export class RewardsService {
         kind: "reserve_transfer",
         reserveAddress,
         amount: "1",
+        reservedFee: consumeFee.toString(),
       });
       await this._saveState(state);
     }
@@ -3650,6 +3739,16 @@ export class RewardsService {
         batch.replacementProof = proof;
         batch.status = "released";
         batch.releasedAt = new Date(this.now()).toISOString();
+        if (batch.nonceReplacement) {
+          const replacement = batch.nonceReplacement;
+          if (replacement.reservedFee === undefined && replacement.kind === "reserve_transfer") {
+            replacement.reservedFee = String(state.pool.maxFeePerPayout || "0");
+          }
+          this._finishNonceReplacementFee(
+            batch,
+            proof.replacementTx === replacement.tx ? "settled" : "released",
+          );
+        }
         for (const rid of batch.rewardIds) {
           const reward = state.rewards[rid];
           if (reward && reward.status === "paying") {

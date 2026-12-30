@@ -3665,21 +3665,39 @@ test("a legacy paying batch with a nonce replacement blocks later nonces until r
   await h.openFundedSeason("80000", "20000");
   const { batch } = await stalledDenylistedBatch(h, "proj-legacy-consume-a");
   let state = await h.service._loadState();
-  const stored = state.payoutBatches[batch.batchId];
-  delete stored.admissionTracked;
-  delete stored.submitAdmitted;
-  delete stored.submitUncertain;
-  delete stored.submitRetryLater;
-  delete stored.submitRetryExhausted;
-  delete stored.submitRefused;
+  const makeLegacy = (stored) => {
+    delete stored.admissionTracked;
+    delete stored.submitAdmitted;
+    delete stored.submitUncertain;
+    delete stored.submitRetryLater;
+    delete stored.submitRetryExhausted;
+    delete stored.submitRefused;
+  };
+  makeLegacy(state.payoutBatches[batch.batchId]);
   await h.service._saveState(state);
 
-  const consumed = await h.callAdmin({
+  const beforeRefusal = h.broadcasts.length;
+  const refused = await h.callAdmin({
     method: "POST",
     path: "/v1/admin/batches/" + batch.batchId + "/recover",
     body: { mode: "consume_nonce", reason: "denylisted legacy" },
   });
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  assert.match(refused.body.error.message, /legacy original payout/);
+  assert.equal(h.broadcasts.length, beforeRefusal);
+
+  state = await h.service._loadState();
+  state.payoutBatches[batch.batchId].submitUncertain = true;
+  await h.service._saveState(state);
+  const consumed = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "consume_nonce", reason: "denylisted legacy unadmitted" },
+  });
   assert.equal(consumed.status, 200, JSON.stringify(consumed.body));
+  state = await h.service._loadState();
+  makeLegacy(state.payoutBatches[batch.batchId]);
+  await h.service._saveState(state);
   const before = h.broadcasts.length;
   await approvedRoutine(h, "proj-legacy-consume-b");
   h.advance(10000);
@@ -3777,12 +3795,30 @@ test("consume_nonce refuses retry when the operator reserve changes or is denyli
     return { ok: true, tx: signed.tx };
   };
   const other = generateTestnetKeypair().address;
-  state.pool.reserveAddress = other;
-  await h.service._saveState(state);
+  const blockedBefore = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/season",
+    body: { reserveAddress: other },
+  });
+  assert.equal(blockedBefore.status, 409, JSON.stringify(blockedBefore.body));
+  assert.match(blockedBefore.body.error.message, /reserve address cannot change/);
+
+  // Simulate an inconsistent reserve persisted before reserve changes were blocked.
+  const stored = await h.service.storage.list("rewards:v2:");
+  const writes = {};
+  for (const [key, value] of Object.entries(stored)) {
+    if (value?.pool && value.pool.reserveAddress === h.reserveWallet.address) {
+      value.pool.reserveAddress = other;
+      writes[key] = value;
+    }
+  }
+  assert.ok(Object.keys(writes).length > 0);
+  await h.service.storage.commit({ puts: writes, deletes: [] });
+  h.service._discardCachedState();
   h.advance(10000);
   const changed = await consume();
   assert.equal(changed.status, 409, JSON.stringify(changed.body));
-  assert.match(changed.body.error.message, /reserve address changed/);
+  assert.match(changed.body.error.message, /reserve address (changed|cannot change)/);
   assert.equal(h.broadcasts.length, count);
   state = await h.service._loadState();
   assert.equal(state.payoutBatches[batch.batchId].nonceReplacement.tx, issued.tx);
@@ -3824,7 +3860,7 @@ test("consume_nonce refuses retry when the operator reserve changes or is denyli
   assert.equal(retry.body.replacementTx, issued.tx);
   assert.equal(h.broadcasts.at(-1).signatureHex, issued.signedTx.signatureHex);
 
-  // The operator changes the reserve after the issued transfer landed. Release still accepts that final proof.
+  // Changing the reserve stays blocked after the issued transfer landed, until release.
   h.chain.putTx(issued.tx, {
     included: true,
     failed: false,
@@ -3834,10 +3870,34 @@ test("consume_nonce refuses retry when the operator reserve changes or is denyli
     blockHeight: 100,
   });
   h.chain.setBalance(h.signer.address, 19999);
-  h.chain.setBalance(other, 80000);
+  h.chain.setBalance(h.reserveWallet.address, 80001);
+  h.chain.setBalance(other, 80001);
+  const blockedChange = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/season",
+    body: { reserveAddress: other },
+  });
+  assert.equal(blockedChange.status, 409, JSON.stringify(blockedChange.body));
   state = await h.service._loadState();
+  assert.equal(state.pool.reserveAddress, h.reserveWallet.address);
+
   state.pool.reserveAddress = other;
-  await h.service._saveState(state);
+  await assert.rejects(() => h.service._saveState(state), /reserve address cannot change/);
+  h.service._discardCachedState();
+
+  // A missing persisted reserve is restored from the unresolved transfer, not from new environment config.
+  state = await h.service._loadState();
+  const saved = await h.service.storage.list("rewards:v2:");
+  const metaKey = "rewards:v2:meta";
+  assert.ok(saved[metaKey]);
+  const meta = structuredClone(saved[metaKey]);
+  meta.pool.reserveAddress = null;
+  await h.service.storage.commit({ puts: { [metaKey]: meta }, deletes: [] });
+  h.service.poolAddresses.reserveAddress = other;
+  h.service._discardCachedState();
+  state = await h.service._loadState();
+  assert.equal(state.pool.reserveAddress, h.reserveWallet.address);
+
   const released = await h.callAdmin({
     method: "POST",
     path: "/v1/admin/batches/" + batch.batchId + "/recover",
@@ -3846,8 +3906,15 @@ test("consume_nonce refuses retry when the operator reserve changes or is denyli
   assert.equal(released.status, 200, JSON.stringify(released.body));
   state = await h.service._loadState();
   assert.equal(state.rewards[routine.rewardId].status, "held");
-  // The token went to the previous reserve, which is no longer counted in the pool.
-  assert.equal(h.service._poolMetrics(state).funded, 99999n);
+  assert.equal(h.service._poolMetrics(state).funded, 100000n);
+
+  const changedAfter = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/season",
+    body: { reserveAddress: other },
+  });
+  assert.equal(changedAfter.status, 200, JSON.stringify(changedAfter.body));
+  assert.equal((await h.service._loadState()).pool.reserveAddress, other);
 });
 
 test("reserve transfer release proof keeps the held reward reserved and counts the moved token once", async () => {
@@ -3956,4 +4023,202 @@ test("original payout landing after a reserve transfer is issued is still marked
   assert.equal(metrics.reserve, 80000n);
   assert.equal(metrics.funded, 100000n - BigInt(batch.amount));
   assert.equal(metrics.availableHot, 20000n - BigInt(batch.amount));
+});
+
+test("consume_nonce reserves its fee and settles or releases it when the batch resolves", async () => {
+  for (const resolution of ["replacement", "original paid", "original failed"]) {
+    const h = createHarness();
+    await h.openFundedSeason("80000", "20000");
+    const { batch, routine } = await stalledDenylistedBatch(h, "proj-consume-fee");
+    let state = await h.service._loadState();
+    state.pool.maxFeePerPayout = "5";
+    for (const r of Object.values(state.rewards)) {
+      if (["paying", "approved", "held", "reserved", "pending", "review"].includes(r.status)) r.reservedMaxFee = "5";
+    }
+    await h.service._saveState(state);
+    state = await h.service._loadState();
+    await h.service._refreshPoolBalancesLocked(state, h.now());
+    const committed = h.service._poolMetrics(state).effectiveTotalOutstanding;
+    const reserved = state.rewards[routine.rewardId].reservedAmount;
+    assert.ok(committed > 0n);
+
+    // Fully committed pool: the extra consume fee cannot be covered.
+    h.chain.setBalance(h.reserveWallet.address, 1);
+    h.chain.setBalance(h.signer.address, committed - 1n);
+    let signs = 0;
+    const signer = h.service.signer;
+    h.service.signer = Object.freeze({
+      ...signer,
+      signTransfer(args) {
+        signs += 1;
+        return signer.signTransfer(args);
+      },
+    });
+    const consume = () => h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "consume_nonce", reason: "fee test" },
+    });
+    const before = h.broadcasts.length;
+    const refused = await consume();
+    assert.equal(refused.status, 503, JSON.stringify(refused.body));
+    assert.equal(refused.body.error.code, "pool_insufficient");
+    assert.equal(signs, 0);
+    assert.equal(h.broadcasts.length, before);
+    assert.equal((await h.service._loadState()).payoutBatches[batch.batchId].nonceReplacement, undefined);
+
+    // Exactly enough for every existing commitment plus the consume fee.
+    h.chain.setBalance(h.reserveWallet.address, 1);
+    h.chain.setBalance(h.signer.address, committed + 4n);
+    const firstSubmit = h.service.broadcaster.submitTransfer.bind(h.service.broadcaster);
+    h.service.broadcaster.submitTransfer = async (signed) => {
+      h.broadcasts.push(signed);
+      throw Object.assign(new Error("socket reset"), { code: "network_uncertain" });
+    };
+    const uncertain = await consume();
+    assert.equal(uncertain.status, 503, JSON.stringify(uncertain.body));
+    state = await h.service._loadState();
+    const issued = state.payoutBatches[batch.batchId].nonceReplacement;
+    assert.equal(issued.reservedFee, "5");
+    let metrics = h.service._poolMetrics(state);
+    assert.equal(metrics.available, 0n);
+    assert.equal(metrics.effectiveTotalOutstanding, committed + 5n);
+    const hotBefore = metrics.hot;
+
+    h.service.broadcaster.submitTransfer = firstSubmit;
+    h.advance(10000);
+    const retry = await consume();
+    assert.equal(retry.status, 200, JSON.stringify(retry.body));
+    assert.equal(retry.body.replacementTx, issued.tx);
+    assert.equal(signs, 1);
+    state = await h.service._loadState();
+    assert.equal(h.service._poolMetrics(state).effectiveTotalOutstanding, committed + 5n);
+
+    if (resolution === "replacement") {
+      h.chain.putTx(issued.tx, {
+        included: true,
+        failed: false,
+        payload: issued.signedTx.payloadHex,
+        finality: "pending",
+        confirmations: 1,
+        blockHeight: 100,
+      });
+      h.chain.setBalance(h.signer.address, hotBefore - 6n);
+      h.chain.setBalance(h.reserveWallet.address, 2);
+      state = await h.service._loadState();
+      await h.service._refreshPoolBalancesLocked(state, h.now());
+      await h.service._saveState(state);
+      assert.equal(state.payoutBatches[batch.batchId].nonceReplacement.reservedFee, "5");
+      assert.equal(h.service._poolMetrics(state).available, 0n);
+
+      h.chain.putTx(issued.tx, {
+        included: true,
+        failed: false,
+        payload: issued.signedTx.payloadHex,
+        finality: "NODE-CLAIMED FINAL",
+        confirmations: 4,
+        blockHeight: 100,
+      });
+      const released = await h.callAdmin({
+        method: "POST",
+        path: "/v1/admin/batches/" + batch.batchId + "/recover",
+        body: { mode: "release", reason: "replacement landed", replacementTx: issued.tx },
+      });
+      assert.equal(released.status, 200, JSON.stringify(released.body));
+      state = await h.service._loadState();
+      assert.deepEqual(state.payoutBatches[batch.batchId].nonceReplacement.feeSettlement, {
+        status: "settled",
+        reservedFee: "5",
+      });
+      assert.equal(state.rewards[routine.rewardId].status, "held");
+      assert.equal(state.rewards[routine.rewardId].reservedAmount, reserved);
+      metrics = h.service._poolMetrics(state);
+      assert.equal(metrics.funded, committed);
+      assert.equal(metrics.effectiveTotalOutstanding, committed);
+      assert.equal(metrics.available, 0n);
+    } else {
+      const failed = resolution === "original failed";
+      h.chain.putTx(batch.tx, {
+        included: true,
+        failed,
+        payload: batch.signedTx.payloadHex,
+        finality: "NODE-CLAIMED FINAL",
+        confirmations: 4,
+        blockHeight: 100,
+      });
+      h.chain.setBalance(h.signer.address, hotBefore - (failed ? 5n : BigInt(batch.amount) + 5n));
+      state = await h.service._loadState();
+      await h.service._refreshPoolBalancesLocked(state, h.now());
+      await h.service._saveState(state);
+      const feesAfter = h.service._poolMetrics(state).totalOutstandingFees;
+      assert.deepEqual(state.payoutBatches[batch.batchId].nonceReplacement.feeSettlement, {
+        status: "released",
+        reservedFee: "5",
+      });
+      assert.equal(state.payoutBatches[batch.batchId].status, failed ? "failed" : "paid");
+      const expectedFees = Object.values(state.rewards)
+        .filter((r) => ["paying", "approved", "held", "reserved", "pending", "review"].includes(r.status))
+        .reduce((sum, r) => sum + BigInt(r.reservedMaxFee || "0"), 0n);
+      assert.equal(feesAfter, expectedFees);
+    }
+    assert.equal((await h.service._loadState()).payoutBatches[batch.batchId].nonceReplacement.reservedFee, "0");
+    const other = generateTestnetKeypair().address;
+    const changed = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/season",
+      body: { reserveAddress: other },
+    });
+    assert.equal(changed.status, 200, JSON.stringify(changed.body));
+  }
+});
+
+test("consume_nonce refuses an admitted original payout but retries an already issued replacement", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const { batch } = await stalledDenylistedBatch(h, "proj-consume-admitted");
+  const consume = () => h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "consume_nonce", reason: "admitted original" },
+  });
+  let state = await h.service._loadState();
+  state.payoutBatches[batch.batchId].submitAdmitted = true;
+  await h.service._saveState(state);
+  const before = h.broadcasts.length;
+  const refused = await consume();
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  assert.match(refused.body.error.message, /already admitted/);
+  assert.equal(h.broadcasts.length, before);
+  assert.equal((await h.service._loadState()).payoutBatches[batch.batchId].nonceReplacement, undefined);
+
+  state = await h.service._loadState();
+  state.payoutBatches[batch.batchId].submitAdmitted = false;
+  await h.service._saveState(state);
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    throw Object.assign(new Error("socket reset"), { code: "network_uncertain" });
+  };
+  const issuedAttempt = await consume();
+  assert.equal(issuedAttempt.status, 503, JSON.stringify(issuedAttempt.body));
+  state = await h.service._loadState();
+  const issued = state.payoutBatches[batch.batchId].nonceReplacement;
+  state.payoutBatches[batch.batchId].submitAdmitted = true;
+  await h.service._saveState(state);
+
+  const same = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/season",
+    body: { reserveAddress: h.reserveWallet.address },
+  });
+  assert.equal(same.status, 200, JSON.stringify(same.body));
+
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    return { ok: true, tx: signed.tx };
+  };
+  h.advance(10000);
+  const retry = await consume();
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.equal(retry.body.replacementTx, issued.tx);
+  assert.equal(h.broadcasts.at(-1).signatureHex, issued.signedTx.signatureHex);
 });
