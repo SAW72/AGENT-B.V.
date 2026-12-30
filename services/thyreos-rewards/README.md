@@ -85,3 +85,11 @@ included: false on /v1/tx or /v1/finality, even when the signer nonce has advanc
 If the node reports a payout transaction as included and failed, the batch is marked failed and its rewards are held with reason payout_tx_failed. These failed on-chain payouts cannot currently be repaid automatically or through the service. Batch recovery only handles batches in paying, an appeal on such a reward cannot be upheld, and holding it again does not create a new payout. This is intentional for now, to avoid paying twice while it is uncertain whether the earlier transaction could still land. Any future repayment path requires a separate decision.
 
 Keep LIVE_PAYOUT_ENABLED=false.
+
+## Retry limit, backoff, and nonce ordering
+
+Automatic retry after HTTP 429 or admitted false with reason cap is limited to 5 throttle retries. The first throttle waits 60 seconds, or the gateway Retry-After if that is longer. A shorter Retry-After does not go below 60 seconds. Later throttle retries double that wait: 120 seconds, 240 seconds, 480 seconds, then 15 minutes. After 5 throttle retries the batch stays paying for an operator and is not released because of throttling.
+
+A paying batch from the payout signer that has not been admitted blocks every later nonce from that signer. Later rewards stay approved until that batch is admitted or resolved. A higher nonce is not retried while a lower nonce is unadmitted. Legacy paying batches that have none of the new admission fields are treated as already broadcast and do not block later nonces.
+
+An operator can call recover with mode consume_nonce when a blocked payout party is denylisted. The service signs a transfer of 1 back to the payout signer at the blocked nonce, stores it before submit, and reuses that same signed replacement on retry. The original signed transfer is not retried after that replacement is issued. The HTTPS gateway is not confirmed to accept a zero-amount anchor, so this path uses the self transfer. Release proof does accept a zero-amount anchor when the 120-byte payload amount is zero and the id matches the 104-byte anchor message: chain id, sender, commitment, nonce, hashed with tagged SHA3-256 domain l1f/tx-id/v1. After release, a denylisted reward stays held.

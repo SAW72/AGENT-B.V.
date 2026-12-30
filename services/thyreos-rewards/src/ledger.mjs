@@ -19,6 +19,7 @@ import {
   NONCE_RETENTION_MS,
   OUTSTANDING_REWARD_STATUSES,
   PINNED_CHAIN_ID,
+  TX_ID_DOMAIN,
   PINNED_NETWORK_ID,
   PRIORITY_BUCKET_PERCENT,
   REFUSED_SOURCE_CHAIN_IDS,
@@ -40,10 +41,12 @@ import {
   PAYOUT_SUBMIT_MAX_BACKOFF_MS,
 } from "./constants.mjs";
 import {
+  bytesToHex,
   canonicalJson,
   computeActionCommitment,
   computeDetailsHash,
   computeTransferTxId,
+  taggedSha3,
   deriveThyreosAddress,
   hexToBytes,
   isAllZeroHex,
@@ -91,6 +94,14 @@ export class ApiError extends Error {
     this.retryable = retryable;
     this.details = details;
   }
+}
+
+
+function computeAnchorTxIdFromPayload(payloadBytes) {
+  const message = new Uint8Array(104);
+  message.set(payloadBytes.subarray(0, 96), 0);
+  message.set(payloadBytes.subarray(112, 120), 96);
+  return bytesToHex(taggedSha3(TX_ID_DOMAIN, message));
 }
 
 function defaultState() {
@@ -2439,7 +2450,7 @@ export class RewardsService {
         let submitsThisCycle = 0;
         let stopSubmits = false;
         const retryable = Object.values(state.payoutBatches)
-          .filter((b) => b.status === "paying" && b.submitRetryLater === true && b.signedTx)
+          .filter((b) => b.status === "paying" && b.submitRetryLater === true && b.signedTx && !b.nonceReplacement)
           .sort((a, b) => a.nonce - b.nonce);
         for (const batch of retryable) {
           if (stopSubmits || submitsThisCycle >= PAYOUT_SUBMIT_MAX_PER_CYCLE) {
@@ -3219,7 +3230,10 @@ export class RewardsService {
       refuse("replacementTx payload is missing or is not 120 bytes; release stays held.");
     }
     const payloadBytes = hexToBytes(payload);
-    if (computeTransferTxId(payloadBytes) !== candidate) {
+    const amountBytes = payloadBytes.slice(96, 112);
+    const zeroAmount = amountBytes.every((byte) => byte === 0);
+    const expectedId = zeroAmount ? computeAnchorTxIdFromPayload(payloadBytes) : computeTransferTxId(payloadBytes);
+    if (expectedId !== candidate) {
       refuse("replacementTx does not match the transaction id of its payload.");
     }
     if (payload.slice(0, 64) !== PINNED_CHAIN_ID) {
@@ -3266,7 +3280,7 @@ export class RewardsService {
     if (sender !== batch.signerAddress || nonce !== Number(batch.nonce)) {
       refuse("replacementTx is not a confirmed different transaction from the same sender at the same nonce.");
     }
-    if (recipient === normalizeHex(batch.recipient, 32)) {
+    if (!zeroAmount && recipient === normalizeHex(batch.recipient, 32)) {
       refuse("replacementTx paid the same recipient; release is refused.");
     }
     return { replacementTx: candidate, sender, nonce, recipient, blockHeight: txBlock };
@@ -3330,11 +3344,100 @@ export class RewardsService {
     }
   }
 
+
+  async _consumeBlockedNonceLocked(state, batch, operatorId, body, outcome) {
+    if (outcome.included || outcome.failed || outcome.paid) {
+      throw new ApiError(409, "invalid_state", "The original payout is included on chain; nonce consumption is refused.");
+    }
+    if (!this.signer || !this.broadcaster?.liveEnabled) {
+      throw new ApiError(503, "live_payout_disabled", "Live payout is disabled; nonce consumption is refused.");
+    }
+    const denylisted = (batch.rewardIds || []).some((rid) => {
+      const reward = state.rewards[rid];
+      const action = reward ? state.actions[reward.actionId] : null;
+      return !action || this._isPartyDenylisted(state, action);
+    });
+    if (!denylisted) {
+      throw new ApiError(409, "invalid_state", "Nonce consumption is only for a payout whose party is denylisted.");
+    }
+    const lower = this._lowestUnadmitted(state, this.signer.address);
+    if (lower && lower.batchId !== batch.batchId && lower.nonce < batch.nonce) {
+      throw new ApiError(409, "invalid_state", "A lower nonce from this signer is still unadmitted.");
+    }
+    const nowMs = this.now();
+    if (!batch.nonceReplacement) {
+      if (this._submitGate(state, nowMs)) {
+        throw new ApiError(503, "rate_limited", "Payout submissions are paced; retry nonce consumption later.", { retryable: true });
+      }
+      const signed = this.signer.signTransfer({
+        to: this.signer.address,
+        amount: 1n,
+        nonce: batch.nonce,
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+      });
+      batch.nonceReplacement = {
+        tx: signed.tx,
+        kind: "self_transfer",
+        signedTx: {
+          tx: signed.tx,
+          networkId: PINNED_NETWORK_ID,
+          chainId: PINNED_CHAIN_ID,
+          to: signed.to,
+          amount: signed.amount,
+          nonce: signed.nonce,
+          signatureHex: signed.signatureHex,
+          verifyingKeyHex: signed.verifyingKeyHex,
+          payloadHex: signed.payloadHex,
+        },
+        issuedAt: new Date(nowMs).toISOString(),
+        admitted: false,
+      };
+      batch.submitRetryLater = false;
+      this._audit(state, "operator:" + operatorId, "payout_nonce_replacement_issued", {
+        batchId: batch.batchId,
+        tx: batch.tx,
+        replacementTx: signed.tx,
+        reason: body.reason,
+        kind: "self_transfer",
+      });
+      await this._saveState(state);
+    }
+    const stored = batch.nonceReplacement.signedTx;
+    if (this._submitGate(state, this.now()) && batch.nonceReplacement.admitted !== true) {
+      throw new ApiError(503, "rate_limited", "Payout submissions are paced; retry nonce consumption later.", { retryable: true });
+    }
+    try {
+      this._noteSubmitAttempt(state, this.now());
+      await this.broadcaster.submitTransfer({
+        ...stored,
+        networkId: stored.networkId ?? PINNED_NETWORK_ID,
+        chainId: stored.chainId ?? PINNED_CHAIN_ID,
+      });
+      batch.nonceReplacement.admitted = true;
+    } catch (err) {
+      this._audit(state, "operator:" + operatorId, "payout_nonce_replacement_uncertain", {
+        batchId: batch.batchId,
+        replacementTx: batch.nonceReplacement.tx,
+        error: err?.code || "broadcast_error",
+      });
+      await this._saveState(state);
+      throw new ApiError(503, err?.code || "broadcast_error", "Nonce replacement submission did not complete.", { retryable: true });
+    }
+    this._audit(state, "operator:" + operatorId, "payout_nonce_replacement_submitted", {
+      batchId: batch.batchId,
+      replacementTx: batch.nonceReplacement.tx,
+      reason: body.reason,
+    });
+    await this._saveState(state);
+    return { batchId: batch.batchId, status: batch.status, mode: "consume_nonce", replacementTx: batch.nonceReplacement.tx };
+  }
+
   async adminRecoverBatch({ operatorId, batchId, body }) {
     return this.enqueue(async () => {
       assertAllowedKeys(body, new Set(["mode", "reason", "replacementTx"]), "batch recovery");
-      if (body.mode !== "rebroadcast" && body.mode !== "release") {
-        throw new ApiError(400, "invalid_request", "mode must be rebroadcast or release.");
+      if (body.mode !== "rebroadcast" && body.mode !== "release" && body.mode !== "consume_nonce") {
+        throw new ApiError(400, "invalid_request", "mode must be rebroadcast, release, or consume_nonce.");
       }
       assertText(body.reason, "reason", 500);
       const state = await this._loadState();
@@ -3347,6 +3450,11 @@ export class RewardsService {
       if (outcome.paid) {
         throw new ApiError(409, "invalid_state", "Payout transaction is already final.");
       }
+
+      if (body.mode === "consume_nonce") {
+        return await this._consumeBlockedNonceLocked(state, batch, operatorId, body, outcome);
+      }
+
       if (body.mode === "release") {
         if (outcome.included || outcome.failed) {
           throw new ApiError(
@@ -3369,8 +3477,15 @@ export class RewardsService {
         for (const rid of batch.rewardIds) {
           const reward = state.rewards[rid];
           if (reward && reward.status === "paying") {
-            reward.status = "approved";
-            reward.reason = "stalled_payout_released";
+            const action = state.actions[reward.actionId];
+            const denylisted = action ? this._isPartyDenylisted(state, action) : true;
+            if (denylisted || batch.nonceReplacement) {
+              reward.status = "held";
+              reward.reason = denylisted ? "attestation_or_denylist_failed" : "nonce_consumed_reward_held";
+            } else {
+              reward.status = "approved";
+              reward.reason = "stalled_payout_released";
+            }
             reward.payoutBatchId = null;
             reward.payoutTx = null;
           }
@@ -3386,11 +3501,11 @@ export class RewardsService {
         return { batchId, status: batch.status, mode: "release" };
       }
 
-      if (batch.replacementProof) {
+      if (batch.replacementProof || batch.nonceReplacement) {
         throw new ApiError(
           409,
           "invalid_state",
-          "A different confirmed transaction already used this payout nonce; rebroadcast is refused.",
+          "A replacement for this payout nonce has been issued; rebroadcast of the original transfer is refused.",
         );
       }
       if (state.paused) {
@@ -3548,6 +3663,9 @@ export class RewardsService {
       } else if (body.decision === "uphold_appeal") {
         if (!reward.appealUsed || reward.appeal?.decision !== null) {
           throw new ApiError(409, "invalid_state", "No open appeal to uphold.");
+        }
+        if (action && this._isPartyDenylisted(state, action)) {
+          throw new ApiError(409, "invalid_state", "A denylisted reward cannot be repaid through an appeal.");
         }
         if (await this._priorPayoutMayStillLand(state, reward, body.replacementTx)) {
           throw new ApiError(

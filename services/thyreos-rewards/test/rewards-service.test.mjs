@@ -3435,3 +3435,121 @@ test("short Retry-After still waits the 60-second backoff floor", async () => {
   const tick = await h.service.tick();
   assert.equal(tick.payoutFollowUpAtMs, start + 60_000);
 });
+
+test("zero-amount anchor id can prove a replacement nonce consumer", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-anchor-proof");
+  h.setFailNextBroadcastUncertain(true);
+  await h.service.tick();
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  const payload = new Uint8Array(120);
+  payload.set(hexToBytes(PINNED_CHAIN_ID), 0);
+  payload.set(hexToBytes(h.signer.address), 32);
+  payload.set(hexToBytes("ab".repeat(32)), 64);
+  let n = BigInt(batch.nonce);
+  for (let i = 0; i < 8; i += 1) {
+    payload[112 + i] = Number(n & 0xffn);
+    n >>= 8n;
+  }
+  const message = new Uint8Array(104);
+  message.set(payload.subarray(0, 96), 0);
+  message.set(payload.subarray(112, 120), 96);
+  const { taggedSha3, bytesToHex: toHex } = await import("../src/crypto.mjs");
+  const anchorId = toHex(taggedSha3("l1f/tx-id/v1", message));
+  h.chain.putTx(anchorId, {
+    included: true,
+    failed: false,
+    payload: bytesToHex(payload),
+    finality: "NODE-CLAIMED FINAL",
+    confirmations: 4,
+    blockHeight: 100,
+  });
+  const released = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "release", reason: "anchor consumed nonce", replacementTx: anchorId },
+  });
+  assert.equal(released.status, 200, JSON.stringify(released.body));
+  const after = await h.service._loadState();
+  assert.equal(after.rewards[routine.rewardId].status, "approved");
+});
+
+test("operator consume_nonce signs a self transfer once and keeps a denylisted reward held", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-consume");
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 60_000 });
+  };
+  await h.service.tick();
+  let state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  const action = state.actions[routine.reg.body.actionId];
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: { denylistTarget: action.builderId, denied: true },
+  });
+
+  h.advance(60_000);
+  h.service.broadcaster.liveEnabled = false;
+  const refusedDisabled = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "consume_nonce", reason: "denylisted" },
+  });
+  assert.equal(refusedDisabled.status, 503, JSON.stringify(refusedDisabled.body));
+
+  h.service.broadcaster.liveEnabled = true;
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    return { ok: true, tx: signed.tx };
+  };
+  const first = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "consume_nonce", reason: "denylisted" },
+  });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(h.broadcasts.at(-1).to, h.signer.address);
+  assert.equal(h.broadcasts.at(-1).nonce, batch.nonce);
+  const replacementTx = first.body.replacementTx;
+  h.advance(10_000);
+  const second = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "consume_nonce", reason: "retry replacement" },
+  });
+  assert.equal(second.status, 200, JSON.stringify(second.body));
+  assert.equal(second.body.replacementTx, replacementTx);
+  assert.equal(h.broadcasts.at(-1).signatureHex, h.broadcasts.at(-2).signatureHex);
+
+  h.advance(10_000);
+  const originalRetry = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "rebroadcast", reason: "original" },
+  });
+  assert.equal(originalRetry.status, 409, JSON.stringify(originalRetry.body));
+
+  const built = replacementPayload({ sender: h.signer.address, to: h.signer.address, nonce: batch.nonce });
+  h.chain.putTx(built.tx, {
+    included: true,
+    failed: false,
+    payload: built.payloadHex,
+    finality: "NODE-CLAIMED FINAL",
+    confirmations: 4,
+    blockHeight: 100,
+  });
+  const released = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/batches/" + batch.batchId + "/recover",
+    body: { mode: "release", reason: "replacement landed", replacementTx: built.tx },
+  });
+  assert.equal(released.status, 200, JSON.stringify(released.body));
+  const after = await h.service._loadState();
+  assert.equal(after.rewards[routine.rewardId].status, "held");
+});
