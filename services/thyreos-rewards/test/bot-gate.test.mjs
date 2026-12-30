@@ -3569,7 +3569,7 @@ test("atomic proof save: failed final commit leaves no proof record and no reser
   let failNext = true;
   h.storage.commit = async (change) => {
     const keys = Object.keys(change?.puts || {});
-    const ledgerWrite = keys.some((key) => key.startsWith("rewards:v2:"));
+    const ledgerWrite = keys.some((key) => key.startsWith("rewards:v2:actions:"));
     if (failNext && ledgerWrite) {
       failNext = false;
       throw new Error("synthetic final commit failure");
