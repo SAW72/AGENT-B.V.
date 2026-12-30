@@ -94,6 +94,13 @@ export const REWARD_RULES = Object.freeze({
   B5: Object.freeze({ rule: "B5", kind: "bonus", amount: 5000n, limit: { count: 1, window: "lifetime" } }),
 });
 
+// Registration attempts that reach the pool, height, or nonce reads and then fail.
+// A successful registration clears the builder and verified-bot counters.
+export const REGISTRATION_CHAIN_ATTEMPT_LIMIT = 5;
+export const REGISTRATION_CHAIN_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
+export const REGISTRATION_ATTEMPT_PREFIX = "rewards:reg-attempt:";
+export const REGISTRATION_ATTEMPT_PRUNE_LIMIT = 100;
+
 export const SHARED_LIMITS = Object.freeze({
   routinePer24h: 15000n,
   b1ToB3ProjectsPer7d: 2,

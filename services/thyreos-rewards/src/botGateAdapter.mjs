@@ -519,7 +519,7 @@ export function createLedgerReplayStore(storage, { now = () => Date.now() } = {}
       return { ok: true, key, nowSec };
     }
 
-    async function consume(args = {}) {
+    async function prepare(args = {}) {
       const checked = await inspect(args);
       if (!checked.ok) return checked;
       const { ttlSeconds, proofSkewSeconds, proofTimestamp, verifiedAtSec } = args;
@@ -534,14 +534,24 @@ export function createLedgerReplayStore(storage, { now = () => Date.now() } = {}
       if (Number.isFinite(verifiedAtSec)) {
         expiresAtSec = Math.max(expiresAtSec, verifiedAtSec + ttl);
       }
-      await storage.put(key, {
-        usedAtSec: nowSec,
-        expiresAtSec,
-      });
+      return {
+        ok: true,
+        key,
+        record: {
+          usedAtSec: nowSec,
+          expiresAtSec,
+        },
+      };
+    }
+
+    async function consume(args = {}) {
+      const prepared = await prepare(args);
+      if (!prepared.ok) return prepared;
+      await storage.put(prepared.key, prepared.record);
       return { ok: true };
     }
 
-    return { consume, inspect };
+    return { consume, inspect, prepare, storage };
 }
 
 export const REPLAY_PRUNE_LIMIT = 100;
@@ -1108,7 +1118,14 @@ export function createRewardsBotGate({
 
       const result = { ok: true, enforced: parsedMode.mode === "enforce", observedFailure: null, matchedKeys, verifiedBot };
       if (deferred && pendingConsume) {
-        result.commitProof = () => replayStore.consume(pendingConsume);
+        result.prepareProof = () => {
+          if (typeof replayStore.prepare !== "function") {
+            throw Object.assign(new Error("Bot gate replay store cannot prepare a proof record."), {
+              code: "bot_gate_unconfigured",
+            });
+          }
+          return replayStore.prepare(pendingConsume);
+        };
       }
       return result;
     },
@@ -1230,6 +1247,7 @@ export function createRewardsBotGate({
       return failure;
     };
   }
+  gate.replayStorage = replayStore && replayStore.storage ? replayStore.storage : null;
   gate.checkRequest = withStampTimeout("checkRequest");
   gate.checkStatus = withStampTimeout("checkStatus");
   return gate;

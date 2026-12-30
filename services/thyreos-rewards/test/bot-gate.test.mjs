@@ -192,9 +192,9 @@ function makeFakeChain() {
   };
 }
 
-function createGateHarness({ botGate, liveEnabled = true } = {}) {
+function createGateHarness({ botGate, liveEnabled = true, storage: providedStorage = null } = {}) {
   let nowMs = NOW_MS;
-  const storage = new MemoryStorage();
+  const storage = providedStorage || new MemoryStorage();
   const chain = makeFakeChain();
   const payoutKeys = ml_dsa87.keygen();
   const signer = createTestnetSigner({
@@ -1587,13 +1587,14 @@ test("tick prunes a bounded page of expired replay records without removing vali
 
   const t1 = await h.service.tick();
   assert.equal(t1.payoutFollowUpAtMs, null);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].prefix, "rewards:bot-replay:");
+  const replayCalls = calls.filter((call) => call.prefix === "rewards:bot-replay:");
+  assert.equal(replayCalls.length, 1);
+  assert.equal(replayCalls[0].prefix, "rewards:bot-replay:");
   assert.equal(calls[0].limit, REPLAY_PRUNE_LIMIT);
   assert.ok(await h.storage.get("rewards:bot-replay:z-expired"), "first run is bounded");
 
   await h.service.tick();
-  assert.equal(calls.length, 2);
+  assert.equal(calls.filter((call) => call.prefix === "rewards:bot-replay:").length, 2);
   assert.equal(await h.storage.get("rewards:bot-replay:z-expired"), undefined);
   assert.ok(await h.storage.get("rewards:bot-replay:a0000"));
   assert.ok(await h.storage.get("unrelated-record"));
@@ -1625,9 +1626,10 @@ test("tick prunes a bounded page of expired replay records without removing vali
     console.error = originalError;
   }
   assert.equal(failedPrune.payoutFollowUpAtMs, null);
-  assert.equal(pruneLogs.length, 1);
+  assert.equal(pruneLogs.length, 2);
   assert.match(pruneLogs[0], /thyreos_rewards_bot_replay_prune_failed/);
-  assert.ok(!pruneLogs[0].includes("synthetic-secret-value"));
+  assert.match(pruneLogs[1], /thyreos_rewards_registration_attempt_prune_failed/);
+  for (const line of pruneLogs) assert.ok(!line.includes("synthetic-secret-value"));
 });
 
 test("durable object replay pruning lists only a bounded page", async () => {
@@ -2715,7 +2717,7 @@ test("expiry hardening: expired submission explains the lost reward and challeng
 });
 
 
-async function proofRetryFixture() {
+async function proofRetryFixture({ sharedReplayStorage = false } = {}) {
   const attestor = generateWallet();
   const bot = generateWallet();
   const store = createSnapshotStampStore({ version: 1, records: {} });
@@ -2724,7 +2726,8 @@ async function proofRetryFixture() {
     version: 1,
     bots: [{ botId: "synth-proof-retry", address: bot.address }],
   });
-  const replayStorage = new MemoryStorage();
+  const sharedStorage = sharedReplayStorage ? new MemoryStorage() : null;
+  const replayStorage = sharedStorage || new MemoryStorage();
   const gate = createRewardsBotGate({
     mode: "enforce",
     stampStore: store,
@@ -2732,7 +2735,7 @@ async function proofRetryFixture() {
     replayStore: createLedgerReplayStore(replayStorage, { now: () => NOW_MS }),
     attestorVkB64: toBase64(attestor.publicKey),
   });
-  const h = createGateHarness({ botGate: gate });
+  const h = createGateHarness({ botGate: gate, storage: sharedStorage });
   await h.openSeason();
   await h.provisionBuilder(bot);
   const session = await h.startSession(bot, { proofWallet: bot });
@@ -2761,7 +2764,7 @@ async function proofRetryFixture() {
   const proof = makeBotGateProof(bot, BOT_GATE_ACTIONS.actionRegister, h.now(), commitment);
   const replayKey = "rewards:bot-replay:" + bot.address + ":" + proof.botProof.nonce;
   return {
-    h, bot, body, proof, replayStorage, replayKey,
+    h, bot, body, proof, replayStorage, replayKey, session,
     register() {
       return h.callApp({
         path: "/v1/actions",
@@ -3395,4 +3398,426 @@ test("stamp timeout: several matched keys share one deadline", async (t) => {
 
   const recovered = await gate.checkStatus(args);
   assert.equal(recovered.ok, true, JSON.stringify(recovered));
+});
+
+
+function countRegistrationChainReads(h) {
+  const counts = { reads: 0 };
+  for (const name of ["getBalance", "getHeight", "getNonce"]) {
+    const original = h.chain[name].bind(h.chain);
+    h.chain[name] = async (...args) => {
+      counts.reads += 1;
+      return original(...args);
+    };
+  }
+  return counts;
+}
+
+function failRegistrationChainReads(h) {
+  h.chain.getHeight = async () => { throw new Error("synthetic height unavailable"); };
+}
+
+async function registrationAttemptKeys(storage) {
+  const listed = await storage.list("rewards:reg-attempt:");
+  return Object.keys(listed || {});
+}
+
+test("retry limit: repeated failed chain reads stop reaching the chain", async () => {
+  const f = await proofRetryFixture();
+  const { h } = f;
+  const counts = countRegistrationChainReads(h);
+  failRegistrationChainReads(h);
+  const statuses = [];
+  for (let i = 0; i < 7; i += 1) {
+    const res = await f.register();
+    statuses.push(res.status);
+  }
+  assert.deepEqual(statuses.slice(0, 5), [503, 503, 503, 503, 503], JSON.stringify(statuses));
+  assert.equal(statuses[5], 429, JSON.stringify(statuses));
+  assert.equal(statuses[6], 429, JSON.stringify(statuses));
+  const readsAfterLimit = counts.reads;
+  const refused = await f.register();
+  assert.equal(refused.status, 429, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "rate_limited");
+  assert.equal(refused.body.error.retryable, true);
+  assert.ok(refused.body.error.details.retryAfterSeconds >= 1);
+  assert.equal(counts.reads, readsAfterLimit, "refused attempt reached the chain");
+  assert.equal(await f.replayCount(), 2);
+  assert.equal(Object.keys((await h.service._loadState()).actions).length, 0);
+});
+
+test("retry limit: window expiry allows registration again and refused attempts do not extend the wait", async () => {
+  const f = await proofRetryFixture();
+  const { h } = f;
+  failRegistrationChainReads(h);
+  for (let i = 0; i < 5; i += 1) {
+    const res = await f.register();
+    assert.equal(res.status, 503, JSON.stringify(res.body));
+  }
+  const first = await f.register();
+  assert.equal(first.status, 429, JSON.stringify(first.body));
+  const wait = first.body.error.details.retryAfterSeconds;
+  h.advance(60_000);
+  const second = await f.register();
+  assert.equal(second.status, 429, JSON.stringify(second.body));
+  assert.ok(second.body.error.details.retryAfterSeconds < wait, "refused attempt extended the wait");
+  h.advance(10 * 60_000);
+  const original = h.chain.getHeight;
+  // restore by replacing with a working read from a fresh chain method if the fixture stored it
+  const retry = await f.register();
+  assert.notEqual(retry.status, 429, JSON.stringify(retry.body));
+});
+
+test("retry limit: count survives a service restart on the same storage", async () => {
+  const f = await proofRetryFixture();
+  const { h } = f;
+  failRegistrationChainReads(h);
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal((await f.register()).status, 503);
+  }
+  const restarted = new RewardsService({
+    storage: h.storage,
+    chainClient: h.chain,
+    signer: h.signer,
+    broadcaster: h.broadcaster,
+    botGate: h.service.botGate,
+    poolAddresses: {
+      reserveAddress: h.reserveWallet.address,
+      payoutWalletAddress: h.signer.address,
+    },
+    now: () => h.now(),
+  });
+  const counts = countRegistrationChainReads(h);
+  await assert.rejects(
+    restarted.registerAction({ app: "agent-bv", sessionToken: f.session, body: { ...f.body, botGate: f.proof } }),
+    (err) => err.status === 429 && err.code === "rate_limited" && err.retryable === true,
+  );
+  assert.equal(counts.reads, 0);
+});
+
+test("retry limit: another builder is not affected", async () => {
+  const f = await proofRetryFixture();
+  const { h } = f;
+  failRegistrationChainReads(h);
+  for (let i = 0; i < 5; i += 1) assert.equal((await f.register()).status, 503);
+  assert.equal((await f.register()).status, 429);
+
+  const other = generateWallet();
+  await h.provisionBuilder(other);
+  const session = await h.startSession(other);
+  h.chain.getHeight = async () => { throw new Error("synthetic height unavailable"); };
+  const body = {
+    ...f.body,
+    sender: other.address,
+    projectId: "proj-other-builder",
+    details: { ...f.body.details, projectFingerprint: randomHex(32), revisionHash: randomHex(32) },
+  };
+  const res = await h.callApp({ path: "/v1/actions", session, body });
+  assert.equal(res.status, 503, JSON.stringify(res.body));
+  assert.equal(res.body.error.code, "chain_unavailable");
+});
+
+test("retry limit: successful registrations are not blocked and reset the failure count", async () => {
+  const f = await proofRetryFixture();
+  const { h } = f;
+  const first = await f.register();
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+
+  for (let i = 0; i < 6; i += 1) {
+    const other = generateWallet();
+    await h.provisionBuilder(other);
+    const session = await h.startSession(other);
+    const res = await h.callApp({
+      path: "/v1/actions",
+      session,
+      body: {
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        actionType: "stamp",
+        sender: other.address,
+        projectId: "proj-normal-" + i,
+        details: {
+          botId: "bot-desc",
+          projectFingerprint: randomHex(32),
+          projectDescription: "Synthetic normal registration",
+          revisionHash: randomHex(32),
+          changeDescription: "init",
+          sample: false,
+          sourceChainId: 84532,
+        },
+      },
+    });
+    assert.equal(res.status, 201, "builder " + i + " " + JSON.stringify(res.body));
+  }
+
+  const g = await proofRetryFixture();
+  failRegistrationChainReads(g.h);
+  for (let i = 0; i < 4; i += 1) assert.equal((await g.register()).status, 503);
+  const height = g.h.chain.getHeight;
+  // restore chain by clearing the failing override through the prototype method if present
+  g.h.chain.getHeight = async () => ({ height: 200, networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID });
+  const recovered = await g.register();
+  assert.equal(recovered.status, 201, JSON.stringify(recovered.body));
+  const remaining = await registrationAttemptKeys(g.h.storage);
+  assert.deepEqual(remaining, [], JSON.stringify(remaining));
+  void height;
+});
+
+test("atomic proof save: failed final commit leaves no proof record and no reservation", async () => {
+  const f = await proofRetryFixture({ sharedReplayStorage: true });
+  const { h } = f;
+  const original = h.storage.commit.bind(h.storage);
+  let failNext = true;
+  h.storage.commit = async (change) => {
+    const keys = Object.keys(change?.puts || {});
+    const ledgerWrite = keys.some((key) => key.startsWith("rewards:v2:actions:"));
+    if (failNext && ledgerWrite) {
+      failNext = false;
+      throw new Error("synthetic final commit failure");
+    }
+    return original(change);
+  };
+  const beforeReplay = await f.replayCount();
+  const failed = await f.register();
+  assert.equal(failed.status, 500, JSON.stringify(failed.body));
+  assert.equal(Object.keys((await h.service._loadState()).actions).length, 0);
+  assert.equal(await f.replayCount(), beforeReplay, "proof was recorded even though the reservation was not saved");
+  h.storage.commit = original;
+  const retry = await f.register();
+  assert.equal(retry.status, 201, JSON.stringify(retry.body));
+  assert.equal(Boolean(await f.replayStorage.get(f.replayKey)), true);
+});
+
+test("retry limit: same bot through a new session is still limited", async () => {
+  const f = await proofRetryFixture();
+  const { h } = f;
+  failRegistrationChainReads(h);
+  for (let i = 0; i < 5; i += 1) assert.equal((await f.register()).status, 503);
+  const session = await h.startSession(f.bot, { proofWallet: f.bot });
+  const counts = countRegistrationChainReads(h);
+  const refused = await h.callApp({
+    path: "/v1/actions",
+    session,
+    bindBotGate: false,
+    body: { ...f.body, botGate: f.proof },
+  });
+  assert.equal(refused.status, 429, JSON.stringify(refused.body));
+  assert.equal(counts.reads, 0);
+});
+
+test("retry limit: concurrent failed attempts cannot pass the limit", async () => {
+  const f = await proofRetryFixture();
+  const { h } = f;
+  failRegistrationChainReads(h);
+  const results = await Promise.all(Array.from({ length: 8 }, () => f.register()));
+  const statuses = results.map((r) => r.status).sort();
+  assert.equal(statuses.filter((s) => s === 503).length, 5, JSON.stringify(statuses));
+  assert.equal(statuses.filter((s) => s === 429).length, 3, JSON.stringify(statuses));
+});
+
+test("retry limit: gate off still limits the builder", async () => {
+  const h = createGateHarness({ botGate: createRewardsBotGate({ mode: "off" }) });
+  await h.openSeason();
+  const builder = generateWallet();
+  await h.provisionBuilder(builder);
+  const session = await h.startSession(builder);
+  h.chain.getHeight = async () => { throw new Error("synthetic height unavailable"); };
+  const statuses = [];
+  for (let i = 0; i < 6; i += 1) {
+    const res = await h.callApp({
+      path: "/v1/actions",
+      session,
+      body: {
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        actionType: "stamp",
+        sender: builder.address,
+        projectId: "proj-off-" + i,
+        details: {
+          botId: "bot-desc",
+          projectFingerprint: randomHex(32),
+          projectDescription: "Synthetic off mode limit",
+          revisionHash: randomHex(32),
+          changeDescription: "init",
+          sample: false,
+          sourceChainId: 84532,
+        },
+      },
+    });
+    statuses.push(res.status);
+  }
+  assert.deepEqual(statuses, [503, 503, 503, 503, 503, 429], JSON.stringify(statuses));
+});
+
+test("retry limit: failed counter write refuses before chain reads", async () => {
+  const f = await proofRetryFixture();
+  const { h } = f;
+  const counts = countRegistrationChainReads(h);
+  const original = h.storage.commit.bind(h.storage);
+  h.storage.commit = async (change) => {
+    const keys = Object.keys(change?.puts || {});
+    if (keys.some((key) => key.startsWith("rewards:reg-attempt:"))) {
+      throw new Error("synthetic counter write failure");
+    }
+    return original(change);
+  };
+  const failed = await f.register();
+  assert.equal(failed.status, 503, JSON.stringify(failed.body));
+  assert.equal(failed.body.error.code, "storage_unavailable");
+  assert.equal(counts.reads, 0);
+  assert.equal(Object.keys((await h.service._loadState()).actions).length, 0);
+});
+
+test("atomic proof save: replay after success is still refused", async () => {
+  const f = await proofRetryFixture({ sharedReplayStorage: true });
+  const ok = await f.register();
+  assert.equal(ok.status, 201, JSON.stringify(ok.body));
+  const replay = await f.register();
+  assert.equal(replay.status, 403, JSON.stringify(replay.body));
+  assert.equal(replay.body.error.details.gateCode, "proof_replayed");
+});
+
+test("atomic proof save: storage commit failure leaves nothing partly written", async () => {
+  const f = await proofRetryFixture({ sharedReplayStorage: true });
+  const { h } = f;
+  const before = await h.storage.list("");
+  const original = h.storage.commit.bind(h.storage);
+  h.storage.commit = async (change) => {
+    const keys = Object.keys(change?.puts || {});
+    if (keys.some((key) => key.startsWith("rewards:v2:")) && keys.some((key) => key.startsWith("rewards:bot-replay:"))) {
+      throw new Error("synthetic commit failure before write");
+    }
+    return original(change);
+  };
+  const failed = await f.register();
+  assert.equal(failed.status, 500, JSON.stringify(failed.body));
+  const after = await h.storage.list("");
+  assert.equal(Object.keys((await h.service._loadState()).actions).length, 0);
+  assert.equal(Boolean(await h.storage.get(f.replayKey)), false);
+  for (const key of Object.keys(before)) {
+    if (key.startsWith("rewards:reg-attempt:")) continue;
+    assert.deepEqual(after[key], before[key], key);
+  }
+  h.storage.commit = original;
+  const retry = await f.register();
+  assert.equal(retry.status, 201, JSON.stringify(retry.body));
+});
+
+
+test("retry limit: each tick pruning runs independently when the other fails", async () => {
+  for (const failing of ["rewards:bot-replay:", "rewards:reg-attempt:"]) {
+    const h = createGateHarness({ botGate: createRewardsBotGate({ mode: "off" }) });
+    await h.openSeason();
+    const oldSec = Math.floor(h.now() / 1000) - 4000;
+    await h.storage.put("rewards:bot-replay:expired", { usedAtSec: oldSec, expiresAtSec: oldSec + 600 });
+    await h.storage.put("rewards:reg-attempt:builder:expired", { attempts: [h.now() - 11 * 60_000] });
+
+    const logs = [];
+    const originalError = console.error;
+    const originalList = h.storage.listPage.bind(h.storage);
+    console.error = (...args) => logs.push(args);
+    h.storage.listPage = async (prefix, options) => {
+      if (prefix === failing) throw new Error("synthetic private pruning failure");
+      return originalList(prefix, options);
+    };
+    let tick;
+    try {
+      tick = await h.service.tick();
+    } finally {
+      console.error = originalError;
+      h.storage.listPage = originalList;
+    }
+    assert.equal(tick.botGateUnavailable, false);
+    const replay = await h.storage.get("rewards:bot-replay:expired");
+    const attempt = await h.storage.get("rewards:reg-attempt:builder:expired");
+    if (failing === "rewards:bot-replay:") {
+      assert.ok(replay);
+      assert.equal(attempt, undefined);
+      assert.deepEqual(logs, [["thyreos_rewards_bot_replay_prune_failed: expired replay records could not be pruned; retrying on a later tick."]]);
+    } else {
+      assert.equal(replay, undefined);
+      assert.ok(attempt);
+      assert.deepEqual(logs, [["thyreos_rewards_registration_attempt_prune_failed: expired registration attempt records could not be pruned; retrying on a later tick."]]);
+    }
+    await h.service.tick();
+    assert.equal(await h.storage.get("rewards:bot-replay:expired"), undefined);
+    assert.equal(await h.storage.get("rewards:reg-attempt:builder:expired"), undefined);
+  }
+});
+
+test("retry limit: same verified bot under a different builder is still limited", async () => {
+  const attestor = generateWallet();
+  const bot = generateWallet();
+  const firstBuilder = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-two-builders", botWallet: bot, attestor, store });
+  const storage = new MemoryStorage();
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: store,
+    rosterStore: createSnapshotRosterStore({ version: 1, bots: [{ botId: "synth-two-builders", address: bot.address }] }),
+    replayStore: createLedgerReplayStore(storage, { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const h = createGateHarness({ botGate: gate, storage });
+  await h.openSeason();
+  await h.provisionBuilder(firstBuilder);
+  const firstSession = await h.startSession(firstBuilder);
+  const agentId = await h.registerAgent(firstBuilder, bot, firstSession, { proofWallet: bot });
+  await h.provisionBuilder(bot);
+  const secondSession = await h.startSession(bot, { proofWallet: bot });
+
+  const state = await h.service._loadState();
+  const firstId = state.walletToBuilder[firstBuilder.address];
+  const secondId = state.walletToBuilder[bot.address];
+  assert.notEqual(firstId, secondId);
+
+  function register(second) {
+    const body = {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: second ? bot.address : firstBuilder.address,
+      projectId: "proj-two-builders",
+      ...(second ? {} : { agentId }),
+      details: {
+        botId: "synth-two-builders",
+        projectFingerprint: randomHex(32),
+        projectDescription: "Synthetic shared bot limit",
+        revisionHash: randomHex(32),
+        changeDescription: "init",
+        sample: false,
+        sourceChainId: 84532,
+      },
+    };
+    const commitment = computeBotGateCommitment({
+      app: "agent-bv",
+      action: BOT_GATE_ACTIONS.actionRegister,
+      pathParams: {},
+      body,
+    });
+    return h.callApp({
+      path: "/v1/actions",
+      session: second ? secondSession : firstSession,
+      bindBotGate: false,
+      body: { ...body, botGate: makeBotGateProof(bot, BOT_GATE_ACTIONS.actionRegister, h.now(), commitment) },
+    });
+  }
+
+  failRegistrationChainReads(h);
+  for (let i = 0; i < 5; i += 1) {
+    const res = await register(false);
+    assert.equal(res.status, 503, JSON.stringify(res.body));
+  }
+  assert.equal((await h.storage.get("rewards:reg-attempt:bot:" + bot.address)).attempts.length, 5);
+  assert.equal(await h.storage.get("rewards:reg-attempt:builder:" + encodeURIComponent(secondId)), undefined);
+
+  const counts = countRegistrationChainReads(h);
+  const beforeReplay = Object.keys(await h.storage.list("rewards:bot-replay:")).length;
+  const refused = await register(true);
+  assert.equal(refused.status, 429, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "rate_limited");
+  assert.equal(counts.reads, 0);
+  assert.equal(await h.storage.get("rewards:reg-attempt:builder:" + encodeURIComponent(secondId)), undefined);
+  assert.equal(Object.keys(await h.storage.list("rewards:bot-replay:")).length, beforeReplay);
 });
