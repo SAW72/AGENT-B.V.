@@ -128,3 +128,68 @@ test("HTTPS broadcaster treats a timeout as unadmitted", async () => {
   });
   await assert.rejects(() => b.submitTransfer(signed), (err) => err.code === "submit_timeout");
 });
+
+test("HTTPS broadcaster times out a stalled body and refuses an oversized body", async () => {
+  const signed = signedTransfer();
+  const stalled = createHttpsSubmitBroadcaster({
+    liveEnabled: true,
+    timeoutMs: 30,
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/v1/height")) {
+        return jsonResponse(200, { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, height: 1 });
+      }
+      const stream = new ReadableStream({
+        start(controller) {
+          init.signal.addEventListener("abort", () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            controller.error(err);
+          });
+        },
+      });
+      return new Response(stream, { status: 200 });
+    },
+  });
+  const started = Date.now();
+  await assert.rejects(() => stalled.submitTransfer(signed), (err) => err.code === "submit_timeout");
+  assert.ok(Date.now() - started < 2000);
+
+  const huge = createHttpsSubmitBroadcaster({
+    liveEnabled: true,
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/v1/height")) {
+        return jsonResponse(200, { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, height: 1 });
+      }
+      return new Response("x".repeat(70 * 1024), { status: 200 });
+    },
+  });
+  await assert.rejects(() => huge.submitTransfer(signed), (err) => err.code === "submit_uncertain");
+});
+
+test("HTTPS height check and chain reads disable redirects", async () => {
+  const signed = signedTransfer();
+  let heightRedirect;
+  const b = createHttpsSubmitBroadcaster({
+    liveEnabled: true,
+    fetchImpl: async (url, init = {}) => {
+      if (String(url).endsWith("/v1/height")) {
+        heightRedirect = init.redirect;
+        return new Response("", { status: 302, headers: { location: "https://example.invalid/" } });
+      }
+      throw new Error("must not submit");
+    },
+  });
+  await assert.rejects(() => b.submitTransfer(signed), (err) => err.code === "wrong_network");
+  assert.equal(heightRedirect, "manual");
+
+  const { createThyreosChainClient } = await import("../src/chainClient.mjs");
+  let seen;
+  const client = createThyreosChainClient({
+    fetchImpl: async (_url, init = {}) => {
+      seen = init.redirect;
+      return new Response("", { status: 302, headers: { location: "https://example.invalid/" } });
+    },
+  });
+  await assert.rejects(() => client.getHeight());
+  assert.equal(seen, "manual");
+});

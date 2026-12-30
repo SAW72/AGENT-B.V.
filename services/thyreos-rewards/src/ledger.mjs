@@ -2440,19 +2440,47 @@ export class RewardsService {
         for (const batch of retryable) {
           if (stopSubmits || submitsThisCycle >= PAYOUT_SUBMIT_MAX_PER_CYCLE) break;
           if (this._submitGate(state, nowMs)) break;
-          const signedRetry = {
-            ...batch.signedTx,
-            networkId: PINNED_NETWORK_ID,
-            chainId: PINNED_CHAIN_ID,
-          };
+          const refusal = this._rebroadcastRefusal(state, batch, nowMs);
+          if (refusal) {
+            this._audit(state, "system", "payout_batch_retry_refused", {
+              batchId: batch.batchId,
+              tx: batch.tx,
+              reason: refusal,
+            });
+            continue;
+          }
+          const signedRetry = batch.signedTx;
           try {
             this._assertRebroadcastPinned(batch, signedRetry);
+          } catch (err) {
+            this._audit(state, "system", "payout_batch_retry_refused", {
+              batchId: batch.batchId,
+              tx: batch.tx,
+              reason: err?.code || "invalid_state",
+            });
+            continue;
+          }
+          const outbound = {
+            ...signedRetry,
+            networkId: signedRetry.networkId ?? PINNED_NETWORK_ID,
+            chainId: signedRetry.chainId ?? PINNED_CHAIN_ID,
+          };
+          try {
             this._noteSubmitAttempt(state, nowMs);
             submitsThisCycle += 1;
-            await this.broadcaster.submitTransfer(signedRetry);
+            await this.broadcaster.submitTransfer(outbound);
             batch.submitRetryLater = false;
             summary.batchesBroadcast += 1;
+            this._audit(state, "system", "payout_batch_retry_broadcast", {
+              batchId: batch.batchId,
+              tx: batch.tx,
+            });
           } catch (err) {
+            this._audit(state, "system", "payout_batch_retry_failed", {
+              batchId: batch.batchId,
+              tx: batch.tx,
+              error: err?.code || "broadcast_error",
+            });
             if (err?.code === "live_payout_disabled") {
               summary.livePayoutDisabled = true;
               stopSubmits = true;
@@ -2983,7 +3011,11 @@ export class RewardsService {
     const tx = reward.payoutTx || batch?.tx || null;
     if (!tx) return false;
     if (reward.status === "paid" || batch?.status === "paid") return true;
-    if (batch) await this._classifyStalledPayout(batch);
+    if (batch?.status === "failed" || reward.reason === "payout_tx_failed") return true;
+    if (batch) {
+      const outcome = await this._classifyStalledPayout(batch);
+      if (outcome.included || outcome.failed || outcome.paid) return true;
+    }
     const candidate = replacementTx || batch?.replacementProof?.replacementTx;
     if (!candidate || !batch) return true;
     try {
@@ -3022,7 +3054,7 @@ export class RewardsService {
       });
     }
     if (txInfo.included && !txInfo.failed && txInfo.finality === "NODE-CLAIMED FINAL") {
-      return { dead: false, paid: true, included: true };
+      return { dead: false, paid: true, included: true, failed: false };
     }
     // included:false, even with an advanced nonce, is not proof that this payout
     // cannot still land. A different transaction must be verified on chain.
@@ -3030,6 +3062,7 @@ export class RewardsService {
       dead: false,
       paid: false,
       included: txInfo.included === true || finalityInfo.included === true,
+      failed: txInfo.failed === true || finalityInfo.failed === true,
       nonceConfirmed: nonceInfo.confirmed,
     };
   }
@@ -3050,34 +3083,88 @@ export class RewardsService {
     } catch {
       throw new ApiError(503, "chain_unavailable", "Could not read the replacement transaction.", { retryable: true });
     }
+    const refuse = (message) => {
+      throw new ApiError(409, "invalid_state", message);
+    };
     const payload = typeof txInfo.payload === "string" && /^[0-9a-fA-F]{240}$/.test(txInfo.payload)
       ? txInfo.payload.toLowerCase()
       : null;
-    const sender = txInfo.sender || (payload ? payload.slice(64, 128) : null);
-    let nonce = Number.isInteger(txInfo.nonce) ? txInfo.nonce : null;
-    if (nonce === null && payload) {
-      const bytes = hexToBytes(payload.slice(224, 240));
+    if (!payload) {
+      refuse("replacementTx payload is missing or is not 120 bytes; release stays held.");
+    }
+    const payloadBytes = hexToBytes(payload);
+    if (computeTransferTxId(payloadBytes) !== candidate) {
+      refuse("replacementTx does not match the transaction id of its payload.");
+    }
+    if (payload.slice(0, 64) !== PINNED_CHAIN_ID) {
+      refuse("replacementTx payload is not for the pinned Thyreos testnet chain.");
+    }
+    const reportedTx = normalizeHex(txInfo.reportedTx, 32);
+    const reportedFinalityTx = normalizeHex(finalityInfo.reportedTx, 32);
+    if (reportedTx !== candidate || reportedFinalityTx !== candidate) {
+      refuse("Inclusion and finality responses do not identify the requested replacement transaction.");
+    }
+    if (txInfo.included !== true || finalityInfo.included !== true) {
+      refuse("Inclusion and finality responses do not both say the replacement is included.");
+    }
+    const txLabel = txInfo.finality || "";
+    const finalityLabel = finalityInfo.label || "";
+    if (txLabel !== "NODE-CLAIMED FINAL" || finalityLabel !== "NODE-CLAIMED FINAL") {
+      refuse("Inclusion and finality responses do not both say NODE-CLAIMED FINAL.");
+    }
+    if (txInfo.failed || finalityInfo.failed) {
+      refuse("replacementTx is marked failed.");
+    }
+    const txBlock = txInfo.blockHeight === null || txInfo.blockHeight === undefined ? NaN : Number(txInfo.blockHeight);
+    const finalityTip = finalityInfo.height === null || finalityInfo.height === undefined ? NaN : Number(finalityInfo.height);
+    const finalityConfirmations = Number(finalityInfo.confirmations);
+    if (!Number.isInteger(txBlock) || txBlock < 0 || !Number.isInteger(finalityTip) || !Number.isInteger(finalityConfirmations)) {
+      refuse("Inclusion and finality responses do not expose a comparable block.");
+    }
+    const finalityBlock = finalityTip - finalityConfirmations;
+    if (finalityBlock !== txBlock) {
+      refuse("Inclusion and finality responses do not agree on the replacement block.");
+    }
+    const readLe = (bytes) => {
       let value = 0n;
       for (let i = bytes.length - 1; i >= 0; i -= 1) value = (value << 8n) | BigInt(bytes[i]);
-      nonce = Number(value);
+      return value;
+    };
+    const sender = payload.slice(64, 128);
+    const recipient = payload.slice(128, 192);
+    const nonceValue = readLe(payloadBytes.slice(112, 120));
+    if (nonceValue > BigInt(Number.MAX_SAFE_INTEGER)) {
+      refuse("replacementTx nonce is outside the supported range.");
     }
-    const finalLabel = txInfo.finality || finalityInfo.label || "";
-    const included = txInfo.included === true || finalityInfo.included === true;
-    const finalized = finalLabel === "NODE-CLAIMED FINAL" || finalityInfo.label === "NODE-CLAIMED FINAL";
-    if (
-      !included ||
-      txInfo.failed ||
-      !finalized ||
-      sender !== batch.signerAddress ||
-      nonce !== Number(batch.nonce)
-    ) {
-      throw new ApiError(
-        409,
-        "invalid_state",
-        "replacementTx is not a confirmed different transaction from the same sender at the same nonce.",
-      );
+    const nonce = Number(nonceValue);
+    if (sender !== batch.signerAddress || nonce !== Number(batch.nonce)) {
+      refuse("replacementTx is not a confirmed different transaction from the same sender at the same nonce.");
     }
-    return { replacementTx: candidate, sender, nonce };
+    if (recipient === normalizeHex(batch.recipient, 32)) {
+      refuse("replacementTx paid the same recipient; release is refused.");
+    }
+    return { replacementTx: candidate, sender, nonce, recipient, blockHeight: txBlock };
+  }
+
+  _rebroadcastRefusal(state, batch, nowMs) {
+    if (!this.signer?.address || !batch?.signerAddress || batch.signerAddress !== this.signer.address) {
+      return "signer_mismatch";
+    }
+    for (const rid of batch.rewardIds || []) {
+      const reward = state.rewards[rid];
+      const action = reward ? state.actions[reward.actionId] : null;
+      if (!reward || !action || this._isPartyDenylisted(state, action)) {
+        return "denylist_or_excluded";
+      }
+      const ruleDef = REWARD_RULES[reward.rule];
+      if (ruleDef?.kind === "milestone") {
+        const attState = this._attestationState(state, action, nowMs);
+        const override = reward.review?.operatorAttestationOverride === true;
+        const ok = override ? attState === "missing" || attState === "valid" : attState === "valid";
+        if (!ok) return "attestation_failed";
+      }
+    }
+    return null;
   }
 
   _assertRebroadcastPinned(batch, signed) {
@@ -3135,6 +3222,13 @@ export class RewardsService {
         throw new ApiError(409, "invalid_state", "Payout transaction is already final.");
       }
       if (body.mode === "release") {
+        if (outcome.included || outcome.failed) {
+          throw new ApiError(
+            409,
+            "invalid_state",
+            "The original payout is included on chain; release is refused.",
+          );
+        }
         if (body.replacementTx === undefined) {
           throw new ApiError(
             409,
@@ -3160,7 +3254,7 @@ export class RewardsService {
           batchId,
           tx: batch.tx,
           reason: body.reason,
-          chainReason: outcome.reason,
+          replacementTx: proof.replacementTx,
         });
         await this._saveState(state);
         return { batchId, status: batch.status, mode: "release" };
@@ -3177,29 +3271,23 @@ export class RewardsService {
         throw new ApiError(503, "service_paused", "Service is paused; rebroadcast is refused.", { retryable: false });
       }
       const nowMs = this.now();
-      for (const rid of batch.rewardIds) {
-        const reward = state.rewards[rid];
-        const action = reward ? state.actions[reward.actionId] : null;
-        if (!reward || !action || this._isPartyDenylisted(state, action)) {
-          throw new ApiError(
-            409,
-            "invalid_state",
-            "Rebroadcast refused because a reward party is denylisted or excluded.",
-          );
-        }
-        const ruleDef = REWARD_RULES[reward.rule];
-        if (ruleDef?.kind === "milestone") {
-          const attState = this._attestationState(state, action, nowMs);
-          const override = reward.review?.operatorAttestationOverride === true;
-          const ok = override ? attState === "missing" || attState === "valid" : attState === "valid";
-          if (!ok) {
-            throw new ApiError(
-              409,
-              "invalid_state",
-              "Rebroadcast refused because milestone attestation is denied, revoked, expired, or missing.",
-            );
-          }
-        }
+      const refusal = this._rebroadcastRefusal(state, batch, nowMs);
+      if (refusal === "denylist_or_excluded" || refusal === "signer_mismatch") {
+        throw new ApiError(
+          409,
+          "invalid_state",
+          "Rebroadcast refused because a reward party is denylisted or excluded.",
+        );
+      }
+      if (refusal === "attestation_failed") {
+        throw new ApiError(
+          409,
+          "invalid_state",
+          "Rebroadcast refused because milestone attestation is denied, revoked, expired, or missing.",
+        );
+      }
+      if (refusal) {
+        throw new ApiError(409, "invalid_state", "Rebroadcast refused.");
       }
       if (!this.broadcaster) {
         throw new ApiError(503, "live_payout_disabled", "Payout broadcaster is not configured.");
@@ -3421,6 +3509,9 @@ export class RewardsService {
         decision: body.decision,
         status: reward.status,
       };
+      if (body.decision === "uphold_appeal" && body.replacementTx) {
+        auditDetails.replacementTx = normalizeHex(body.replacementTx, 32) || null;
+      }
       if (body.decision === "approve") {
         auditDetails.operatorAttestationOverride = reward.review?.operatorAttestationOverride === true;
         auditDetails.reason = body.reason ?? null;

@@ -14,7 +14,9 @@ import { signAdminRequest, signAppRequest } from "../src/auth.mjs";
 import {
   bytesToHex,
   canonicalJson,
+  computeTransferTxId,
   generateTestnetKeypair,
+  hexToBytes,
   randomHex,
   signMlDsa87,
 } from "../src/crypto.mjs";
@@ -78,16 +80,69 @@ function createMockChain() {
     async getTransaction(tx) {
       if (unavailable) throw new Error("chain down");
       const found = txs.get(tx);
-      if (!found) return { tx, included: false, includedExplicit: true, finality: "pending", confirmations: 0 };
-      return { tx, includedExplicit: typeof found.included === "boolean", ...found };
+      if (!found) return { tx, reportedTx: tx, included: false, includedExplicit: true, finality: "pending", confirmations: 0 };
+      return {
+        tx,
+        reportedTx: found.reportedTx ?? tx,
+        includedExplicit: typeof found.included === "boolean",
+        blockHeight: found.blockHeight ?? (found.included ? 100 : null),
+        height: found.height ?? 104,
+        ...found,
+      };
     },
     async getFinality(tx) {
       if (unavailable) throw new Error("chain down");
       const found = txs.get(tx);
-      if (!found || !found.included) return { tx, included: false, includedExplicit: true, confirmations: 0, label: "pending" };
-      return { tx, included: true, includedExplicit: true, confirmations: found.confirmations ?? 1, label: found.finality || "NODE-CLAIMED FINAL" };
+      if (!found || !found.included) {
+        return { tx, reportedTx: found?.reportedFinalityTx ?? tx, included: false, includedExplicit: true, confirmations: 0, height: 104, label: "pending" };
+      }
+      const confirmations = found.finalityConfirmations ?? found.confirmations ?? 4;
+      return {
+        tx,
+        reportedTx: found.reportedFinalityTx ?? tx,
+        included: found.finalityIncluded ?? true,
+        includedExplicit: true,
+        confirmations,
+        height: found.finalityHeight ?? (100 + confirmations),
+        label: found.finalityLabel ?? found.finality ?? "NODE-CLAIMED FINAL",
+        failed: found.finalityFailed === true,
+      };
     },
   };
+}
+
+
+function replacementPayload({ sender, to, nonce, chainId = PINNED_CHAIN_ID, amount = 1n }) {
+  const payload = new Uint8Array(120);
+  payload.set(hexToBytes(chainId), 0);
+  payload.set(hexToBytes(sender), 32);
+  payload.set(hexToBytes(to), 64);
+  let amt = BigInt(amount);
+  for (let i = 0; i < 16; i += 1) {
+    payload[96 + i] = Number(amt & 0xffn);
+    amt >>= 8n;
+  }
+  let n = BigInt(nonce);
+  for (let i = 0; i < 8; i += 1) {
+    payload[112 + i] = Number(n & 0xffn);
+    n >>= 8n;
+  }
+  const payloadHex = bytesToHex(payload);
+  return { payloadHex, tx: computeTransferTxId(payload) };
+}
+
+function putReplacement(h, batch, { to, sender = h.signer.address, nonce = batch.nonce, ...extra } = {}) {
+  const built = replacementPayload({ sender, to, nonce });
+  h.chain.putTx(built.tx, {
+    included: true,
+    failed: false,
+    payload: built.payloadHex,
+    finality: "NODE-CLAIMED FINAL",
+    confirmations: 4,
+    blockHeight: 100,
+    ...extra,
+  });
+  return built.tx;
 }
 
 function createHarness({ broadcasterMode = "mock" } = {}) {
@@ -1744,15 +1799,9 @@ test("stalled paying batches rebroadcast the same tx and release only after a di
   });
   assert.equal(absentOnly.status, 409, JSON.stringify(absentOnly.body));
 
-  const replacementTx = "cd".repeat(32);
-  h.chain.putTx(replacementTx, {
-    included: true,
-    failed: false,
-    sender: h.signer.address,
-    nonce: batch.nonce,
-    finality: "NODE-CLAIMED FINAL",
-    confirmations: 4,
-  });
+  const otherRecipient = generateTestnetKeypair();
+  const otherSigner = createTestnetSigner({ publicKey: otherRecipient.publicKey, secretKey: otherRecipient.secretKey });
+  const replacementTx = putReplacement(h, batch, { to: otherSigner.address });
   const released = await h.callAdmin({
     method: "POST",
     path: `/v1/admin/batches/${batch.batchId}/recover`,
@@ -2630,15 +2679,9 @@ test("releasing a stalled batch rebinds uniqueness indexes to the restored actio
   state.underlyingKeys[action.underlyingKey] = "act_stale";
   await h.service._saveState(state);
   h.chain.setNonce(h.signer.address, batch.nonce + 1);
-  const replacementTx = "ce".repeat(32);
-  h.chain.putTx(replacementTx, {
-    included: true,
-    failed: false,
-    sender: h.signer.address,
-    nonce: batch.nonce,
-    finality: "NODE-CLAIMED FINAL",
-    confirmations: 4,
-  });
+  const otherRecipient = generateTestnetKeypair();
+  const otherSigner = createTestnetSigner({ publicKey: otherRecipient.publicKey, secretKey: otherRecipient.secretKey });
+  const replacementTx = putReplacement(h, batch, { to: otherSigner.address });
   const released = await h.callAdmin({
     method: "POST",
     path: `/v1/admin/batches/${batch.batchId}/recover`,
@@ -2914,4 +2957,203 @@ test("release refuses a replacement that is not a confirmed different nonce cons
   assert.equal(wrongSender.status, 409, JSON.stringify(wrongSender.body));
   const after = await h.service._loadState();
   assert.equal(after.payoutBatches[batch.batchId].status, "paying");
+});
+
+test("automatic retry refuses a denylisted party and a stored network mismatch", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-auto-deny");
+  const original = h.service.broadcaster.submitTransfer.bind(h.service.broadcaster);
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 60_000 });
+  };
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  let state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  assert.equal(batch.submitRetryLater, true);
+  const action = state.actions[routine.reg.body.actionId];
+  const denied = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: { denylistTarget: action.builderId, denied: true },
+  });
+  assert.equal(denied.status, 200, JSON.stringify(denied.body));
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    return { ok: true, tx: signed.tx };
+  };
+  h.advance(60_000);
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  state = await h.service._loadState();
+  assert.equal(h.broadcasts.length, 1);
+  assert.equal(state.payoutBatches[batch.batchId].status, "paying");
+  assert.ok(state.auditLog.some((e) => e.action === "payout_batch_retry_refused"));
+
+  const h2 = createHarness();
+  await h2.openFundedSeason("80000", "20000");
+  await approvedRoutine(h2, "proj-auto-network");
+  h2.service.broadcaster.submitTransfer = async (signed) => {
+    h2.broadcasts.push(signed);
+    throw Object.assign(new Error("cap"), { code: "submit_capped", retryLater: true, retryAfterMs: 60_000 });
+  };
+  await h2.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  state = await h2.service._loadState();
+  const batch2 = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  batch2.signedTx.chainId = "44".repeat(32);
+  await h2.service._saveState(state);
+  h2.service.broadcaster.submitTransfer = async (signed) => {
+    h2.broadcasts.push(signed);
+    return { ok: true, tx: signed.tx };
+  };
+  h2.advance(60_000);
+  await h2.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  state = await h2.service._loadState();
+  assert.equal(h2.broadcasts.length, 1);
+  assert.equal(state.payoutBatches[batch2.batchId].signedTx.chainId, "44".repeat(32));
+  assert.equal(state.payoutBatches[batch2.batchId].status, "paying");
+  h.service.broadcaster.submitTransfer = original;
+});
+
+test("replacement proof is bound to payload, block agreement, inclusion, and recipient", async () => {
+  async function stalled() {
+    const h = createHarness();
+    await h.openFundedSeason("80000", "20000");
+    await approvedRoutine(h, "proj-proof-" + randomHex(4));
+    h.setFailNextBroadcastUncertain(true);
+    await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+    const state = await h.service._loadState();
+    const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+    return { h, batch };
+  }
+  const otherKeys = generateTestnetKeypair();
+  const other = createTestnetSigner({ publicKey: otherKeys.publicKey, secretKey: otherKeys.secretKey });
+
+  {
+    const { h, batch } = await stalled();
+    const replacementTx = "cd".repeat(32);
+    h.chain.putTx(replacementTx, {
+      included: true,
+      sender: h.signer.address,
+      nonce: batch.nonce,
+      finality: "NODE-CLAIMED FINAL",
+    });
+    const res = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "release", reason: "no payload", replacementTx },
+    });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+  }
+
+  {
+    const { h, batch } = await stalled();
+    const built = replacementPayload({ sender: h.signer.address, to: other.address, nonce: batch.nonce });
+    const wrongId = "ab".repeat(32);
+    h.chain.putTx(wrongId, {
+      included: true,
+      payload: built.payloadHex,
+      finality: "NODE-CLAIMED FINAL",
+      sender: h.signer.address,
+      nonce: batch.nonce,
+    });
+    const res = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "release", reason: "payload id mismatch", replacementTx: wrongId },
+    });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+  }
+
+  {
+    const { h, batch } = await stalled();
+    const replacementTx = putReplacement(h, batch, { to: batch.recipient });
+    const res = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "release", reason: "same recipient", replacementTx },
+    });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+  }
+
+  {
+    const { h, batch } = await stalled();
+    const replacementTx = putReplacement(h, batch, { to: other.address, finalityHeight: 200 });
+    const res = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "release", reason: "block mismatch", replacementTx },
+    });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+  }
+
+  {
+    const { h, batch } = await stalled();
+    h.chain.putTx(batch.tx, {
+      included: true,
+      failed: false,
+      finality: "pending",
+      confirmations: 1,
+    });
+    const replacementTx = putReplacement(h, batch, { to: other.address });
+    const res = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "release", reason: "original included", replacementTx },
+    });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+    const after = await h.service._loadState();
+    assert.equal(after.payoutBatches[batch.batchId].status, "paying");
+  }
+
+  {
+    const { h, batch } = await stalled();
+    const replacementTx = putReplacement(h, batch, { to: other.address });
+    const res = await h.callAdmin({
+      method: "POST",
+      path: "/v1/admin/batches/" + batch.batchId + "/recover",
+      body: { mode: "release", reason: "verified other recipient", replacementTx },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const after = await h.service._loadState();
+    assert.ok(after.auditLog.some((e) => e.action === "payout_batch_released" && e.details?.replacementTx === replacementTx));
+  }
+});
+
+test("failed on-chain payout stays unrepayable through appeal even with a replacement", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-failed-appeal");
+  h.setFailNextBroadcastUncertain(true);
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const state = await h.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  h.chain.putTx(batch.tx, {
+    included: true,
+    sender: h.signer.address,
+    amount: batch.amount,
+    nonce: batch.nonce,
+    failed: true,
+    finality: "NODE-CLAIMED FINAL",
+    confirmations: 5,
+  });
+  await h.callAdmin({ method: "POST", path: "/v1/admin/tick", body: {} });
+  const held = await h.service._loadState();
+  assert.equal(held.rewards[routine.rewardId].status, "held");
+  const appeal = await h.callApp({
+    method: "POST",
+    path: "/v1/actions/" + routine.reg.body.actionId + "/appeal",
+    session: routine.session,
+    body: { rewardId: routine.rewardId, reason: "payout failed" },
+  });
+  assert.equal(appeal.status, 202, JSON.stringify(appeal.body));
+  const otherKeys = generateTestnetKeypair();
+  const other = createTestnetSigner({ publicKey: otherKeys.publicKey, secretKey: otherKeys.secretKey });
+  const replacementTx = putReplacement(h, batch, { to: other.address });
+  const uphold = await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/reviews/" + routine.rewardId,
+    body: { decision: "uphold_appeal", replacementTx },
+  });
+  assert.equal(uphold.status, 409, JSON.stringify(uphold.body));
 });

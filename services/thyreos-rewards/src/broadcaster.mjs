@@ -144,22 +144,52 @@ export function createHttpsSubmitBroadcaster({
 async function readJson(fetchImpl, url, init, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let response;
   try {
-    response = await fetchImpl(url, { ...init, signal: controller.signal });
+    const response = await fetchImpl(url, { ...init, redirect: "manual", signal: controller.signal });
+    const text = await readBodyLimited(response, 64 * 1024);
+    let body = {};
+    try {
+      body = text ? JSON.parse(text) : {};
+    } catch {
+      body = {};
+    }
+    return { status: response.status, body, response };
   } catch (err) {
+    if (err?.code === "submit_uncertain" || err?.code === "submit_timeout") throw err;
     throw fail(err?.name === "AbortError" ? "submit_timeout" : "submit_uncertain", "Payout gateway request failed or timed out.", {
       retryable: true,
     });
   } finally {
     clearTimeout(timer);
   }
-  const text = await response.text();
-  let body = {};
-  try {
-    body = text ? JSON.parse(text) : {};
-  } catch {
-    body = {};
+}
+
+async function readBodyLimited(response, maxBytes) {
+  if (!response.body || typeof response.body.getReader !== "function") {
+    const text = await response.text();
+    if (new TextEncoder().encode(text).length > maxBytes) {
+      throw fail("submit_uncertain", "Payout gateway response body is too large.", { retryable: true });
+    }
+    return text;
   }
-  return { status: response.status, body, response };
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch {}
+      throw fail("submit_uncertain", "Payout gateway response body is too large.", { retryable: true });
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }
