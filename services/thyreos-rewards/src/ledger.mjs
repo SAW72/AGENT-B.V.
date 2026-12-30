@@ -55,7 +55,7 @@ import {
   sha256Hex,
   verifyMlDsa87,
 } from "./crypto.mjs";
-import { BOT_GATE_ACTIONS, computeBotGateCommitment, createRewardsBotGate } from "./botGateAdapter.mjs";
+import { BOT_GATE_ACTIONS, computeBotGateCommitment, createRewardsBotGate, pruneExpiredBotReplayRecords } from "./botGateAdapter.mjs";
 
 const LEGACY_STATE_KEY = "rewards_ledger_state_v1";
 const RECORD_PREFIX = "rewards:v2:";
@@ -3070,6 +3070,12 @@ export class RewardsService {
         poolRefreshFailed: summary.poolRefreshFailed,
         botGateUnavailable: summary.botGateUnavailable,
       });
+      try {
+        await pruneExpiredBotReplayRecords(this.storage, { now: this.now });
+      } catch {
+        // Pruning is maintenance. Keep the records and retry on a later regular tick.
+        // Do not change payout alarm scheduling.
+      }
       await this._saveState(state);
       return summary;
     });
@@ -4247,7 +4253,7 @@ export class RewardsService {
         new Set(["decision", "reason", "operatorAttestationOverride", "replacementTx"]),
         "admin review",
       );
-      if (!["approve", "reject", "hold", "cancel_abuse", "uphold_appeal"].includes(body.decision)) {
+      if (!["approve", "reject", "hold", "cancel_abuse", "uphold_appeal", "return_to_review"].includes(body.decision)) {
         throw new ApiError(400, "invalid_request", "Invalid review decision.");
       }
       const state = await this._loadState();
@@ -4332,6 +4338,101 @@ export class RewardsService {
         reward.status = REWARD_RULES[reward.rule].kind === "milestone" ? "review" : "pending";
         reward.reason = "appeal_upheld";
         this._rebindUniquenessIndexes(state, reward.actionId);
+      } else if (body.decision === "return_to_review") {
+        const mode = this.botGate?.mode;
+        if (mode === "off") {
+          throw new ApiError(409, "invalid_state", "Cannot return a held bot reward to review while BOT_GATE_MODE is off.");
+        }
+        if (mode !== "enforce" && mode !== "observe") {
+          throw new ApiError(503, "bot_gate_unconfigured", "Bot registration gate is unavailable.", { retryable: false });
+        }
+        if (body.operatorAttestationOverride !== undefined || body.replacementTx !== undefined) {
+          throw new ApiError(400, "invalid_request", "return_to_review accepts only decision and an optional reason.");
+        }
+        if (body.reason !== undefined) assertText(body.reason, "reason", 500);
+
+        if (reward.status === "review" && reward.reason === "bot_gate_returned_to_review") {
+          return this._formatReward(reward);
+        }
+        if (reward.status !== "held" || reward.reason !== "bot_gate_failed") {
+          throw new ApiError(409, "invalid_state", "Only rewards held for bot_gate_failed can be returned to review.");
+        }
+        if (!action) {
+          throw new ApiError(409, "invalid_state", "Action for this reward is missing.");
+        }
+        if (
+          payoutInFlight ||
+          reward.paidAtMs != null ||
+          Object.values(state.payoutBatches || {}).some(
+            (b) =>
+              Array.isArray(b.rewardIds) &&
+              b.rewardIds.includes(reward.rewardId) &&
+              (b.status === "paying" || b.status === "paid"),
+          ) ||
+          (await this._priorPayoutMayStillLand(state, reward))
+        ) {
+          throw new ApiError(409, "invalid_state", "Cannot return this reward to review because a payout may have landed or may still land.");
+        }
+        if (BigInt(reward.reservedAmount || "0") !== BigInt(reward.amount) || BigInt(reward.amount) <= 0n) {
+          throw new ApiError(409, "invalid_state", "The reward does not have its original reservation.");
+        }
+
+        const indexes = [];
+        if (action.underlyingKey) indexes.push([state.underlyingKeys, action.underlyingKey]);
+        if (action.tx) indexes.push([state.txToAction, PINNED_CHAIN_ID + ":" + action.tx]);
+        for (const [index, key] of indexes) {
+          if (index[key] && index[key] !== action.actionId) {
+            throw new ApiError(409, "duplicate_action", "Another action owns this reward's uniqueness index.");
+          }
+        }
+        for (const other of Object.values(state.actions)) {
+          if (other.actionId === action.actionId) continue;
+          const sameUnderlying = action.underlyingKey && other.underlyingKey === action.underlyingKey;
+          const sameTx = action.tx && other.tx === action.tx;
+          if ((sameUnderlying || sameTx) && this._actionStillCounts(state, other, reward.rewardId)) {
+            throw new ApiError(409, "duplicate_action", "Another action already registers this reward's action or transaction.");
+          }
+        }
+
+        let gate;
+        try {
+          gate = await this.botGate.checkStatus({
+            candidateAddresses: this._collectPartyKeys(state, { action, extraKeys: [action.payoutWallet] }),
+            nowMs,
+          });
+        } catch {
+          throw new ApiError(503, "bot_gate_unconfigured", "Bot registration gate is unavailable.", { retryable: false });
+        }
+        const failure = gate?.observedFailure || (gate?.ok === true ? null : gate);
+        if (!gate || gate.unconfigured || failure?.unconfigured) {
+          throw new ApiError(503, "bot_gate_unconfigured", failure?.reason || "Bot registration gate is unavailable.", {
+            retryable: false,
+          });
+        }
+        if (failure) {
+          throw new ApiError(
+            409,
+            "invalid_state",
+            "Return to review refused because the bot registration status check failed: " + (failure.reason || "unknown failure"),
+            { details: { gateCode: failure.code || "bot_gate_denied" } },
+          );
+        }
+
+        for (const [index, key] of indexes) {
+          if (!index[key]) index[key] = action.actionId;
+        }
+        reward.status = "review";
+        reward.reason = "bot_gate_returned_to_review";
+        reward.approvedAtMs = null;
+        if (reward.review) {
+          reward.review = {
+            holdUntilMs: reward.review.holdUntilMs ?? null,
+            holdUntil: reward.review.holdUntil ?? null,
+            decision: null,
+          };
+        } else {
+          reward.review = { holdUntilMs: null, holdUntil: null, decision: null };
+        }
       } else if (body.decision === "approve") {
         if (reward.status !== "review") {
           throw new ApiError(409, "invalid_state", "Only rewards in review can be approved.");
@@ -4408,6 +4509,14 @@ export class RewardsService {
         decision: body.decision,
         status: reward.status,
       };
+      if (body.decision === "return_to_review") {
+        auditDetails.previousStatus = "held";
+        auditDetails.previousReason = "bot_gate_failed";
+        auditDetails.reason = body.reason ?? null;
+        auditDetails.reservedAmount = reward.reservedAmount;
+        auditDetails.reservedMaxFee = reward.reservedMaxFee ?? "0";
+        auditDetails.botGateMode = this.botGate.mode;
+      }
       if (body.decision === "uphold_appeal") {
         const linked = reward.payoutBatchId ? state.payoutBatches[reward.payoutBatchId] : null;
         const released = Object.values(state.payoutBatches).find(

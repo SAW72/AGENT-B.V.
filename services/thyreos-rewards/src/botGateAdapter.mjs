@@ -434,6 +434,56 @@ export function createLedgerReplayStore(storage, { now = () => Date.now() } = {}
   };
 }
 
+export const REPLAY_PRUNE_LIMIT = 100;
+const REPLAY_PRUNE_CURSOR_KEY = "rewards-maintenance:bot-replay-prune";
+
+/**
+ * Delete a bounded page of expired replay records. The cursor advances across
+ * unexpired records too, so later records are eventually inspected.
+ * Records with missing or invalid timestamps are retained.
+ */
+export async function pruneExpiredBotReplayRecords(storage, { now = () => Date.now() } = {}) {
+  if (
+    !storage ||
+    typeof storage.get !== "function" ||
+    typeof storage.put !== "function" ||
+    typeof storage.listPage !== "function" ||
+    typeof storage.commit !== "function"
+  ) {
+    return { scanned: 0, deleted: 0 };
+  }
+  const saved = await storage.get(REPLAY_PRUNE_CURSOR_KEY);
+  const cursor =
+    saved && typeof saved.after === "string" && saved.after.startsWith(REPLAY_KEY_PREFIX) ? saved.after : null;
+  const page = await storage.listPage(REPLAY_KEY_PREFIX, {
+    limit: REPLAY_PRUNE_LIMIT,
+    ...(cursor ? { startAfter: cursor } : {}),
+  });
+  const entries = Object.entries(page || {}).slice(0, REPLAY_PRUNE_LIMIT);
+  const nowMs = now();
+  if (!Number.isFinite(nowMs)) return { scanned: entries.length, deleted: 0 };
+  const nowSec = Math.floor(nowMs / 1000);
+  const deletes = [];
+  for (const [key, entry] of entries) {
+    if (!key.startsWith(REPLAY_KEY_PREFIX)) continue;
+    if (!entry || typeof entry !== "object") continue;
+    const expires = entry.expiresAtSec;
+    const used = entry.usedAtSec;
+    if (!Number.isFinite(expires) || !Number.isFinite(used)) continue;
+    // Keep the record through its expiry second. Older records used a shorter
+    // lifetime, so also retain them for the full current lifetime after use.
+    const safeFrom = Math.max(expires + 1, used + DEFAULT_REPLAY_TTL_SECONDS);
+    if (nowSec >= safeFrom) deletes.push(key);
+  }
+  const next = entries.length === REPLAY_PRUNE_LIMIT ? entries[entries.length - 1][0] : null;
+  const puts = {};
+  if (next !== cursor) puts[REPLAY_PRUNE_CURSOR_KEY] = { after: next };
+  if (deletes.length > 0 || Object.keys(puts).length > 0) {
+    await storage.commit({ puts, deletes });
+  }
+  return { scanned: entries.length, deleted: deletes.length };
+}
+
 function parseDenylistJson(raw) {
   if (raw === undefined || raw === null || String(raw).trim() === "") {
     return [];

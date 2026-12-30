@@ -4,6 +4,17 @@
  * commit() writes and deletes many keys together so a ledger save is atomic.
  */
 
+function localListPage(entries, prefix, { limit, startAfter } = {}) {
+  const out = {};
+  const keys = [];
+  for (const key of entries.keys()) {
+    if (key.startsWith(prefix) && (!startAfter || key > startAfter)) keys.push(key);
+  }
+  keys.sort();
+  for (const key of keys.slice(0, limit)) out[key] = structuredClone(entries.get(key));
+  return out;
+}
+
 export class MemoryStorage {
   constructor() {
     this.map = new Map();
@@ -17,6 +28,9 @@ export class MemoryStorage {
   }
   async delete(key) {
     this.map.delete(key);
+  }
+  async listPage(prefix, options = {}) {
+    return localListPage(this.map, prefix, options);
   }
   async list(prefix = "") {
     const out = {};
@@ -45,6 +59,18 @@ export class DurableObjectStorageAdapter {
   }
   async delete(key) {
     await this.doStorage.delete(key);
+  }
+  async listPage(prefix, { limit, startAfter } = {}) {
+    if (!Number.isInteger(limit) || limit < 1) throw new Error("listPage requires a positive limit.");
+    const listed = await this.doStorage.list({
+      prefix,
+      limit,
+      ...(startAfter ? { startAfter } : {}),
+    });
+    const out = {};
+    const entries = listed instanceof Map ? listed.entries() : Object.entries(listed || {});
+    for (const [key, value] of entries) out[key] = value;
+    return out;
   }
   async list(prefix = "") {
     const listed = await this.doStorage.list({ prefix });
@@ -148,6 +174,14 @@ export async function createFileStorage(dirPath) {
       }
       delete cache[key];
       flush();
+    },
+    async listPage(prefix, options = {}) {
+      if (corrupted) {
+        throw Object.assign(new Error("Durable ledger state file missing or corrupted."), {
+          code: "storage_corrupted",
+        });
+      }
+      return localListPage(new Map(Object.entries(cache)), prefix, options);
     },
     async list(prefix = "") {
       if (corrupted) {
