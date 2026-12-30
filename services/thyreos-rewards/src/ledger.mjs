@@ -247,6 +247,27 @@ export class RewardsService {
     this._state = null;
   }
 
+  storageCommitIsAtomic() {
+    return typeof this.storage.commitIsAtomic === "function" && this.storage.commitIsAtomic() === true;
+  }
+
+  assertAtomicStorage() {
+    if (this.storageCommitIsAtomic()) return;
+    if (this.botGate.mode === "enforce") {
+      if (!this._atomicStorageRefusalLogged) {
+        this._atomicStorageRefusalLogged = true;
+        console.error("thyreos_rewards_atomic_storage_required: enforce mode requires atomic storage commits; refusing to run.");
+      }
+      throw new ApiError(503, "storage_unavailable", "Enforce mode requires atomic storage commits.", {
+        retryable: true,
+      });
+    }
+    if (!this._atomicStorageWarningLogged) {
+      this._atomicStorageWarningLogged = true;
+      console.error("thyreos_rewards_atomic_storage_unavailable: storage commits are not atomic; continuing because the bot gate is not enforcing.");
+    }
+  }
+
   enqueue(fn) {
     const run = this._queue.then(
       () => this._runQueued(fn),
@@ -261,6 +282,7 @@ export class RewardsService {
 
   async _runQueued(fn) {
     try {
+      this.assertAtomicStorage();
       return await fn();
     } catch (err) {
       // Drop unsaved in-memory mutations. The next load reads storage, which
@@ -1305,7 +1327,7 @@ export class RewardsService {
     });
   }
 
-  async createChallenge({ app, sessionToken, body }) {
+  async createChallenge({ app, sessionToken, body, idempotency = null }) {
     return this.enqueue(async () => {
       assertAllowedKeys(body, new Set(["purpose", "publicKey", "botGate"]), "challenge");
       const purpose = body.purpose;
@@ -1405,8 +1427,7 @@ export class RewardsService {
         expiresAt,
         used: false,
       };
-      await this._saveStateWithDeferredProof(state, createGateRes);
-      return {
+      const result = {
         status: 201,
         body: {
           challengeId,
@@ -1415,10 +1436,13 @@ export class RewardsService {
           expiresAt,
         },
       };
+      await this._rememberIdempotentReply(state, idempotency, result);
+      await this._saveStateWithDeferredProof(state, createGateRes);
+      return result;
     });
   }
 
-  async completeChallenge({ app, sessionToken, challengeId, body }) {
+  async completeChallenge({ app, sessionToken, challengeId, body, idempotency = null }) {
     return this.enqueue(async () => {
       assertAllowedKeys(body, new Set(["proofs", "botGate"]), "challenge completion");
       if (!Array.isArray(body.proofs) || body.proofs.length === 0 || body.proofs.length > 2) {
@@ -1512,8 +1536,7 @@ export class RewardsService {
           expiresAtMs,
           expiresAt,
         };
-        await this._saveStateWithDeferredProof(state, completeGateRes);
-        return {
+        const result = {
           status: 200,
           body: {
             purpose: "session",
@@ -1522,6 +1545,9 @@ export class RewardsService {
             expiresAt,
           },
         };
+        await this._rememberIdempotentReply(state, idempotency, result);
+        await this._saveStateWithDeferredProof(state, completeGateRes);
+        return result;
       }
 
       if (ch.purpose === "link_wallet") {
@@ -1537,8 +1563,7 @@ export class RewardsService {
           state.walletToBuilder[ch.targetAddress] = builder.builderId;
         }
         this._audit(state, builder.builderId, "wallet_linked", { wallet: ch.targetAddress, app });
-        await this._saveStateWithDeferredProof(state, completeGateRes);
-        return {
+        const result = {
           status: 200,
           body: {
             purpose: "link_wallet",
@@ -1548,6 +1573,9 @@ export class RewardsService {
             linkedWalletCount: builder.wallets.length,
           },
         };
+        await this._rememberIdempotentReply(state, idempotency, result);
+        await this._saveStateWithDeferredProof(state, completeGateRes);
+        return result;
       }
 
       const agentId = this._nextId(state, "agent", "agt");
@@ -1559,8 +1587,7 @@ export class RewardsService {
       };
       builder.agents.push(agentId);
       this._audit(state, builder.builderId, "agent_registered", { agentId, agentAddress: ch.targetAddress, app });
-      await this._saveStateWithDeferredProof(state, completeGateRes);
-      return {
+      const result = {
         status: 200,
         body: {
           purpose: "register_agent",
@@ -1569,6 +1596,9 @@ export class RewardsService {
           agentAddress: ch.targetAddress,
         },
       };
+      await this._rememberIdempotentReply(state, idempotency, result);
+      await this._saveStateWithDeferredProof(state, completeGateRes);
+      return result;
     });
   }
 
@@ -1621,6 +1651,18 @@ export class RewardsService {
         disclaimer: DISCLAIMER,
       };
     });
+  }
+
+  async _rememberIdempotentReply(state, idempotency, result) {
+    if (!idempotency) return;
+    state.idempotency[idempotency.key] = {
+      method: idempotency.method,
+      path: idempotency.path,
+      contentHash: idempotency.contentHash,
+      status: result.status,
+      body: await idempotency.seal(result.body),
+      createdAt: new Date(this.now()).toISOString(),
+    };
   }
 
   async _saveStateWithDeferredProof(state, gateRes) {
@@ -1758,7 +1800,7 @@ export class RewardsService {
     if (deletes.length > 0 || Object.keys(puts).length > 0) await this.storage.commit({ puts, deletes });
   }
 
-  async registerAction({ app, sessionToken, body }) {
+  async registerAction({ app, sessionToken, body, idempotency = null }) {
     return this.enqueue(async () => {
       assertAllowedKeys(
         body,
@@ -2354,17 +2396,18 @@ export class RewardsService {
         rules: plannedRewards.map((p) => p.rule),
         totalReserved: totalPlannedAmount.toString(),
       });
-      await this._saveStateWithDeferredProof(state, registerGateRes);
-      await this._clearRegistrationAttempts(attemptKeys);
-
-      return {
+      const result = {
         status: 201,
         body: this._formatAction(state, actionRecord, { includeRegistrationFields: true }),
       };
+      await this._rememberIdempotentReply(state, idempotency, result);
+      await this._saveStateWithDeferredProof(state, registerGateRes);
+      await this._clearRegistrationAttempts(attemptKeys);
+      return result;
     });
   }
 
-  async submitTransaction({ app, sessionToken, actionId, body }) {
+  async submitTransaction({ app, sessionToken, actionId, body, idempotency = null }) {
     return this.enqueue(async () => {
       const allowed =
         app === "migration"
@@ -2387,7 +2430,12 @@ export class RewardsService {
       const nowMs = this.now();
       if (action.tx) {
         if (action.tx === tx) {
-          return { status: 200, body: this._formatAction(state, action) };
+          const result = { status: 200, body: this._formatAction(state, action) };
+          if (idempotency) {
+            await this._rememberIdempotentReply(state, idempotency, result);
+            await this._saveState(state);
+          }
+          return result;
         }
         throw new ApiError(409, "submission_conflict", "A different transaction is already attached to this action.");
       }
@@ -2447,13 +2495,14 @@ export class RewardsService {
 
       this._audit(state, builder.builderId, "tx_submitted", { actionId, tx });
       await this._verifyActionLocked(state, action, nowMs);
+      const result = { status: 202, body: this._formatAction(state, action) };
+      await this._rememberIdempotentReply(state, idempotency, result);
       await this._saveStateWithDeferredProof(state, submitGateRes);
-
-      return { status: 202, body: this._formatAction(state, action) };
+      return result;
     });
   }
 
-  async submitEvidence({ app, sessionToken, actionId, body }) {
+  async submitEvidence({ app, sessionToken, actionId, body, idempotency = null }) {
     return this.enqueue(async () => {
       assertAllowedKeys(body, new Set(["agentEvidence", "milestoneEvidence", "botGate"]), "evidence");
       if (!body.agentEvidence && !body.milestoneEvidence) {
@@ -2591,9 +2640,10 @@ export class RewardsService {
         hasMilestone: Boolean(body.milestoneEvidence),
       });
       await this._verifyActionLocked(state, action, nowMs);
+      const result = { status: 202, body: this._formatAction(state, action) };
+      await this._rememberIdempotentReply(state, idempotency, result);
       await this._saveStateWithDeferredProof(state, evidenceGateRes);
-
-      return { status: 202, body: this._formatAction(state, action) };
+      return result;
     });
   }
 
@@ -2609,7 +2659,7 @@ export class RewardsService {
     });
   }
 
-  async appealReward({ app, sessionToken, actionId, body }) {
+  async appealReward({ app, sessionToken, actionId, body, idempotency = null }) {
     return this.enqueue(async () => {
       assertAllowedKeys(body, new Set(["rewardId", "reason", "botGate"]), "appeal");
       assertClientId(body.rewardId, "rewardId");
@@ -2662,8 +2712,10 @@ export class RewardsService {
         actionId,
         rewardId: reward.rewardId,
       });
+      const result = { status: 202, body: this._formatAction(state, action) };
+      await this._rememberIdempotentReply(state, idempotency, result);
       await this._saveStateWithDeferredProof(state, appealGateRes);
-      return { status: 202, body: this._formatAction(state, action) };
+      return result;
     });
   }
 

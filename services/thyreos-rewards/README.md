@@ -93,7 +93,9 @@ Paging uses the same signed route. The admin signature covers the path and query
 
 In enforce mode, action registration verifies the bot proof, including refusing a proof that was already used, before the pool balance, height, and sender nonce reads. The proof is recorded as used only after those reads and the other registration checks succeed, immediately before the reservation is saved. A failed chain read therefore returns its retryable `503` without using up the proof, and the same proof can be retried. Recording the proof is the existing check-and-write, serialized by the Durable Object queue, so two simultaneous requests cannot both use one proof. If recording the proof fails, nothing is registered. The used proof and the reservation are saved in one storage write. If that commit fails, neither the proof record nor the reservation is saved, and the same proof can be retried. The final re-check before saving covers replay only.
 
-Registration attempts that reach the pool, height, or nonce reads and do not succeed are limited to 5 in 10 minutes (`REGISTRATION_CHAIN_ATTEMPT_LIMIT`, `REGISTRATION_CHAIN_ATTEMPT_WINDOW_MS`), counted separately per builder and per verified bot address. With the bot gate off, only the builder count applies. The attempt is stored before those chain reads, so a later `503` still counts. If that counter cannot be stored, the request is refused with `503 storage_unavailable` before any chain read. A successful registration clears the builder and verified-bot counters. A refused attempt returns `429 rate_limited` with `retryable: true`, `details.retryAfterSeconds`, and a `Retry-After` header, and it does not use up the proof or extend the wait. The bot proof stays valid for about 600 seconds, so retries of the same proof were already limited by that window. New proofs, new sessions, and gate-off registrations were not limited.
+Registration attempts that reach the pool, height, or nonce reads and do not succeed are limited to 5 in 10 minutes (`REGISTRATION_CHAIN_ATTEMPT_LIMIT`, `REGISTRATION_CHAIN_ATTEMPT_WINDOW_MS`), counted separately per builder and per verified bot address. With the bot gate off, only the builder count applies. The attempt is stored before those chain reads, so a later `503` still counts. If that counter cannot be stored, the request is refused with `503 storage_unavailable` before any chain read. A successful registration clears the builder and verified-bot counters. A refused attempt returns `429 rate_limited` with `retryable: true`, `details.retryAfterSeconds`, and a `Retry-After` header, and it does not use up the proof or extend the wait. A bot proof is accepted within 300 seconds either side of its timestamp (`DEFAULT_PROOF_SKEW_SECONDS`), so a proof stamped with the current time lasts about 300 seconds, not 600. A builder who waits out the 10-minute retry limit will usually need a new proof. New proofs, new sessions, and gate-off registrations are limited by this retry limit.
+
+The successful reply for an `Idempotency-Key` is saved in the same storage commit as the ledger change, including the early duplicate-submission reply. If that commit fails, neither the change nor the reply is stored, and in enforce mode the proof stays usable. A later retry with the same key returns the original successful reply with `idempotency-replayed: true` and does not run the route again. In enforce mode, storage that does not provide an atomic commit is refused with `503 storage_unavailable` before anything is written. `MemoryStorage` and `FileStorage` declare that their commits are atomic. Durable Object storage is atomic only when `transaction()` is present.
 
 Roster and attestor-key KV reads time out after 3000 ms (`BOT_GATE_KV_READ_TIMEOUT_MS`). A timeout is treated as an unreadable gate configuration: enforce mode returns `503 bot_gate_unconfigured` and does not register or use up a proof, and observe mode records an observed failure without blocking. A late KV reply after the timeout is ignored and cannot fill the attestor-key cache. Stamp-store reads, including KV get and list, are also covered. All stamp-store reads in one rewards gate check share a single 3000 ms deadline, starting with the first stamp-store read, across every lookup and every matched key. A stamp-store timeout is an unreadable gate, not a missing stamp. Roster and attestor-key reads run in parallel before the stamp-store reads, so one gate check waits at most about 6000 ms on these timeouts. In enforce mode, a payout cycle stops its payout checks at the first unreadable-gate result.
 
@@ -204,3 +206,54 @@ Expected `botProof.action` values by route:
 - `POST /v1/actions/{actionId}/submission`: `rewards:action:submit`
 - `POST /v1/actions/{actionId}/evidence`: `rewards:action:evidence`
 - `POST /v1/actions/{actionId}/appeal`: `rewards:action:appeal`
+
+## Known issues
+
+- In observe mode the proof is recorded during verification, before the later save, so a failed save can leave the proof used.
+- If the replay store is not the ledger storage, the proof is still written separately before the ledger save. The worker builds both on the same Durable Object storage.
+- In off and observe modes, Durable Object storage without `transaction()` still falls back to separate writes and can leave a partial ledger change.
+- The app auth nonce is saved before the route runs. A failed route commit leaves that nonce used, so a retry needs a new app signature. It does not use up the bot proof.
+
+## Before turning the bot gate on
+
+Before `BOT_GATE_MODE` is set to `enforce`, confirm on a test deployment that a failed save rolls back. Keep `LIVE_PAYOUT_ENABLED` set to `false`, and confirm the rewards Worker's `wrangler.jsonc` declares its Durable Object class in `new_sqlite_classes`. Do not turn enforce on if `transaction()` is missing, because enforce refuses to run in that case. No real funds are needed: the check is about storage, not payouts.
+
+The standalone check Worker in `checks/rollback/` has its own Worker name and its own SQLite-backed Durable Object, and it uses only its own storage. It is not part of the rewards Worker's build or CI tests. It calls the real `DurableObjectStorageAdapter.commit()` with 130 new keys and a delete of an existing key. The second chunk contains a function, which Durable Object storage refuses to clone. A separate valid commit runs first as a control. The adapter performs deletes after all puts, so this check verifies that the new keys roll back and that the existing key remains; the control verifies that a successful commit deletes that key.
+
+Run the following commands with Wrangler 4 from the repository root. `wrangler` below means an already installed Wrangler; use `npx wrangler@4.177.0` if it is not installed. The check was run locally with Wrangler 4.177.0.
+
+1. Run it locally:
+
+   ```bash
+   wrangler dev --config services/thyreos-rewards/checks/rollback/wrangler.jsonc --local --ip 127.0.0.1 --port 8787
+   ```
+
+   In another terminal, call it, then stop the local server with Ctrl+C:
+
+   ```bash
+   curl -sS -X POST http://127.0.0.1:8787/
+   ```
+
+   A local pass does not replace the run on the test deployment.
+
+2. After getting approval for this deploy, as for any other deploy, sign in to the test Cloudflare account and deploy only the check Worker:
+
+   ```bash
+   wrangler deploy --config services/thyreos-rewards/checks/rollback/wrangler.jsonc
+   ```
+
+3. Call the deployed check Worker, using the `workers.dev` URL that the deploy printed:
+
+   ```bash
+   curl -sS -X POST https://thyreos-rewards-rollback-check.<account-subdomain>.workers.dev/
+   ```
+
+   Expect the response to contain `"pass": true`, with `"transactionExists": true`, `"commitThrew": true`, `"remainingNewKeys": 0`, `"existingKeySurvived": true`, `"firstChunkWritten": true`, and `"cleanedUp": true`. The `control` object must also contain `"pass": true`. If the overall `pass` is not `true`, do not turn the bot gate on.
+
+4. Delete the check Worker, whether the check passed or failed:
+
+   ```bash
+   wrangler delete thyreos-rewards-rollback-check --config services/thyreos-rewards/checks/rollback/wrangler.jsonc
+   ```
+
+   Confirm the prompt when asked.

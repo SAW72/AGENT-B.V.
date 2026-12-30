@@ -80,11 +80,33 @@ export class RewardsLedgerDO {
   }
 
   async fetch(request) {
+    try {
+      this.service.assertAtomicStorage();
+    } catch (err) {
+      return new Response(JSON.stringify({
+        error: {
+          code: err.code || "storage_unavailable",
+          message: err.message,
+          retryable: Boolean(err.retryable),
+        },
+      }), {
+        status: err.status || 503,
+        headers: {
+          "cache-control": "no-store",
+          "content-type": "application/json; charset=utf-8",
+        },
+      });
+    }
     await this.ensureAlarm();
     return this.handler(request);
   }
 
   async alarm() {
+    try {
+      this.service.assertAtomicStorage();
+    } catch {
+      return;
+    }
     const now = Date.now();
     let summary = null;
     try {

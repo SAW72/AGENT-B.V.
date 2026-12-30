@@ -39,6 +39,9 @@ export class MemoryStorage {
     }
     return out;
   }
+  commitIsAtomic() {
+    return true;
+  }
   async commit({ puts = {}, deletes = [] } = {}) {
     for (const key of deletes) this.map.delete(key);
     for (const [key, value] of Object.entries(puts)) {
@@ -81,6 +84,9 @@ export class DurableObjectStorageAdapter {
     }
     for (const [key, value] of Object.entries(listed || {})) out[key] = value;
     return out;
+  }
+  commitIsAtomic() {
+    return typeof this.doStorage.transaction === "function";
   }
   async commit({ puts = {}, deletes = [] } = {}) {
     const write = async (storage) => {
@@ -194,6 +200,9 @@ export async function createFileStorage(dirPath) {
         if (key.startsWith(prefix)) out[key] = structuredClone(value);
       }
       return out;
+    },
+    commitIsAtomic() {
+      return true;
     },
     async commit({ puts = {}, deletes = [] } = {}) {
       assertWritable();

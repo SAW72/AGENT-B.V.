@@ -1,0 +1,21 @@
+{
+  "name": "thyreos-rewards-rollback-check",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ROLLBACK_CHECK",
+        "class_name": "RollbackCheckDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RollbackCheckDO"]
+    }
+  ]
+}
