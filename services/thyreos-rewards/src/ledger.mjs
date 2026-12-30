@@ -55,6 +55,7 @@ import {
   sha256Hex,
   verifyMlDsa87,
 } from "./crypto.mjs";
+import { BOT_GATE_ACTIONS, createRewardsBotGate } from "./botGateAdapter.mjs";
 
 const LEGACY_STATE_KEY = "rewards_ledger_state_v1";
 const RECORD_PREFIX = "rewards:v2:";
@@ -223,6 +224,7 @@ export class RewardsService {
     signer = null,
     broadcaster = null,
     poolAddresses = null,
+    botGate = null,
     now = () => Date.now(),
   }) {
     this.storage = storage;
@@ -230,6 +232,10 @@ export class RewardsService {
     this.signer = signer;
     this.broadcaster = broadcaster;
     this.poolAddresses = poolAddresses || {};
+    this.botGate =
+      botGate && typeof botGate.checkRequest === "function" && typeof botGate.checkStatus === "function"
+        ? botGate
+        : createRewardsBotGate(botGate || { mode: "off" });
     this.now = now;
     this._queue = Promise.resolve();
     this._inFlightIdem = new Set();
@@ -1104,6 +1110,118 @@ export class RewardsService {
 
   // ---------------- Public App Endpoints ----------------
 
+  _collectPartyKeys(state, { builder = null, action = null, extraKeys = [] } = {}) {
+    const out = new Set();
+    const add = (raw) => {
+      const addr = normalizeHex(raw, 32);
+      if (addr && !isAllZeroHex(addr)) out.add(addr);
+    };
+    for (const k of extraKeys || []) add(k);
+    if (action) {
+      add(action.sender);
+      add(action.payoutWallet);
+      add(action.botGateAddress);
+      if (Array.isArray(action.proofKeyAddresses)) {
+        for (const k of action.proofKeyAddresses) add(k);
+      }
+      if (action.agentId) {
+        const ag = state.agents[action.agentId];
+        if (ag) add(ag.agentAddress);
+      }
+    }
+    const resolvedBuilder = builder || (action ? state.builders[action.builderId] : null);
+    if (resolvedBuilder) {
+      add(resolvedBuilder.payoutWallet);
+      if (Array.isArray(resolvedBuilder.wallets)) {
+        for (const w of resolvedBuilder.wallets) add(w);
+      }
+      if (Array.isArray(resolvedBuilder.agents)) {
+        for (const aid of resolvedBuilder.agents) {
+          const ag = state.agents[aid];
+          if (ag) add(ag.agentAddress);
+        }
+      }
+    }
+    return [...out];
+  }
+
+  async _enforceBotGateRequest(state, { candidateAddresses, botGate, expectedAction, nowMs, actor, context }) {
+    let res;
+    try {
+      res = await this.botGate.checkRequest({
+        candidateAddresses,
+        botGate,
+        expectedAction,
+        nowMs,
+      });
+    } catch (err) {
+      if (err && typeof err.status === "number") {
+        throw new ApiError(err.status, err.code || "invalid_request", err.message);
+      }
+      throw err;
+    }
+    if (res.observedFailure) {
+      this._audit(state, actor || "system", "bot_gate_observe_failed", {
+        context,
+        expectedAction,
+        code: res.observedFailure.code,
+        reason: res.observedFailure.reason,
+        matchedKeys: res.observedFailure.matchedKeys || [],
+      });
+      return res;
+    }
+    if (!res.ok) {
+      if (res.unconfigured) {
+        throw new ApiError(503, "bot_gate_unconfigured", res.reason, { retryable: false });
+      }
+      if (res.code === "signing_key_refused") {
+        throw new ApiError(400, "signing_key_refused", res.reason);
+      }
+      throw new ApiError(403, "bot_gate_denied", res.reason, {
+        details: { gateCode: res.code },
+      });
+    }
+    return res;
+  }
+
+  async _checkBotGateStatus(state, { candidateAddresses, nowMs, actor, context, details = {} }) {
+    const res = await this.botGate.checkStatus({
+      candidateAddresses,
+      nowMs,
+    });
+    if (res.observedFailure) {
+      this._audit(state, actor || "system", "bot_gate_observe_failed", {
+        context,
+        ...details,
+        code: res.observedFailure.code,
+        reason: res.observedFailure.reason,
+        matchedKeys: res.observedFailure.matchedKeys || [],
+      });
+      return { ok: true, observed: true, matchedKeys: res.matchedKeys || [] };
+    }
+    return res;
+  }
+
+  async _checkBatchBotGateStatus(state, batch, nowMs, context) {
+    const keys = new Set();
+    const rec = normalizeHex(batch.recipient, 32);
+    if (rec && !isAllZeroHex(rec)) keys.add(rec);
+    for (const rid of batch.rewardIds || []) {
+      const reward = state.rewards[rid];
+      const action = reward ? state.actions[reward.actionId] : null;
+      if (action) {
+        for (const k of this._collectPartyKeys(state, { action })) keys.add(k);
+      }
+    }
+    return this._checkBotGateStatus(state, {
+      candidateAddresses: [...keys],
+      nowMs,
+      actor: "system",
+      context,
+      details: { batchId: batch.batchId, tx: batch.tx },
+    });
+  }
+
   async getRules() {
     return this.enqueue(async () => {
       const state = await this._loadState();
@@ -1145,7 +1263,7 @@ export class RewardsService {
 
   async createChallenge({ app, sessionToken, body }) {
     return this.enqueue(async () => {
-      assertAllowedKeys(body, new Set(["purpose", "publicKey"]), "challenge");
+      assertAllowedKeys(body, new Set(["purpose", "publicKey", "botGate"]), "challenge");
       const purpose = body.purpose;
       if (!["session", "link_wallet", "register_agent"].includes(purpose)) {
         throw new ApiError(400, "invalid_request", "Invalid challenge purpose.");
@@ -1196,6 +1314,15 @@ export class RewardsService {
         }
       }
 
+      await this._enforceBotGateRequest(state, {
+        candidateAddresses: this._collectPartyKeys(state, { builder, extraKeys: [targetAddress] }),
+        botGate: body.botGate,
+        expectedAction: BOT_GATE_ACTIONS.challengeCreate,
+        nowMs,
+        actor: builder.builderId,
+        context: "create_challenge",
+      });
+
       const challengeId = this._nextId(state, "challenge", "ch");
       const expiresAtMs = nowMs + CHALLENGE_TTL_MS;
       const expiresAt = new Date(expiresAtMs).toISOString();
@@ -1240,7 +1367,7 @@ export class RewardsService {
 
   async completeChallenge({ app, sessionToken, challengeId, body }) {
     return this.enqueue(async () => {
-      assertAllowedKeys(body, new Set(["proofs"]), "challenge completion");
+      assertAllowedKeys(body, new Set(["proofs", "botGate"]), "challenge completion");
       if (!Array.isArray(body.proofs) || body.proofs.length === 0 || body.proofs.length > 2) {
         throw new ApiError(400, "invalid_request", "proofs must be a non-empty array of signature proofs.");
       }
@@ -1287,6 +1414,18 @@ export class RewardsService {
       if (ch.purpose !== "session" && !verifiedAddresses.has(ch.targetAddress)) {
         throw new ApiError(401, "invalid_proof", "Target wallet or agent signature is required.");
       }
+
+      await this._enforceBotGateRequest(state, {
+        candidateAddresses: this._collectPartyKeys(state, {
+          builder,
+          extraKeys: [...verifiedAddresses, ch.targetAddress, ch.payoutWallet],
+        }),
+        botGate: body.botGate,
+        expectedAction: BOT_GATE_ACTIONS.challengeComplete,
+        nowMs,
+        actor: builder.builderId,
+        context: "complete_challenge",
+      });
 
       if (ch.purpose === "link_wallet") {
         const existingOwner = state.walletToBuilder[ch.targetAddress];
@@ -1435,6 +1574,7 @@ export class RewardsService {
           "milestones",
           "acceptPartial",
           "details",
+          "botGate",
         ]),
         "action registration",
       );
@@ -1502,6 +1642,19 @@ export class RewardsService {
       if (uniqueMilestones.length > 0 && !agentId) {
         throw new ApiError(400, "invalid_request", "Milestones B1 to B4 require a registered agentId.");
       }
+
+      const registerGateNowMs = this.now();
+      const registerGateRes = await this._enforceBotGateRequest(state, {
+        candidateAddresses: this._collectPartyKeys(state, {
+          builder,
+          extraKeys: [sender, agentId ? state.agents[agentId]?.agentAddress : null],
+        }),
+        botGate: body.botGate,
+        expectedAction: BOT_GATE_ACTIONS.actionRegister,
+        nowMs: registerGateNowMs,
+        actor: builder.builderId,
+        context: "register_action",
+      });
 
       const activeFirst = Object.values(state.rewards).find(
         (r) =>
@@ -1953,6 +2106,8 @@ export class RewardsService {
         underlyingId,
         agentId,
         agentTask,
+        botGateAddress: registerGateRes.verifiedBot?.botAddress || null,
+        proofKeyAddresses: [],
         details: normalizedDetails,
         bindingRecord,
         stamp,
@@ -1993,8 +2148,8 @@ export class RewardsService {
     return this.enqueue(async () => {
       const allowed =
         app === "migration"
-          ? new Set(["networkId", "chainId", "tx", "sourceTx"])
-          : new Set(["networkId", "chainId", "tx"]);
+          ? new Set(["networkId", "chainId", "tx", "sourceTx", "botGate"])
+          : new Set(["networkId", "chainId", "tx", "botGate"]);
       assertAllowedKeys(body, allowed, "submission");
       assertPinnedNetwork(body);
       const tx = normalizeHex(body.tx, 32);
@@ -2021,6 +2176,15 @@ export class RewardsService {
       if (currentStatus === "expired" || nowMs > action.expiresAtMs) {
         throw new ApiError(410, "expired", "Action registration expired before submission.");
       }
+
+      await this._enforceBotGateRequest(state, {
+        candidateAddresses: this._collectPartyKeys(state, { builder, action }),
+        botGate: body.botGate,
+        expectedAction: BOT_GATE_ACTIONS.actionSubmit,
+        nowMs,
+        actor: builder.builderId,
+        context: "submit_transaction",
+      });
 
       if (app === "migration" && body.sourceTx !== undefined && body.sourceTx !== null) {
         if (action.details.sourceTx && action.details.sourceTx !== body.sourceTx) {
@@ -2065,7 +2229,7 @@ export class RewardsService {
 
   async submitEvidence({ app, sessionToken, actionId, body }) {
     return this.enqueue(async () => {
-      assertAllowedKeys(body, new Set(["agentEvidence", "milestoneEvidence"]), "evidence");
+      assertAllowedKeys(body, new Set(["agentEvidence", "milestoneEvidence", "botGate"]), "evidence");
       if (!body.agentEvidence && !body.milestoneEvidence) {
         throw new ApiError(400, "invalid_request", "Provide agentEvidence, milestoneEvidence, or both.");
       }
@@ -2080,6 +2244,7 @@ export class RewardsService {
       }
       const nowMs = this.now();
       let pendingAgentEvidence = null;
+      let evidenceProofAddress = null;
 
       if (body.agentEvidence) {
         if (!action.agentId || !action.agentTask) {
@@ -2129,6 +2294,7 @@ export class RewardsService {
         if (!ok) {
           throw new ApiError(401, "invalid_proof", "Agent evidence ML-DSA-87 signature is invalid.");
         }
+        evidenceProofAddress = deriveThyreosAddress(pkHex);
         pendingAgentEvidence = {
           verified: true,
           taskId: ev.taskId,
@@ -2161,6 +2327,25 @@ export class RewardsService {
         };
       }
 
+      await this._enforceBotGateRequest(state, {
+        candidateAddresses: this._collectPartyKeys(state, {
+          builder,
+          action,
+          extraKeys: evidenceProofAddress ? [evidenceProofAddress] : [],
+        }),
+        botGate: body.botGate,
+        expectedAction: BOT_GATE_ACTIONS.actionEvidence,
+        nowMs,
+        actor: builder.builderId,
+        context: "submit_evidence",
+      });
+
+      if (evidenceProofAddress) {
+        if (!Array.isArray(action.proofKeyAddresses)) action.proofKeyAddresses = [];
+        if (!action.proofKeyAddresses.includes(evidenceProofAddress)) {
+          action.proofKeyAddresses.push(evidenceProofAddress);
+        }
+      }
       if (pendingAgentEvidence) action.agentEvidence = pendingAgentEvidence;
       if (pendingMilestoneEvidence) action.milestoneEvidence = pendingMilestoneEvidence;
 
@@ -2190,7 +2375,7 @@ export class RewardsService {
 
   async appealReward({ app, sessionToken, actionId, body }) {
     return this.enqueue(async () => {
-      assertAllowedKeys(body, new Set(["rewardId", "reason"]), "appeal");
+      assertAllowedKeys(body, new Set(["rewardId", "reason", "botGate"]), "appeal");
       assertClientId(body.rewardId, "rewardId");
       assertText(body.reason, "reason", 1000);
       const state = await this._loadState();
@@ -2216,6 +2401,15 @@ export class RewardsService {
           "Only held rewards or rewards cancelled for confirmed abuse can be appealed.",
         );
       }
+      await this._enforceBotGateRequest(state, {
+        candidateAddresses: this._collectPartyKeys(state, { builder, action }),
+        botGate: body.botGate,
+        expectedAction: BOT_GATE_ACTIONS.actionAppeal,
+        nowMs: this.now(),
+        actor: builder.builderId,
+        context: "appeal_reward",
+      });
+
       reward.appealUsed = true;
       reward.appeal = {
         reason: body.reason,
@@ -2418,6 +2612,7 @@ export class RewardsService {
         hotWalletNeedsTopUp: false,
         lowPoolAlert: false,
         poolRefreshFailed: false,
+        botGateUnavailable: false,
       };
 
       // 1. Expiration sweep for unused reservations (> 1 hour)
@@ -2545,6 +2740,20 @@ export class RewardsService {
             this._auditRetryRefusalOnce(state, batch, refusal);
             break;
           }
+          const retryGate = await this._checkBatchBotGateStatus(state, batch, nowMs, "payout_retry");
+          if (!retryGate.ok) {
+            if (retryGate.unconfigured) {
+              summary.botGateUnavailable = true;
+              stopSubmits = true;
+              deferredByPace = false;
+              break;
+            }
+            batch.submitRefused = true;
+            this._auditRetryRefusalOnce(state, batch, "bot_gate_failed");
+            stopSubmits = true;
+            deferredByPace = false;
+            break;
+          }
           const signedRetry = batch.signedTx;
           try {
             this._assertRebroadcastPinned(batch, signedRetry);
@@ -2627,6 +2836,7 @@ export class RewardsService {
                 break;
               }
               const rewardList = [];
+              let gateBlockedCycle = false;
               for (const r of groupedRewards) {
                 const action = state.actions[r.actionId];
                 if (!action || this._isPartyDenylisted(state, action)) {
@@ -2634,8 +2844,35 @@ export class RewardsService {
                   r.reason = "attestation_or_denylist_failed";
                   continue;
                 }
+                const payGate = await this._checkBotGateStatus(state, {
+                  candidateAddresses: this._collectPartyKeys(state, { action, extraKeys: [recipient] }),
+                  nowMs,
+                  actor: "system",
+                  context: "payout_sign",
+                  details: { rewardId: r.rewardId, actionId: r.actionId },
+                });
+                if (!payGate.ok) {
+                  if (payGate.unconfigured) {
+                    summary.botGateUnavailable = true;
+                    stopSubmits = true;
+                    deferredByPace = false;
+                    gateBlockedCycle = true;
+                    break;
+                  }
+                  r.status = "held";
+                  r.reason = "bot_gate_failed";
+                  this._audit(state, "system", "payout_bot_gate_blocked", {
+                    rewardId: r.rewardId,
+                    actionId: r.actionId,
+                    code: payGate.code,
+                    reason: payGate.reason,
+                    matchedKeys: payGate.matchedKeys || [],
+                  });
+                  continue;
+                }
                 rewardList.push(r);
               }
+              if (gateBlockedCycle) break;
               if (rewardList.length === 0) continue;
               const totalAmt = rewardList.reduce((s, r) => s + BigInt(r.amount), 0n);
               if (totalAmt > availableHot) {
@@ -2743,6 +2980,7 @@ export class RewardsService {
         deferredByPace: typeof deferredByPace === "boolean" ? deferredByPace : false,
         livePayoutDisabled: summary.livePayoutDisabled,
         poolRefreshFailed: summary.poolRefreshFailed,
+        botGateUnavailable: summary.botGateUnavailable,
       });
       await this._saveState(state);
       return summary;
@@ -2805,6 +3043,7 @@ export class RewardsService {
         },
         signerAddress: this.signer?.address ?? null,
         livePayoutEnabled: Boolean(this.broadcaster?.liveEnabled),
+        botGate: this.botGate.describeStatus(),
         reviewQueueCount: reviewCount,
         recentAudit: state.auditLog.slice(-20),
       };
@@ -3170,7 +3409,7 @@ export class RewardsService {
 
   _payoutFollowUpAt(state, nowMs, flags) {
     if (state.paused || state.season?.status !== "open") return null;
-    if (!this.broadcaster?.liveEnabled || flags.livePayoutDisabled || flags.poolRefreshFailed) return null;
+    if (!this.broadcaster?.liveEnabled || flags.livePayoutDisabled || flags.poolRefreshFailed || flags.botGateUnavailable) return null;
     if (!flags.deferredByPace) return null;
     const blocker = this.signer ? this._lowestUnadmitted(state, this.signer.address) : null;
     const retryEligible = Boolean(
@@ -3828,6 +4067,18 @@ export class RewardsService {
       if (refusal) {
         throw new ApiError(409, "invalid_state", "Rebroadcast refused.");
       }
+      const rebroadcastGate = await this._checkBatchBotGateStatus(state, batch, nowMs, "payout_rebroadcast");
+      if (!rebroadcastGate.ok) {
+        if (rebroadcastGate.unconfigured) {
+          throw new ApiError(503, "bot_gate_unconfigured", rebroadcastGate.reason, { retryable: false });
+        }
+        throw new ApiError(
+          409,
+          "invalid_state",
+          "Rebroadcast refused because a roster bot failed the bot registration gate: " + rebroadcastGate.reason,
+          { details: { gateCode: rebroadcastGate.code } },
+        );
+      }
       if (!this.broadcaster) {
         throw new ApiError(503, "live_payout_disabled", "Payout broadcaster is not configured.");
       }
@@ -4035,6 +4286,24 @@ export class RewardsService {
             409,
             "invalid_state",
             "Trusted Agent BV attestation is missing, expired, denied, or revoked.",
+          );
+        }
+        const approveGate = await this._checkBotGateStatus(state, {
+          candidateAddresses: this._collectPartyKeys(state, { action }),
+          nowMs,
+          actor: "operator:" + operatorId,
+          context: "review_approve",
+          details: { rewardId, actionId: reward.actionId },
+        });
+        if (!approveGate.ok) {
+          if (approveGate.unconfigured) {
+            throw new ApiError(503, "bot_gate_unconfigured", approveGate.reason, { retryable: false });
+          }
+          throw new ApiError(
+            409,
+            "invalid_state",
+            "Approval refused because a roster bot failed the bot registration gate: " + approveGate.reason,
+            { details: { gateCode: approveGate.code } },
           );
         }
         reward.review.decision = "approved";

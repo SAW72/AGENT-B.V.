@@ -1,0 +1,941 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
+import { signAdminRequest, signAppRequest } from "../src/auth.mjs";
+import { createRewardsHttpHandler } from "../src/http.mjs";
+import { RewardsService } from "../src/ledger.mjs";
+import { MemoryStorage } from "../src/storage.mjs";
+import { createTestnetSigner } from "../src/signer.mjs";
+import { PINNED_CHAIN_ID, PINNED_NETWORK_ID, REWARDS_SIGN_CONTEXT } from "../src/constants.mjs";
+import {
+  bytesToHex,
+  canonicalJson,
+  computeActionCommitment,
+  deriveThyreosAddress,
+  hexToBytes,
+  hmacSha256Hex,
+  randomHex,
+  sha256Hex,
+  signMlDsa87,
+} from "../src/crypto.mjs";
+import {
+  BOT_GATE_ACTIONS,
+  buildRewardsBotGateFromEnv,
+  createLedgerReplayStore,
+  createRewardsBotGate,
+  createSnapshotRosterStore,
+  decodeAttestorKeyFromBase64,
+  decodeAttestorKeyValue,
+  parseBotGateMode,
+} from "../src/botGateAdapter.mjs";
+
+import { createSnapshotStampStore } from "../../../bot_registration/src/stampStore.mjs";
+import { issueBotStamps, signedStampMessage, STAMP_CONTEXT } from "../../../bot_registration/src/botBatchIssuer.mjs";
+import { createBotAuthProof } from "../../../bot_registration/src/botGate.mjs";
+import { BASE_SEPOLIA_ERC8004_REGISTRY } from "../../../bot_registration/src/botIdentity.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const NOW_MS = Date.UTC(2026, 11, 29, 12, 0, 0);
+const NOW_SEC = Math.floor(NOW_MS / 1000);
+
+function generateWallet() {
+  const keys = ml_dsa87.keygen();
+  const publicKeyHex = bytesToHex(keys.publicKey);
+  const address = deriveThyreosAddress(keys.publicKey);
+  return {
+    publicKey: keys.publicKey,
+    secretKey: keys.secretKey,
+    publicKeyHex,
+    address,
+    addressHex: address,
+  };
+}
+
+function toBase64(bytes) {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function signRewardsMsg(wallet, message) {
+  return bytesToHex(signMlDsa87(wallet.secretKey, wallet.publicKey, message, REWARDS_SIGN_CONTEXT));
+}
+
+function signStampFn(attestor) {
+  return async (message, contextLabel) => {
+    const context = new TextEncoder().encode(contextLabel || STAMP_CONTEXT);
+    return ml_dsa87.sign(message, attestor.secretKey, { context });
+  };
+}
+
+function memoryAnchor() {
+  const txs = new Map();
+  let n = 0;
+  return {
+    async submitZeroAmountAnchor({ commitmentHex }) {
+      n += 1;
+      const tx = n.toString(16).padStart(64, "a");
+      txs.set(tx, { tx, included: true, commitment: commitmentHex, blockHeight: 100 + n });
+      return { ok: true, tx };
+    },
+    async getTransaction(txHash) {
+      return txs.get(txHash) || { tx: txHash, included: false };
+    },
+  };
+}
+
+async function issueSyntheticStamp({ profileId, botWallet, attestor, store, nowSec = NOW_SEC, ttlSeconds = 86400, sequence = undefined, priorSequence = undefined, denied = false }) {
+  const reg = {
+    profileId,
+    name: "Synthetic " + profileId,
+    chainId: 84532,
+    to: "0x" + BASE_SEPOLIA_ERC8004_REGISTRY,
+    from: "0x1111111111111111111111111111111111111111",
+    value: "0",
+    dryRun: { call: {} },
+  };
+  const issued = await issueBotStamps({
+    registrations: [reg],
+    baseAgentIds: { [profileId]: 101 },
+    botVerifyingKeys: { [profileId]: botWallet.publicKeyHex },
+    attestorVerifyingKeyHex: attestor.publicKeyHex,
+    signStamp: signStampFn(attestor),
+    anchorSubmitter: memoryAnchor(),
+    store,
+    now: nowSec,
+    ttlSeconds,
+    sequence,
+    priorSequence,
+    denied,
+  });
+  assert.equal(issued.counts.issued, 1);
+  return await store.loadStampByBotAddress(botWallet.address);
+}
+
+function makeBotGateProof(botWallet, action, nowMs = NOW_MS) {
+  return {
+    botPublicKeyHex: botWallet.publicKeyHex,
+    botProof: createBotAuthProof({
+      botWallet,
+      action,
+      nonce: randomHex(16),
+      timestamp: Math.floor(nowMs / 1000),
+    }),
+  };
+}
+
+function makeFakeChain() {
+  const balances = new Map();
+  const nonces = new Map();
+  const txs = new Map();
+  return {
+    setBalance(addr, amount) {
+      balances.set(addr.toLowerCase(), BigInt(amount));
+    },
+    setNonce(addr, next) {
+      nonces.set(addr.toLowerCase(), next);
+    },
+    putTx(tx, info) {
+      txs.set(tx.toLowerCase(), info);
+    },
+    async getBalance(addr) {
+      return { amount: balances.get(addr.toLowerCase()) ?? 0n };
+    },
+    async getNonce(addr) {
+      return { next: nonces.get(addr.toLowerCase()) ?? 0 };
+    },
+    async getHeight() {
+      return { networkId: PINNED_NETWORK_ID, chainId: PINNED_CHAIN_ID, height: 200 };
+    },
+    async getTransaction(tx) {
+      const info = txs.get(tx.toLowerCase());
+      if (!info) return { included: false, failed: false, finality: null, confirmations: 0 };
+      return info;
+    },
+    async getFinality(tx) {
+      const info = txs.get(tx.toLowerCase());
+      if (!info) return { included: false, finality: null, confirmations: 0 };
+      return info;
+    },
+  };
+}
+
+function createGateHarness({ botGate, liveEnabled = true } = {}) {
+  let nowMs = NOW_MS;
+  const storage = new MemoryStorage();
+  const chain = makeFakeChain();
+  const payoutKeys = ml_dsa87.keygen();
+  const signer = createTestnetSigner({
+    publicKey: payoutKeys.publicKey,
+    secretKey: payoutKeys.secretKey,
+  });
+  const reserveWallet = generateWallet();
+  chain.setBalance(reserveWallet.address, "80000");
+  chain.setBalance(signer.address, "20000");
+  chain.setNonce(signer.address, 0);
+
+  const broadcasts = [];
+  const broadcaster = {
+    liveEnabled,
+    async submitTransfer(signed) {
+      broadcasts.push(signed);
+      return { ok: true, tx: signed.tx };
+    },
+  };
+
+  const service = new RewardsService({
+    storage,
+    chainClient: chain,
+    signer,
+    broadcaster,
+    botGate,
+    poolAddresses: {
+      reserveAddress: reserveWallet.address,
+      payoutWalletAddress: signer.address,
+    },
+    now: () => nowMs,
+  });
+
+  const appSecrets = { "agent-bv": "secret-abv", pos: "secret-pos", migration: "secret-mig" };
+  const operatorSecrets = { "op-1": "secret-op-1" };
+  const handler = createRewardsHttpHandler({ service, appSecrets, operatorSecrets });
+
+  async function callApp({ app = "agent-bv", method = "POST", path: reqPath, body = null, session = null }) {
+    const rawBody = body === null ? "" : JSON.stringify(body);
+    const ts = String(Math.floor(nowMs / 1000));
+    const nonce = randomHex(16);
+    const idempotencyKey = method === "POST" ? "idem_" + randomHex(8) : "";
+    const sig = signAppRequest(appSecrets[app], {
+      app,
+      method,
+      pathAndQuery: reqPath,
+      timestamp: ts,
+      nonce,
+      idempotencyKey,
+      builderSession: session || "",
+      rawBody,
+    });
+    const headers = {
+      "x-rewards-app": app,
+      "x-rewards-timestamp": ts,
+      "x-rewards-nonce": nonce,
+      "x-rewards-signature": sig,
+    };
+    if (method === "POST") {
+      headers["content-type"] = "application/json";
+      headers["idempotency-key"] = idempotencyKey;
+    }
+    if (session) headers["x-builder-session"] = session;
+    const res = await handler(new Request("https://rewards.test" + reqPath, { method, headers, body: method === "POST" ? rawBody : undefined }));
+    return { status: res.status, body: await res.json() };
+  }
+
+  async function callAdmin({ method = "POST", path: reqPath, body = null }) {
+    const rawBody = body === null ? "" : JSON.stringify(body);
+    const ts = String(Math.floor(nowMs / 1000));
+    const nonce = randomHex(16);
+    const sig = signAdminRequest(operatorSecrets["op-1"], {
+      operatorId: "op-1",
+      method,
+      pathAndQuery: reqPath,
+      timestamp: ts,
+      nonce,
+      rawBody,
+    });
+    const headers = {
+      "x-rewards-operator": "op-1",
+      "x-rewards-timestamp": ts,
+      "x-rewards-nonce": nonce,
+      "x-rewards-signature": sig,
+    };
+    if (method === "POST") headers["content-type"] = "application/json";
+    const res = await handler(new Request("https://rewards.test" + reqPath, { method, headers, body: method === "POST" ? rawBody : undefined }));
+    return { status: res.status, body: await res.json() };
+  }
+
+  async function openSeason() {
+    const unpause = await callAdmin({ path: "/v1/admin/pause", body: { paused: false } });
+    assert.equal(unpause.status, 200, JSON.stringify(unpause.body));
+    const res = await callAdmin({
+      path: "/v1/admin/season",
+      body: {
+        seasonId: "s-gate",
+        status: "open",
+        reserveAddress: reserveWallet.address,
+        payoutWalletAddress: signer.address,
+        maxFeePerPayout: "0",
+      },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+  }
+
+  async function provisionBuilder(wallet) {
+    const res = await callAdmin({
+      path: "/v1/admin/builders",
+      body: { payoutWallet: wallet.address, humanCheckPassed: true },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    return res.body;
+  }
+
+  async function startSession(wallet, { proofWallet = null } = {}) {
+    const ch = await callApp({
+      path: "/v1/challenges",
+      body: {
+        purpose: "session",
+        publicKey: wallet.publicKeyHex,
+        ...(proofWallet ? { botGate: makeBotGateProof(proofWallet, BOT_GATE_ACTIONS.challengeCreate, nowMs) } : {}),
+      },
+    });
+    assert.equal(ch.status, 201, JSON.stringify(ch.body));
+    const comp = await callApp({
+      path: "/v1/challenges/" + ch.body.challengeId + "/complete",
+      body: {
+        proofs: [{ publicKey: wallet.publicKeyHex, signature: signRewardsMsg(wallet, ch.body.message) }],
+        ...(proofWallet ? { botGate: makeBotGateProof(proofWallet, BOT_GATE_ACTIONS.challengeComplete, nowMs) } : {}),
+      },
+    });
+    assert.equal(comp.status, 200, JSON.stringify(comp.body));
+    return comp.body.sessionToken;
+  }
+
+  async function registerAgent(payoutWallet, agentWallet, session, { proofWallet = null } = {}) {
+    const ch = await callApp({
+      path: "/v1/challenges",
+      session,
+      body: {
+        purpose: "register_agent",
+        publicKey: agentWallet.publicKeyHex,
+        ...(proofWallet ? { botGate: makeBotGateProof(proofWallet, BOT_GATE_ACTIONS.challengeCreate, nowMs) } : {}),
+      },
+    });
+    assert.equal(ch.status, 201, JSON.stringify(ch.body));
+    const comp = await callApp({
+      path: "/v1/challenges/" + ch.body.challengeId + "/complete",
+      session,
+      body: {
+        proofs: [
+          { publicKey: payoutWallet.publicKeyHex, signature: signRewardsMsg(payoutWallet, ch.body.message) },
+          { publicKey: agentWallet.publicKeyHex, signature: signRewardsMsg(agentWallet, ch.body.message) },
+        ],
+        ...(proofWallet ? { botGate: makeBotGateProof(proofWallet, BOT_GATE_ACTIONS.challengeComplete, nowMs) } : {}),
+      },
+    });
+    assert.equal(comp.status, 200, JSON.stringify(comp.body));
+    return comp.body.agentId;
+  }
+
+  async function submitConfirmedAction({ wallet, session, projectId, agentId = null, milestones = [], proofWallet = null }) {
+    const fp = randomHex(32);
+    const rev = randomHex(32);
+    const reg = await callApp({
+      path: "/v1/actions",
+      session,
+      body: {
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        actionType: "stamp",
+        sender: wallet.address,
+        projectId,
+        ...(agentId ? { agentId } : {}),
+        ...(milestones.length ? { milestones } : {}),
+        details: {
+          botId: "bot-desc",
+          projectFingerprint: fp,
+          projectDescription: "Synthetic project",
+          revisionHash: rev,
+          changeDescription: "Initial commit",
+          sample: false, sourceChainId: 84532,
+        },
+        ...(proofWallet ? { botGate: makeBotGateProof(proofWallet, BOT_GATE_ACTIONS.actionRegister, nowMs) } : {}),
+      },
+    });
+    assert.equal(reg.status, 201, JSON.stringify(reg.body));
+    const tx = randomHex(32);
+    chain.putTx(tx, {
+      included: true,
+      failed: false,
+      sender: wallet.address,
+      nonce: 0,
+      amount: "0",
+      commitment: reg.body.commitment,
+      finality: "NODE-CLAIMED FINAL",
+      confirmations: 100,
+      blockHeight: 201,
+    });
+    const sub = await callApp({
+      path: "/v1/actions/" + reg.body.actionId + "/submission",
+      session,
+      body: {
+        networkId: PINNED_NETWORK_ID,
+        chainId: PINNED_CHAIN_ID,
+        tx,
+        ...(proofWallet ? { botGate: makeBotGateProof(proofWallet, BOT_GATE_ACTIONS.actionSubmit, nowMs) } : {}),
+      },
+    });
+    assert.equal(sub.status, 202, JSON.stringify(sub.body));
+    return { action: reg.body, submission: sub.body, tx, fp };
+  }
+
+  return {
+    service,
+    storage,
+    chain,
+    signer,
+    reserveWallet,
+    broadcasts,
+    broadcaster,
+    callApp,
+    callAdmin,
+    openSeason,
+    provisionBuilder,
+    startSession,
+    registerAgent,
+    submitConfirmedAction,
+    now: () => nowMs,
+    advance(ms) {
+      nowMs += ms;
+    },
+  };
+}
+
+test("worker.mjs bundles cleanly with bot_registration import and uses zero node: builtins", async () => {
+  const workerPath = path.resolve(__dirname, "../worker.mjs");
+  const visited = new Set();
+  const builtins = [];
+  function walk(file) {
+    const abs = path.resolve(file);
+    if (visited.has(abs)) return;
+    visited.add(abs);
+    const src = fs.readFileSync(abs, "utf8");
+    const re = /(?:^|\n)\s*(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g;
+    for (const m of src.matchAll(re)) {
+      const spec = m[1];
+      if (spec.startsWith("node:")) {
+        builtins.push({ file: abs, spec });
+      } else if (spec.startsWith(".")) {
+        const target = path.resolve(path.dirname(abs), spec);
+        assert.ok(fs.existsSync(target), "Missing relative import: " + spec + " from " + abs);
+        walk(target);
+      }
+    }
+  }
+  walk(workerPath);
+  assert.ok(visited.size >= 15);
+  assert.deepEqual(builtins, []);
+  const mod = await import("../worker.mjs");
+  assert.equal(typeof mod.RewardsLedgerDO, "function");
+  assert.equal(typeof mod.default?.fetch, "function");
+});
+
+test("bot gate mode defaults to off and unknown mode fails closed everywhere", async () => {
+  assert.deepEqual(parseBotGateMode(undefined), { mode: "off", valid: true, error: null });
+  assert.deepEqual(parseBotGateMode(""), { mode: "off", valid: true, error: null });
+  assert.equal(parseBotGateMode("unknown_mode").valid, false);
+
+  const h = createGateHarness({ botGate: createRewardsBotGate({ mode: "strict_typo" }) });
+  await h.openSeason();
+  const builderWallet = generateWallet();
+  await h.provisionBuilder(builderWallet);
+
+  const status = await h.callAdmin({ method: "GET", path: "/v1/admin/status" });
+  assert.equal(status.status, 200);
+  assert.equal(status.body.botGate.mode, "invalid");
+  assert.equal(status.body.botGate.modeValid, false);
+
+  // Unknown mode fails closed on request route (never silently becomes off)
+  const ch = await h.callApp({
+    path: "/v1/challenges",
+    body: { purpose: "session", publicKey: builderWallet.publicKeyHex },
+  });
+  assert.equal(ch.status, 503, JSON.stringify(ch.body));
+  assert.equal(ch.body.error.code, "bot_gate_unconfigured");
+});
+
+test("attestor key accepts base64 2592-byte public key or SHA-256 KV pin and refuses private keys", async () => {
+  const attestor = generateWallet();
+  const b64 = toBase64(attestor.publicKey);
+  assert.equal(b64.length, 3456);
+  const pin = sha256Hex(attestor.publicKey);
+
+  assert.equal(decodeAttestorKeyFromBase64(b64, pin), attestor.publicKeyHex);
+  assert.throws(() => decodeAttestorKeyFromBase64(b64, "11".repeat(32)), /does not match/);
+  assert.throws(() => decodeAttestorKeyFromBase64(toBase64(new Uint8Array(100))), /2592 bytes/);
+  assert.throws(() => decodeAttestorKeyFromBase64(toBase64(attestor.secretKey)), /Refusing private key/);
+  assert.throws(() => decodeAttestorKeyFromBase64(toBase64(new Uint8Array(32))), /Refusing private key/);
+  assert.throws(() => decodeAttestorKeyValue({ publicKeyHex: attestor.publicKeyHex, secretKey: "aa" }), /Secret key|signing_key_refused|refused/i);
+
+  // KV + SHA-256 pin via buildRewardsBotGateFromEnv
+  const kvMap = new Map();
+  const bot = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-kv-pin", botWallet: bot, attestor, store });
+  kvMap.set("agentbv-bot-roster", JSON.stringify({ version: 1, bots: [{ botId: "synth-kv-pin", address: bot.address }] }));
+  kvMap.set("agentbv-attestor-vk", b64);
+  const kv = { async get(k) { return kvMap.get(k) ?? null; } };
+  const gate = buildRewardsBotGateFromEnv(
+    {
+      BOT_GATE_MODE: "enforce",
+      AGENTBV_STAMP_STORE_JSON: JSON.stringify({ version: 1, records: Object.fromEntries((await store.listRecords()).map((r) => [r.fingerprintHash, r])) }),
+      BOT_GATE_ROSTER_KV: kv,
+      BOT_GATE_ATTESTOR_VK_SHA256: pin,
+    },
+    new MemoryStorage(),
+    { now: () => NOW_MS },
+  );
+  const res = await gate.checkStatus({ candidateAddresses: [bot.address], nowMs: NOW_MS });
+  assert.equal(res.ok, true);
+  assert.equal(res.enforced, true);
+});
+
+test("enforce mode fails closed when stamp store, roster, attestor key, or replay store is missing or unreadable", async () => {
+  const attestor = generateWallet();
+  const bot = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-failclosed", botWallet: bot, attestor, store });
+  const roster = createSnapshotRosterStore({ version: 1, bots: [{ botId: "synth-failclosed", address: bot.address }] });
+  const replay = createLedgerReplayStore(new MemoryStorage(), { now: () => NOW_MS });
+  const b64 = toBase64(attestor.publicKey);
+
+  const brokenCases = [
+    { name: "missing stampStore", gate: createRewardsBotGate({ mode: "enforce", stampStore: null, rosterStore: roster, replayStore: replay, attestorVkB64: b64 }) },
+    { name: "unreadable stampStore", gate: createRewardsBotGate({ mode: "enforce", stampStore: { async loadStampByBotAddress() { throw new Error("kv down"); }, async listRecords() { throw new Error("kv down"); } }, rosterStore: roster, replayStore: replay, attestorVkB64: b64 }) },
+    { name: "missing rosterStore", gate: createRewardsBotGate({ mode: "enforce", stampStore: store, rosterStore: null, replayStore: replay, attestorVkB64: b64 }) },
+    { name: "unreadable rosterStore", gate: createRewardsBotGate({ mode: "enforce", stampStore: store, rosterStore: { async loadAddresses() { throw new Error("roster unreadable"); } }, replayStore: replay, attestorVkB64: b64 }) },
+    { name: "missing attestor key", gate: createRewardsBotGate({ mode: "enforce", stampStore: store, rosterStore: roster, replayStore: replay, attestorVkB64: null }) },
+    { name: "missing replayStore", gate: createRewardsBotGate({ mode: "enforce", stampStore: store, rosterStore: roster, replayStore: null, attestorVkB64: b64 }) },
+    { name: "unreadable replayStore", gate: createRewardsBotGate({ mode: "enforce", stampStore: store, rosterStore: roster, replayStore: { async consume() { throw new Error("replay io err"); } }, attestorVkB64: b64 }) },
+  ];
+
+  for (const c of brokenCases) {
+    const h = createGateHarness({ botGate: c.gate });
+    await h.openSeason();
+    await h.provisionBuilder(bot);
+    const ch = await h.callApp({
+      path: "/v1/challenges",
+      body: {
+        purpose: "session",
+        publicKey: bot.publicKeyHex,
+        botGate: makeBotGateProof(bot, BOT_GATE_ACTIONS.challengeCreate, NOW_MS),
+      },
+    });
+    assert.equal(ch.status, 503, c.name + ": " + JSON.stringify(ch.body));
+    assert.equal(ch.body.error.code, "bot_gate_unconfigured", c.name);
+  }
+});
+
+test("enforce mode allows outside agents on operator attestation alone while enforcing roster bots even without agentId and for historical keys", async () => {
+  const attestor = generateWallet();
+  const rosterBot = generateWallet();
+  const historicalRosterKey = generateWallet();
+  const outsideBuilder = generateWallet();
+  const outsideAgent = generateWallet();
+
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-roster-1", botWallet: rosterBot, attestor, store });
+
+  const roster = createSnapshotRosterStore({
+    version: 1,
+    bots: [
+      {
+        botId: "synth-roster-1",
+        address: rosterBot.address,
+        historicalAddresses: [historicalRosterKey.address],
+      },
+    ],
+  });
+  const storage = new MemoryStorage();
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: store,
+    rosterStore: roster,
+    replayStore: createLedgerReplayStore(storage, { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+
+  const h = createGateHarness({ botGate: gate });
+  await h.openSeason();
+
+  // 1. Outside builder/agent works without botGate
+  await h.provisionBuilder(outsideBuilder);
+  const outSess = await h.startSession(outsideBuilder);
+  const outAgentId = await h.registerAgent(outsideBuilder, outsideAgent, outSess);
+  const outAct = await h.submitConfirmedAction({ wallet: outsideBuilder, session: outSess, projectId: "proj-out", agentId: outAgentId });
+  assert.ok(outAct.action.actionId);
+
+  // 2. Roster bot without botGate proof is rejected even when agentId is omitted
+  await h.provisionBuilder(rosterBot);
+  const refusedSession = await h.callApp({
+    path: "/v1/challenges",
+    body: { purpose: "session", publicKey: rosterBot.publicKeyHex },
+  });
+  assert.equal(refusedSession.status, 403, JSON.stringify(refusedSession.body));
+  assert.equal(refusedSession.body.error.code, "bot_gate_denied");
+  assert.equal(refusedSession.body.error.details.gateCode, "bot_proof_required");
+
+  // 3. Roster bot with valid botGate proof passes session + action registration even with agentId omitted
+  const botSess = await h.startSession(rosterBot, { proofWallet: rosterBot });
+  const noProofAction = await h.callApp({
+    path: "/v1/actions",
+    session: botSess,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: rosterBot.address,
+      projectId: "proj-roster-no-agent",
+      details: {
+        botId: "synth-roster-1",
+        projectFingerprint: randomHex(32),
+        projectDescription: "Roster without agentId",
+        revisionHash: randomHex(32),
+        changeDescription: "init",
+        sample: false, sourceChainId: 84532,
+      },
+    },
+  });
+  assert.equal(noProofAction.status, 403, JSON.stringify(noProofAction.body));
+  assert.equal(noProofAction.body.error.details.gateCode, "bot_proof_required");
+
+  // Replay protection: reusing the same botGate proof is rejected
+  const reusedProof = makeBotGateProof(rosterBot, BOT_GATE_ACTIONS.actionRegister, NOW_MS);
+  const firstWithProof = await h.callApp({
+    path: "/v1/actions",
+    session: botSess,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: rosterBot.address,
+      projectId: "proj-roster-ok",
+      details: {
+        botId: "synth-roster-1",
+        projectFingerprint: randomHex(32),
+        projectDescription: "Roster with proof",
+        revisionHash: randomHex(32),
+        changeDescription: "init",
+        sample: false, sourceChainId: 84532,
+      },
+      botGate: reusedProof,
+    },
+  });
+  assert.equal(firstWithProof.status, 201, JSON.stringify(firstWithProof.body));
+
+  const replayed = await h.callApp({
+    path: "/v1/actions",
+    session: botSess,
+    body: {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: rosterBot.address,
+      projectId: "proj-roster-replay",
+      details: {
+        botId: "synth-roster-1",
+        projectFingerprint: randomHex(32),
+        projectDescription: "Replay attempt",
+        revisionHash: randomHex(32),
+        changeDescription: "init",
+        sample: false, sourceChainId: 84532,
+      },
+      botGate: reusedProof,
+    },
+  });
+  assert.equal(replayed.status, 403, JSON.stringify(replayed.body));
+  assert.equal(replayed.body.error.details.gateCode, "proof_replayed");
+
+  // 4. Historical roster key is recognized and rejected even when presenting another active bot's proof
+  await h.provisionBuilder(historicalRosterKey);
+  const histRes = await h.callApp({
+    path: "/v1/challenges",
+    body: {
+      purpose: "session",
+      publicKey: historicalRosterKey.publicKeyHex,
+      botGate: makeBotGateProof(rosterBot, BOT_GATE_ACTIONS.challengeCreate, NOW_MS),
+    },
+  });
+  assert.equal(histRes.status, 403, JSON.stringify(histRes.body));
+  assert.equal(histRes.body.error.code, "bot_gate_denied");
+});
+
+test("durable roster membership persists when a stamp is revoked, expired, or removed, and observe mode logs without blocking", async () => {
+  const attestor = generateWallet();
+  const rosterBot = generateWallet();
+
+  // Empty stamp store (stamp removed), but bot is in durable roster
+  const emptyStore = createSnapshotStampStore({ version: 1, records: {} });
+  const roster = createSnapshotRosterStore({
+    version: 1,
+    bots: [{ botId: "synth-removed", address: rosterBot.address }],
+  });
+
+  // Enforce mode blocks because durable roster still knows the key
+  const enforceGate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: emptyStore,
+    rosterStore: roster,
+    replayStore: createLedgerReplayStore(new MemoryStorage(), { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const he = createGateHarness({ botGate: enforceGate });
+  await he.openSeason();
+  await he.provisionBuilder(rosterBot);
+  const blocked = await he.callApp({
+    path: "/v1/challenges",
+    body: {
+      purpose: "session",
+      publicKey: rosterBot.publicKeyHex,
+      botGate: makeBotGateProof(rosterBot, BOT_GATE_ACTIONS.challengeCreate, NOW_MS),
+    },
+  });
+  assert.equal(blocked.status, 403, JSON.stringify(blocked.body));
+  assert.equal(blocked.body.error.details.gateCode, "stamp_not_found");
+
+  // Observe mode records what would have failed without blocking
+  const observeGate = createRewardsBotGate({
+    mode: "observe",
+    stampStore: emptyStore,
+    rosterStore: roster,
+    replayStore: createLedgerReplayStore(new MemoryStorage(), { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const ho = createGateHarness({ botGate: observeGate });
+  await ho.openSeason();
+  await ho.provisionBuilder(rosterBot);
+  const obsSession = await ho.startSession(rosterBot);
+  assert.ok(obsSession);
+  const obsAct = await ho.submitConfirmedAction({ wallet: rosterBot, session: obsSession, projectId: "proj-observe" });
+  assert.ok(obsAct.action.actionId);
+  const tickRes = await ho.callAdmin({ path: "/v1/admin/tick", body: {} });
+  assert.equal(tickRes.status, 200);
+  assert.equal(tickRes.body.batchesBroadcast, 1);
+
+  const state = await ho.service._loadState();
+  const observedLogs = state.auditLog.filter((e) => e.action === "bot_gate_observe_failed");
+  assert.ok(observedLogs.length >= 3, "Expected observe audit logs on request and payout");
+  assert.ok(observedLogs.some((e) => e.details.context === "payout_sign"));
+});
+
+test("operator attestation remains required alongside the bot gate for roster bot milestones", async () => {
+  const attestor = generateWallet();
+  const rosterBot = generateWallet();
+  const agentWallet = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-milestone", botWallet: rosterBot, attestor, store, ttlSeconds: 7 * 86400 });
+  await issueSyntheticStamp({ profileId: "synth-milestone-agt", botWallet: agentWallet, attestor, store, ttlSeconds: 7 * 86400 });
+  const roster = createSnapshotRosterStore({
+    version: 1,
+    bots: [
+      { botId: "synth-milestone", address: rosterBot.address },
+      { botId: "synth-milestone-agt", address: agentWallet.address },
+    ],
+  });
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: store,
+    rosterStore: roster,
+    replayStore: createLedgerReplayStore(new MemoryStorage(), { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const h = createGateHarness({ botGate: gate });
+  await h.openSeason();
+  const b = await h.provisionBuilder(rosterBot);
+  const sess = await h.startSession(rosterBot, { proofWallet: rosterBot });
+  const agentId = await h.registerAgent(rosterBot, agentWallet, sess, { proofWallet: rosterBot });
+  const act = await h.submitConfirmedAction({
+    wallet: rosterBot,
+    session: sess,
+    projectId: "proj-ms",
+    agentId,
+    milestones: ["B3"],
+    proofWallet: rosterBot,
+  });
+  const b1Reward = act.submission.rewards.find((r) => r.rule === "B3");
+  assert.ok(b1Reward);
+  const toolHash = randomHex(32);
+  const signedEvMsg = canonicalJson({
+    domain: "thyreos/rewards/agent-evidence/v1",
+    chainId: PINNED_CHAIN_ID,
+    app: "agent-bv",
+    builderId: b.builderId,
+    actionId: act.action.actionId,
+    taskId: act.action.agentTask.taskId,
+    nonce: act.action.agentTask.nonce,
+    tx: act.tx,
+    toolActionsHash: toolHash,
+  });
+  const evRes = await h.callApp({
+    path: "/v1/actions/" + act.action.actionId + "/evidence",
+    session: sess,
+    body: {
+      agentEvidence: {
+        taskId: act.action.agentTask.taskId,
+        nonce: act.action.agentTask.nonce,
+        tx: act.tx,
+        toolActionsHash: toolHash,
+        proof: {
+          publicKey: agentWallet.publicKeyHex,
+          signature: signRewardsMsg(agentWallet, signedEvMsg),
+        },
+      },
+      milestoneEvidence: {
+        artifactHash: randomHex(32),
+        demoUrl: "https://example.test/demo",
+        changeSummary: "Synthetic milestone evidence",
+      },
+      botGate: makeBotGateProof(rosterBot, BOT_GATE_ACTIONS.actionEvidence, h.now()),
+    },
+  });
+  assert.equal(evRes.status, 202, JSON.stringify(evRes.body));
+
+  // Advance past 24h review hold without operator attestation -> approval still refused!
+  h.advance(25 * 60 * 60 * 1000);
+  const noAtt = await h.callAdmin({
+    path: "/v1/admin/reviews/" + b1Reward.rewardId,
+    body: { decision: "approve", reason: "trying without attestation" },
+  });
+  assert.equal(noAtt.status, 409, JSON.stringify(noAtt.body));
+  assert.match(noAtt.body.error.message, /attestation/i);
+
+  // With valid operator attestation AND valid bot gate -> approval succeeds!
+  const setAtt = await h.callAdmin({
+    path: "/v1/admin/attestations",
+    body: {
+      builderId: b.builderId,
+      agentId,
+      projectFingerprint: act.fp,
+      expiresAt: new Date(h.now() + 86400 * 1000).toISOString(),
+    },
+  });
+  assert.equal(setAtt.status, 200);
+
+
+  const approved = await h.callAdmin({
+    path: "/v1/admin/reviews/" + b1Reward.rewardId,
+    body: { decision: "approve", reason: "both valid" },
+  });
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+  assert.equal(approved.body.status, "approved");
+});
+
+test("payment-time status check blocks signing, automatic retry, and manual rebroadcast without busy-looping or breaking nonce ordering", async () => {
+  const attestor = generateWallet();
+  const botA = generateWallet();
+  const botB = generateWallet();
+  const outside = generateWallet();
+
+  let store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-pay-a", botWallet: botA, attestor, store });
+  await issueSyntheticStamp({ profileId: "synth-pay-b", botWallet: botB, attestor, store });
+
+  // Dynamic delegate store so we can revoke stamps mid-flight
+  let activeStore = store;
+  const dynamicStore = {
+    loadStamp: (fp) => activeStore.loadStamp(fp),
+    loadStampByBotId: (id) => activeStore.loadStampByBotId(id),
+    loadStampByBotAddress: (addr) => activeStore.loadStampByBotAddress(addr),
+    listRecords: () => activeStore.listRecords(),
+    loadDenylist: () => activeStore.loadDenylist(),
+  };
+  const roster = createSnapshotRosterStore({
+    version: 1,
+    bots: [
+      { botId: "synth-pay-a", address: botA.address },
+      { botId: "synth-pay-b", address: botB.address },
+    ],
+  });
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: dynamicStore,
+    rosterStore: roster,
+    replayStore: createLedgerReplayStore(new MemoryStorage(), { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+
+  const h = createGateHarness({ botGate: gate });
+  await h.openSeason();
+  await h.provisionBuilder(botA);
+  await h.provisionBuilder(botB);
+  await h.provisionBuilder(outside);
+
+  // Path 1: Before signing -> botA passes request time, then its stamp is revoked before tick()
+  const sessA = await h.startSession(botA, { proofWallet: botA });
+  const actA = await h.submitConfirmedAction({ wallet: botA, session: sessA, projectId: "proj-pay-a", proofWallet: botA });
+  const rewardAId = actA.submission.rewards[0].rewardId;
+
+  // Revoke botA stamp via denylist in stamp store
+  const recA = await activeStore.loadStampByBotAddress(botA.address);
+  const recB = await activeStore.loadStampByBotAddress(botB.address);
+  activeStore = createSnapshotStampStore({
+    version: 1,
+    records: {
+      [recA.record.fingerprintHash]: recA.record,
+      [recB.record.fingerprintHash]: recB.record,
+    },
+    denylist: [recA.record.fingerprintHash],
+  });
+
+  const tick1 = await h.callAdmin({ path: "/v1/admin/tick", body: {} });
+  assert.equal(tick1.status, 200);
+  assert.equal(tick1.body.batchesBroadcast, 0);
+  assert.equal(tick1.body.payoutFollowUpAtMs, null, "No alarm busy-loop when reward is held by bot gate");
+  assert.equal(h.broadcasts.length, 0);
+  let state = await h.service._loadState();
+  assert.equal(state.rewards[rewardAId].status, "held");
+  assert.equal(state.rewards[rewardAId].reason, "bot_gate_failed");
+
+  // Path 2 & 3: Automatic retry + manual rebroadcast + nonce ordering
+  const sessB = await h.startSession(botB, { proofWallet: botB });
+  await h.submitConfirmedAction({ wallet: botB, session: sessB, projectId: "proj-pay-b", proofWallet: botB });
+
+  // First broadcast for botB gets HTTP 429 throttle -> submitRetryLater = true at nonce 0
+  const origSubmit = h.service.broadcaster.submitTransfer;
+  h.service.broadcaster.submitTransfer = async () => {
+    throw Object.assign(new Error("429"), { code: "rate_limited", retryLater: true, retryAfterMs: 60000 });
+  };
+  const tickThrottled = await h.callAdmin({ path: "/v1/admin/tick", body: {} });
+  assert.equal(tickThrottled.status, 200);
+  assert.equal(tickThrottled.body.batchesBroadcast, 0);
+  state = await h.service._loadState();
+  const batchB = Object.values(state.payoutBatches)[0];
+  assert.equal(batchB.nonce, 0);
+  assert.equal(batchB.submitRetryLater, true);
+
+  // Queue an outside builder's approved reward behind batchB (would be nonce 1)
+  const sessOut = await h.startSession(outside);
+  await h.submitConfirmedAction({ wallet: outside, session: sessOut, projectId: "proj-outside-behind" });
+
+  // Revoke botB's stamp before retry tick, restore broadcaster, advance past backoff
+  activeStore = createSnapshotStampStore({
+    version: 1,
+    records: {
+      [recA.record.fingerprintHash]: recA.record,
+      [recB.record.fingerprintHash]: recB.record,
+    },
+    denylist: [recA.record.fingerprintHash, recB.record.fingerprintHash],
+  });
+  h.service.broadcaster.submitTransfer = origSubmit;
+  h.advance(70_000);
+
+  const tickRetry = await h.callAdmin({ path: "/v1/admin/tick", body: {} });
+  assert.equal(tickRetry.status, 200);
+  assert.equal(tickRetry.body.batchesBroadcast, 0);
+  assert.equal(tickRetry.body.payoutFollowUpAtMs, null, "No alarm busy-loop after retry refusal");
+  assert.equal(h.broadcasts.length, 0, "Neither batchB retry nor later nonce for outside builder should broadcast");
+  state = await h.service._loadState();
+  assert.equal(state.payoutBatches[batchB.batchId].submitRefused, true);
+  assert.equal(Object.keys(state.payoutBatches).length, 1, "Nonce ordering preserved: no batch signed for nonce 1 while nonce 0 is unadmitted");
+
+  // Manual rebroadcast of batchB is also refused while botB's stamp is denied
+  const rebroadcastRefused = await h.callAdmin({
+    path: "/v1/admin/batches/" + batchB.batchId + "/recover",
+    body: { mode: "rebroadcast", reason: "operator retry" },
+  });
+  assert.equal(rebroadcastRefused.status, 409, JSON.stringify(rebroadcastRefused.body));
+  assert.match(rebroadcastRefused.body.error.message, /bot registration gate/i);
+  assert.equal(h.broadcasts.length, 0);
+});

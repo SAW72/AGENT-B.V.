@@ -20,7 +20,8 @@
   "vars": {
     "THYREOS_NETWORK_ID": "19741",
     "THYREOS_CHAIN_ID": "c3ff89762ecd12ba98d671d70ba0972139f4d56d1d2de29e43618d6b6689aee6",
-    "LIVE_PAYOUT_ENABLED": "false"
+    "LIVE_PAYOUT_ENABLED": "false",
+    "BOT_GATE_MODE": "off"
   }
   // Optional non-secret vars (can also be set via POST /v1/admin/season):
   //   THYREOS_POOL_RESERVE_ADDRESS (64-hex Thyreos testnet reserve wallet address)
@@ -34,5 +35,15 @@
   //   THYREOS_PAYOUT_EXPECTED_ADDRESS (optional 64-hex pin; startup fails if the derived address differs)
   // Do not store expanded ML-DSA-87 public or secret keys as Worker secrets. Those hex values
   // are 5184 and 9792 characters, above the 5 KB Worker secret limit.
+  // Bot registration gate configuration (default BOT_GATE_MODE is "off"; unknown values fail closed):
+  //   BOT_GATE_MODE: "off" | "observe" | "enforce"
+  //   BOT_GATE_ATTESTOR_VK_B64: base64 of the 2592-byte ML-DSA-87 attestor public key (3456 chars, under 5 KB)
+  //   BOT_GATE_ATTESTOR_VK_SHA256: optional 64-hex SHA-256 pin of the 2592-byte attestor public key
+  //     (when BOT_GATE_ATTESTOR_VK_B64 is omitted, loads key from BOT_GATE_ROSTER_KV or AGENTBV_STAMP_STORE
+  //      under BOT_GATE_ATTESTOR_VK_KEY, default "agentbv-attestor-vk", and verifies the pin)
+  //   AGENTBV_STAMP_STORE (KV namespace binding) or AGENTBV_STAMP_STORE_JSON
+  //   BOT_GATE_ROSTER_KV (KV namespace binding, key BOT_GATE_ROSTER_KEY default "agentbv-bot-roster") or BOT_GATE_ROSTER_JSON
+  //   BOT_GATE_DENYLIST_JSON: optional JSON array of denied fingerprint hashes
+  // Never store a private key in any bot gate config. verifyOnChain stays false.
   // Do not auto-deploy. Testnet only.
 }

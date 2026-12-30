@@ -1,0 +1,917 @@
+/**
+ * Adapter wiring bot_registration/src/botGate.mjs into services/thyreos-rewards.
+ *
+ * Modes:
+ *   - "off" (default when unset): no gate checks; private-key fields in botGate are still refused.
+ *   - "observe": runs full checks and records what would have failed without blocking.
+ *   - "enforce": enforces for known roster bot keys (including historical keys), fails closed when
+ *                the stamp store, durable roster, attestor key, or replay store is missing/unreadable.
+ *   - Any other mode value fails closed (never silently becomes "off").
+ *
+ * Always keeps verifyOnChain: false. Never accepts private keys.
+ */
+
+import {
+  checkRegisteredBotStatus,
+  verifyRegisteredBot,
+} from "../../../bot_registration/src/botGate.mjs";
+import { assertVerifyOnly } from "../../../bot_registration/src/botIdentity.mjs";
+import {
+  createKvStampStore,
+  createSnapshotStampStore,
+  knownBotAddressInStore,
+} from "../../../bot_registration/src/stampStore.mjs";
+import {
+  ML_DSA_87_PUBLIC_KEY_LEN,
+  ML_DSA_87_SECRET_KEY_LEN,
+} from "./constants.mjs";
+import {
+  bytesToHex,
+  deriveThyreosAddress,
+  hexToBytes,
+  isAllZeroHex,
+  normalizeHex,
+  sha256Hex,
+} from "./crypto.mjs";
+
+export const BOT_GATE_MODES = Object.freeze(["off", "observe", "enforce"]);
+export const DEFAULT_ROSTER_KV_KEY = "agentbv-bot-roster";
+export const DEFAULT_ATTESTOR_VK_KV_KEY = "agentbv-attestor-vk";
+const DEFAULT_REPLAY_TTL_SECONDS = 600;
+const REPLAY_KEY_PREFIX = "rewards:bot-replay:";
+const EXTRA_FORBIDDEN_KEY_FIELDS = new Set([
+  "secretkey",
+  "privatekey",
+  "signingkey",
+  "seed",
+  "seedhex",
+  "mnemonic",
+  "sk",
+  "secret_key",
+  "private_key",
+  "signing_key",
+  "secretkeyhex",
+  "privatekeyhex",
+]);
+
+function assertVerifyOnlyStrict(value) {
+  assertVerifyOnly(value);
+  const walk = (v) => {
+    if (v == null || typeof v !== "object" || v instanceof Uint8Array) return;
+    if (Array.isArray(v)) {
+      for (const item of v) walk(item);
+      return;
+    }
+    for (const key of Object.keys(v)) {
+      if (EXTRA_FORBIDDEN_KEY_FIELDS.has(key.toLowerCase())) {
+        throw Object.assign(new Error("Secret key fields are refused. Provide verifying keys only."), {
+          code: "signing_key_refused",
+        });
+      }
+      walk(v[key]);
+    }
+  };
+  walk(value);
+}
+
+export const BOT_GATE_ACTIONS = Object.freeze({
+  challengeCreate: "rewards:challenge:create",
+  challengeComplete: "rewards:challenge:complete",
+  actionRegister: "rewards:action:register",
+  actionSubmit: "rewards:action:submit",
+  actionEvidence: "rewards:action:evidence",
+  actionAppeal: "rewards:action:appeal",
+});
+
+export function parseBotGateMode(raw) {
+  if (raw === undefined || raw === null) {
+    return { mode: "off", valid: true, error: null };
+  }
+  const text = String(raw).trim();
+  if (text === "") {
+    return { mode: "off", valid: true, error: null };
+  }
+  const lowered = text.toLowerCase();
+  if (lowered === "off" || lowered === "observe" || lowered === "enforce") {
+    return { mode: lowered, valid: true, error: null };
+  }
+  return {
+    mode: "invalid",
+    valid: false,
+    error: `Unknown BOT_GATE_MODE "${text}". Allowed values are off, observe, or enforce.`,
+  };
+}
+
+function decodeBase64Strict(raw) {
+  if (typeof raw !== "string") {
+    throw Object.assign(new Error("Attestor public key must be a base64 string."), {
+      code: "bot_gate_unconfigured",
+    });
+  }
+  const cleaned = raw.trim();
+  if (
+    cleaned.length === 0 ||
+    cleaned.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)
+  ) {
+    throw Object.assign(new Error("Attestor public key is not valid base64."), {
+      code: "bot_gate_unconfigured",
+    });
+  }
+  let bin;
+  try {
+    bin = atob(cleaned);
+  } catch {
+    throw Object.assign(new Error("Attestor public key base64 decoding failed."), {
+      code: "bot_gate_unconfigured",
+    });
+  }
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function validateAttestorKeyBytes(bytes, expectedSha256Hex = null) {
+  if (!(bytes instanceof Uint8Array)) {
+    throw Object.assign(new Error("Attestor public key must decode to bytes."), {
+      code: "bot_gate_unconfigured",
+    });
+  }
+  if (bytes.length === ML_DSA_87_SECRET_KEY_LEN || bytes.length === 32) {
+    throw Object.assign(
+      new Error("Refusing private key or seed material for attestor verifying key."),
+      { code: "signing_key_refused" },
+    );
+  }
+  if (bytes.length !== ML_DSA_87_PUBLIC_KEY_LEN) {
+    throw Object.assign(
+      new Error(
+        `Attestor public key must be exactly ${ML_DSA_87_PUBLIC_KEY_LEN} bytes (got ${bytes.length}).`,
+      ),
+      { code: "bot_gate_unconfigured" },
+    );
+  }
+  const hex = bytesToHex(bytes);
+  if (expectedSha256Hex !== null && expectedSha256Hex !== undefined) {
+    const pin = normalizeHex(expectedSha256Hex, 32);
+    if (!pin || isAllZeroHex(pin)) {
+      throw Object.assign(new Error("BOT_GATE_ATTESTOR_VK_SHA256 must be a valid 64-hex SHA-256 hash."), {
+        code: "bot_gate_unconfigured",
+      });
+    }
+    const actual = sha256Hex(bytes);
+    if (actual !== pin) {
+      throw Object.assign(
+        new Error("Loaded attestor public key does not match BOT_GATE_ATTESTOR_VK_SHA256."),
+        { code: "bot_gate_unconfigured" },
+      );
+    }
+  }
+  return hex;
+}
+
+export function decodeAttestorKeyFromBase64(b64, expectedSha256Hex = null) {
+  const bytes = decodeBase64Strict(b64);
+  return validateAttestorKeyBytes(bytes, expectedSha256Hex);
+}
+
+export function decodeAttestorKeyValue(raw, expectedSha256Hex = null) {
+  if (raw === null || raw === undefined) {
+    throw Object.assign(new Error("Attestor public key is missing."), {
+      code: "bot_gate_unconfigured",
+    });
+  }
+  if (typeof raw === "object") {
+    assertVerifyOnlyStrict(raw);
+    if (typeof raw.publicKeyB64 === "string") {
+      return decodeAttestorKeyFromBase64(raw.publicKeyB64, expectedSha256Hex);
+    }
+    const hexCandidate =
+      typeof raw.publicKeyHex === "string"
+        ? raw.publicKeyHex
+        : typeof raw.publicKey === "string"
+          ? raw.publicKey
+          : null;
+    if (hexCandidate !== null) {
+      return decodeAttestorKeyValue(hexCandidate, expectedSha256Hex);
+    }
+    throw Object.assign(new Error("Attestor public key object is missing publicKeyB64 or publicKeyHex."), {
+      code: "bot_gate_unconfigured",
+    });
+  }
+  if (typeof raw !== "string") {
+    throw Object.assign(new Error("Attestor public key must be a string or verify-only object."), {
+      code: "bot_gate_unconfigured",
+    });
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw Object.assign(new Error("Attestor public key JSON is malformed."), {
+        code: "bot_gate_unconfigured",
+      });
+    }
+    return decodeAttestorKeyValue(parsed, expectedSha256Hex);
+  }
+  // Check hex encoding first (5184 hex chars = 2592 bytes, 9792 hex chars = 4896-byte secret key, 64 hex chars = 32-byte seed)
+  const noPrefix = trimmed.replace(/^0x/i, "");
+  if (/^[0-9a-fA-F]+$/.test(noPrefix) && noPrefix.length % 2 === 0) {
+    const byteLen = noPrefix.length / 2;
+    if (byteLen === ML_DSA_87_SECRET_KEY_LEN || byteLen === 32) {
+      throw Object.assign(
+        new Error("Refusing private key or seed material for attestor verifying key."),
+        { code: "signing_key_refused" },
+      );
+    }
+    if (byteLen === ML_DSA_87_PUBLIC_KEY_LEN) {
+      return validateAttestorKeyBytes(hexToBytes(noPrefix), expectedSha256Hex);
+    }
+  }
+  return decodeAttestorKeyFromBase64(trimmed, expectedSha256Hex);
+}
+
+function addRosterAddress(targetSet, raw) {
+  const addr = normalizeHex(raw, 32);
+  if (!addr || isAllZeroHex(addr)) {
+    throw Object.assign(new Error("Roster contains an invalid 64-hex Thyreos address."), {
+      code: "bot_gate_unconfigured",
+    });
+  }
+  targetSet.add(addr);
+}
+
+/**
+ * Parse a durable roster payload into a Set of 64-hex lowercase Thyreos addresses,
+ * including current and historical keys. Rejects any private key material.
+ */
+export function parseRosterPayload(raw) {
+  let data = raw;
+  if (typeof raw === "string") {
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw Object.assign(new Error("Durable bot roster JSON is malformed."), {
+        code: "bot_gate_unconfigured",
+      });
+    }
+  }
+  if (!data || typeof data !== "object") {
+    throw Object.assign(new Error("Durable bot roster must be a JSON object or array."), {
+      code: "bot_gate_unconfigured",
+    });
+  }
+  assertVerifyOnlyStrict(data);
+
+  const addresses = new Set();
+  const ingestEntry = (entry) => {
+    if (typeof entry === "string") {
+      addRosterAddress(addresses, entry);
+      return;
+    }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw Object.assign(new Error("Durable bot roster entry must be an object or address string."), {
+        code: "bot_gate_unconfigured",
+      });
+    }
+    assertVerifyOnlyStrict(entry);
+    let found = false;
+    for (const field of ["address", "botAddress"]) {
+      if (entry[field] !== undefined && entry[field] !== null && entry[field] !== "") {
+        addRosterAddress(addresses, entry[field]);
+        found = true;
+      }
+    }
+    for (const listField of ["addresses", "historicalAddresses", "previousAddresses", "keys"]) {
+      if (entry[listField] !== undefined) {
+        if (!Array.isArray(entry[listField])) {
+          throw Object.assign(new Error(`Roster field ${listField} must be an array.`), {
+            code: "bot_gate_unconfigured",
+          });
+        }
+        for (const item of entry[listField]) {
+          addRosterAddress(addresses, item);
+          found = true;
+        }
+      }
+    }
+    if (typeof entry.publicKey === "string" && entry.publicKey.length > 0) {
+      const pk = normalizeHex(entry.publicKey, ML_DSA_87_PUBLIC_KEY_LEN);
+      if (!pk) {
+        throw Object.assign(new Error("Roster entry publicKey must be a 2592-byte ML-DSA-87 hex key."), {
+          code: "bot_gate_unconfigured",
+        });
+      }
+      addresses.add(deriveThyreosAddress(pk));
+      found = true;
+    }
+    if (!found) {
+      throw Object.assign(new Error("Roster bot entry has no valid Thyreos address."), {
+        code: "bot_gate_unconfigured",
+      });
+    }
+  };
+
+  if (Array.isArray(data)) {
+    for (const entry of data) ingestEntry(entry);
+  } else {
+    if (Array.isArray(data.addresses)) {
+      for (const addr of data.addresses) addRosterAddress(addresses, addr);
+    }
+    if (Array.isArray(data.bots)) {
+      for (const entry of data.bots) ingestEntry(entry);
+    } else if (data.bots && typeof data.bots === "object") {
+      for (const entry of Object.values(data.bots)) ingestEntry(entry);
+    }
+    if (!Array.isArray(data.addresses) && data.bots === undefined) {
+      throw Object.assign(new Error("Durable bot roster must define bots or addresses."), {
+        code: "bot_gate_unconfigured",
+      });
+    }
+  }
+
+  if (addresses.size === 0) {
+    throw Object.assign(new Error("Durable bot roster is empty."), {
+      code: "bot_gate_unconfigured",
+    });
+  }
+  return addresses;
+}
+
+export function createSnapshotRosterStore(raw) {
+  let parsed = null;
+  let parseError = null;
+  try {
+    parsed = parseRosterPayload(raw);
+  } catch (err) {
+    parseError = err;
+  }
+  return {
+    async loadAddresses() {
+      if (parseError) throw parseError;
+      return new Set(parsed);
+    },
+  };
+}
+
+export function createKvRosterStore(kvNamespace, key = DEFAULT_ROSTER_KV_KEY) {
+  if (!kvNamespace || typeof kvNamespace.get !== "function") {
+    throw Object.assign(new Error("A Cloudflare KV namespace with get is required for roster storage."), {
+      code: "bot_gate_unconfigured",
+    });
+  }
+  return {
+    async loadAddresses() {
+      const raw = await kvNamespace.get(key);
+      if (raw === null || raw === undefined || raw === "") {
+        throw Object.assign(new Error(`Durable bot roster key "${key}" is missing from KV.`), {
+          code: "bot_gate_unconfigured",
+        });
+      }
+      return parseRosterPayload(raw);
+    },
+  };
+}
+
+/**
+ * Durable single-writer replay store backed by the rewards ledger storage adapter.
+ * Uses a separate key prefix ("rewards:bot-replay:") so it never collides with ledger state keys.
+ */
+export function createLedgerReplayStore(storage, { now = () => Date.now() } = {}) {
+  if (!storage || typeof storage.get !== "function" || typeof storage.put !== "function") {
+    throw Object.assign(new Error("Replay store requires durable storage with get and put."), {
+      code: "bot_gate_unconfigured",
+    });
+  }
+  return {
+    async consume({ botAddressHex, proofNonce, ttlSeconds } = {}) {
+      const addr = normalizeHex(botAddressHex, 32);
+      const nonce = typeof proofNonce === "string" ? proofNonce.trim().toLowerCase() : "";
+      if (!addr || !nonce) {
+        return { ok: false, code: "bad_bot_proof", reason: "Missing bot address or proof nonce." };
+      }
+      const key = `${REPLAY_KEY_PREFIX}${addr}:${nonce}`;
+      const nowSec = Math.floor(now() / 1000);
+      const existing = await storage.get(key);
+      if (existing && Number(existing.expiresAtSec || 0) > nowSec) {
+        return {
+          ok: false,
+          code: "proof_replayed",
+          reason: "This bot proof nonce was already used.",
+        };
+      }
+      const ttl = Math.max(Number(ttlSeconds) || 0, DEFAULT_REPLAY_TTL_SECONDS);
+      await storage.put(key, {
+        usedAtSec: nowSec,
+        expiresAtSec: nowSec + ttl,
+      });
+      return { ok: true };
+    },
+  };
+}
+
+function parseDenylistJson(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return [];
+  }
+  let parsed;
+  try {
+    parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  } catch {
+    throw Object.assign(new Error("BOT_GATE_DENYLIST_JSON is invalid JSON."), {
+      code: "bot_gate_unconfigured",
+    });
+  }
+  if (!Array.isArray(parsed)) {
+    throw Object.assign(new Error("BOT_GATE_DENYLIST_JSON must be a JSON array."), {
+      code: "bot_gate_unconfigured",
+    });
+  }
+  assertVerifyOnlyStrict(parsed);
+  return parsed;
+}
+
+export function validateBotGateProofInput(botGate) {
+  if (botGate === undefined || botGate === null) return null;
+  if (typeof botGate !== "object" || Array.isArray(botGate)) {
+    throw Object.assign(new Error("botGate must be an object."), {
+      code: "invalid_request",
+      status: 400,
+    });
+  }
+  try {
+    assertVerifyOnlyStrict(botGate);
+  } catch (err) {
+    throw Object.assign(new Error(err.message || "Secret key fields are refused."), {
+      code: "signing_key_refused",
+      status: 400,
+    });
+  }
+  const allowed = new Set(["botPublicKeyHex", "botProof"]);
+  for (const key of Object.keys(botGate)) {
+    if (!allowed.has(key)) {
+      throw Object.assign(new Error(`Unknown field "${key}" in botGate.`), {
+        code: "invalid_request",
+        status: 400,
+      });
+    }
+  }
+  if (typeof botGate.botPublicKeyHex !== "string" || !botGate.botProof || typeof botGate.botProof !== "object" || Array.isArray(botGate.botProof)) {
+    throw Object.assign(new Error("botGate requires botPublicKeyHex and botProof."), {
+      code: "invalid_request",
+      status: 400,
+    });
+  }
+  return botGate;
+}
+
+/**
+ * Create the runtime bot registration gate adapter for RewardsService.
+ */
+export function createRewardsBotGate({
+  mode = "off",
+  stampStore = null,
+  rosterStore = null,
+  replayStore = null,
+  attestorVkB64 = null,
+  attestorVkHex = null,
+  attestorVkSha256 = null,
+  attestorVkKv = null,
+  attestorVkKey = DEFAULT_ATTESTOR_VK_KV_KEY,
+  denylist = [],
+  configError = null,
+} = {}) {
+  const parsedMode = parseBotGateMode(mode);
+  let staticConfigError = configError || (!parsedMode.valid ? parsedMode.error : null);
+  let cachedAttestorVkHex = null;
+  let parsedDenylist = [];
+
+  if (!staticConfigError && parsedMode.mode !== "off") {
+    try {
+      parsedDenylist = parseDenylistJson(denylist);
+    } catch (err) {
+      staticConfigError = err.message || "Bot gate denylist configuration is invalid.";
+    }
+  }
+
+  async function resolveAttestorVkHex() {
+    if (cachedAttestorVkHex) return cachedAttestorVkHex;
+    const pin =
+      attestorVkSha256 !== undefined && attestorVkSha256 !== null && String(attestorVkSha256).trim() !== ""
+        ? String(attestorVkSha256).trim()
+        : null;
+
+    if (attestorVkB64 !== undefined && attestorVkB64 !== null && String(attestorVkB64).trim() !== "") {
+      cachedAttestorVkHex = decodeAttestorKeyFromBase64(String(attestorVkB64), pin);
+      return cachedAttestorVkHex;
+    }
+    if (attestorVkHex !== undefined && attestorVkHex !== null && String(attestorVkHex).trim() !== "") {
+      cachedAttestorVkHex = decodeAttestorKeyValue(String(attestorVkHex), pin);
+      return cachedAttestorVkHex;
+    }
+    if (pin && attestorVkKv && typeof attestorVkKv.get === "function") {
+      const stored = await attestorVkKv.get(attestorVkKey);
+      if (stored === null || stored === undefined || stored === "") {
+        throw Object.assign(
+          new Error(`Attestor public key "${attestorVkKey}" is missing from KV.`),
+          { code: "bot_gate_unconfigured" },
+        );
+      }
+      cachedAttestorVkHex = decodeAttestorKeyValue(stored, pin);
+      return cachedAttestorVkHex;
+    }
+    throw Object.assign(
+      new Error("Bot gate attestor verifying key is not configured."),
+      { code: "bot_gate_unconfigured" },
+    );
+  }
+
+  async function loadDependencies({ requireReplayStore }) {
+    if (staticConfigError) {
+      throw Object.assign(new Error(staticConfigError), { code: "bot_gate_unconfigured" });
+    }
+    if (!stampStore || (typeof stampStore.loadStampByBotAddress !== "function" && typeof stampStore.loadStamp !== "function")) {
+      throw Object.assign(new Error("Bot gate stamp store is missing or invalid."), {
+        code: "bot_gate_unconfigured",
+      });
+    }
+    if (!rosterStore || typeof rosterStore.loadAddresses !== "function") {
+      throw Object.assign(new Error("Bot gate durable roster store is missing or invalid."), {
+        code: "bot_gate_unconfigured",
+      });
+    }
+    if (requireReplayStore && (!replayStore || typeof replayStore.consume !== "function")) {
+      throw Object.assign(new Error("Bot gate replay store is missing or invalid."), {
+        code: "bot_gate_unconfigured",
+      });
+    }
+    const [trustedAttestorVkHex, rosterAddresses] = await Promise.all([
+      resolveAttestorVkHex(),
+      rosterStore.loadAddresses(),
+    ]);
+    if (!(rosterAddresses instanceof Set) || rosterAddresses.size === 0) {
+      throw Object.assign(new Error("Bot gate durable roster is empty or unreadable."), {
+        code: "bot_gate_unconfigured",
+      });
+    }
+    return { trustedAttestorVkHex, rosterAddresses };
+  }
+
+  async function findMatchedRosterKeys(candidateAddresses, rosterAddresses) {
+    const normalized = new Set();
+    for (const raw of candidateAddresses || []) {
+      const addr = normalizeHex(raw, 32);
+      if (addr && !isAllZeroHex(addr)) normalized.add(addr);
+    }
+    const matched = [];
+    for (const addr of normalized) {
+      if (rosterAddresses.has(addr)) {
+        matched.push(addr);
+        continue;
+      }
+      const inStampStore = await knownBotAddressInStore(stampStore, addr);
+      if (inStampStore) {
+        matched.push(addr);
+      }
+    }
+    return matched;
+  }
+
+  return {
+    mode: parsedMode.mode,
+    modeValid: parsedMode.valid,
+    configError: staticConfigError,
+
+    describeStatus() {
+      return {
+        mode: parsedMode.mode,
+        modeValid: parsedMode.valid,
+        verifyOnChain: false,
+        hasStampStore: Boolean(stampStore),
+        hasRosterStore: Boolean(rosterStore),
+        hasReplayStore: Boolean(replayStore && typeof replayStore.consume === "function"),
+        hasAttestorConfig: Boolean(
+          (attestorVkB64 && String(attestorVkB64).trim()) ||
+            (attestorVkHex && String(attestorVkHex).trim()) ||
+            (attestorVkSha256 && attestorVkKv),
+        ),
+        configError: staticConfigError,
+      };
+    },
+
+    /**
+     * Request-time gate check for mutating app endpoints.
+     * Enforces verifyRegisteredBot (with replay guard, verifyOnChain: false) + status checks
+     * for every roster key involved in the request.
+     */
+    async checkRequest({ candidateAddresses, botGate, expectedAction, nowMs }) {
+      const validatedProof = validateBotGateProofInput(botGate);
+      if (parsedMode.valid && parsedMode.mode === "off") {
+        return { ok: true, enforced: false, observedFailure: null, matchedKeys: [], verifiedBot: null };
+      }
+      if (!parsedMode.valid) {
+        return {
+          ok: false,
+          unconfigured: true,
+          code: "bot_gate_unconfigured",
+          reason: staticConfigError,
+          matchedKeys: [],
+        };
+      }
+
+      const allCandidates = [...(candidateAddresses || [])];
+      if (validatedProof?.botPublicKeyHex) {
+        const pk = normalizeHex(validatedProof.botPublicKeyHex, ML_DSA_87_PUBLIC_KEY_LEN);
+        if (pk) allCandidates.push(deriveThyreosAddress(pk));
+      }
+
+      let deps;
+      let matchedKeys;
+      try {
+        deps = await loadDependencies({ requireReplayStore: true });
+        matchedKeys = await findMatchedRosterKeys(allCandidates, deps.rosterAddresses);
+      } catch (err) {
+        const failure = {
+          ok: false,
+          unconfigured: true,
+          code: err?.code === "signing_key_refused" ? "signing_key_refused" : "bot_gate_unconfigured",
+          reason: err?.message || "Bot registration gate is not configured or unreadable.",
+          matchedKeys: [],
+        };
+        if (parsedMode.mode === "observe") {
+          return { ok: true, enforced: false, observedFailure: failure, matchedKeys: [], verifiedBot: null };
+        }
+        return failure;
+      }
+
+      if (matchedKeys.length === 0) {
+        return { ok: true, enforced: false, observedFailure: null, matchedKeys: [], verifiedBot: null };
+      }
+
+      const nowSec = Math.floor(nowMs / 1000);
+      let failure = null;
+      let verifiedBot = null;
+
+      if (!validatedProof) {
+        failure = {
+          ok: false,
+          unconfigured: false,
+          code: "bot_proof_required",
+          reason: "Registered roster bot key requires a valid botGate proof.",
+          matchedKeys,
+        };
+      } else {
+        let verified;
+        try {
+          verified = await verifyRegisteredBot({
+            botPublicKeyHex: validatedProof.botPublicKeyHex,
+            botProof: validatedProof.botProof,
+            now: nowSec,
+            store: stampStore,
+            replayStore,
+            trustedAttestorVkHex: deps.trustedAttestorVkHex,
+            denylist: parsedDenylist,
+            verifyOnChain: false,
+            expectedAction,
+          });
+        } catch (err) {
+          failure = {
+            ok: false,
+            unconfigured: true,
+            code: "bot_gate_unconfigured",
+            reason: err?.message || "Bot registration gate verification failed due to storage error.",
+            matchedKeys,
+          };
+        }
+        if (!failure && (!verified || !verified.ok)) {
+          const isUnconfigured = verified?.code === "gate_unconfigured";
+          failure = {
+            ok: false,
+            unconfigured: isUnconfigured,
+            code: verified?.code || "bot_gate_denied",
+            reason: verified?.reason || "Bot registration gate verification failed.",
+            matchedKeys,
+          };
+        } else if (!failure) {
+          const provenAddress = normalizeHex(verified.botAddress, 32);
+          if (!matchedKeys.includes(provenAddress)) {
+            failure = {
+              ok: false,
+              unconfigured: false,
+              code: "bot_key_mismatch",
+              reason: "botGate proof key does not match any roster key involved in this request.",
+              matchedKeys,
+            };
+          } else {
+            verifiedBot = verified;
+          }
+        }
+      }
+
+      // Also verify every other matched roster key (including historical keys) has a valid current stamp.
+      if (!failure) {
+        const provenAddress = normalizeHex(verifiedBot?.botAddress, 32);
+        for (const addr of matchedKeys) {
+          if (addr === provenAddress) continue;
+          let status;
+          try {
+            status = await checkRegisteredBotStatus({
+              botAddressHex: addr,
+              store: stampStore,
+              trustedAttestorVkHex: deps.trustedAttestorVkHex,
+              denylist: parsedDenylist,
+              now: nowSec,
+            });
+          } catch (err) {
+            failure = {
+              ok: false,
+              unconfigured: true,
+              code: "bot_gate_unconfigured",
+              reason: err?.message || "Stamp store is unreadable.",
+              matchedKeys,
+            };
+            break;
+          }
+          if (!status || !status.ok) {
+            failure = {
+              ok: false,
+              unconfigured: status?.code === "gate_unconfigured",
+              code: status?.code || "bot_gate_denied",
+              reason: status?.reason || `Roster key ${addr} does not have a valid current stamp.`,
+              matchedKeys,
+            };
+            break;
+          }
+        }
+      }
+
+      if (failure) {
+        if (parsedMode.mode === "observe") {
+          return { ok: true, enforced: false, observedFailure: failure, matchedKeys, verifiedBot: null };
+        }
+        return failure;
+      }
+
+      return { ok: true, enforced: parsedMode.mode === "enforce", observedFailure: null, matchedKeys, verifiedBot };
+    },
+
+    /**
+     * Payment-time / review-time status check (no fresh bot signature required).
+     * Checks every involved roster key (including historical keys) with checkRegisteredBotStatus.
+     */
+    async checkStatus({ candidateAddresses, nowMs }) {
+      if (parsedMode.valid && parsedMode.mode === "off") {
+        return { ok: true, enforced: false, observedFailure: null, matchedKeys: [] };
+      }
+      if (!parsedMode.valid) {
+        return {
+          ok: false,
+          unconfigured: true,
+          code: "bot_gate_unconfigured",
+          reason: staticConfigError,
+          matchedKeys: [],
+        };
+      }
+
+      let deps;
+      let matchedKeys;
+      try {
+        deps = await loadDependencies({ requireReplayStore: true });
+        matchedKeys = await findMatchedRosterKeys(candidateAddresses, deps.rosterAddresses);
+      } catch (err) {
+        const failure = {
+          ok: false,
+          unconfigured: true,
+          code: err?.code === "signing_key_refused" ? "signing_key_refused" : "bot_gate_unconfigured",
+          reason: err?.message || "Bot registration gate is not configured or unreadable.",
+          matchedKeys: [],
+        };
+        if (parsedMode.mode === "observe") {
+          return { ok: true, enforced: false, observedFailure: failure, matchedKeys: [] };
+        }
+        return failure;
+      }
+
+      if (matchedKeys.length === 0) {
+        return { ok: true, enforced: false, observedFailure: null, matchedKeys: [] };
+      }
+
+      const nowSec = Math.floor(nowMs / 1000);
+      let failure = null;
+      for (const addr of matchedKeys) {
+        let status;
+        try {
+          status = await checkRegisteredBotStatus({
+            botAddressHex: addr,
+            store: stampStore,
+            trustedAttestorVkHex: deps.trustedAttestorVkHex,
+            denylist: parsedDenylist,
+            now: nowSec,
+          });
+        } catch (err) {
+          failure = {
+            ok: false,
+            unconfigured: true,
+            code: "bot_gate_unconfigured",
+            reason: err?.message || "Stamp store is unreadable.",
+            matchedKeys,
+          };
+          break;
+        }
+        if (!status || !status.ok) {
+          failure = {
+            ok: false,
+            unconfigured: status?.code === "gate_unconfigured",
+            code: status?.code || "bot_gate_denied",
+            reason: status?.reason || `Roster key ${addr} does not have a valid current stamp.`,
+            matchedKeys,
+          };
+          break;
+        }
+      }
+
+      if (failure) {
+        if (parsedMode.mode === "observe") {
+          return { ok: true, enforced: false, observedFailure: failure, matchedKeys };
+        }
+        return failure;
+      }
+
+      return { ok: true, enforced: parsedMode.mode === "enforce", observedFailure: null, matchedKeys };
+    },
+  };
+}
+
+/**
+ * Build a RewardsBotGate from Cloudflare Worker env bindings and Durable Object storage.
+ */
+export function buildRewardsBotGateFromEnv(env, storage, { now = () => Date.now() } = {}) {
+  const parsedMode = parseBotGateMode(env?.BOT_GATE_MODE);
+  if (parsedMode.valid && parsedMode.mode === "off") {
+    return createRewardsBotGate({ mode: "off" });
+  }
+  if (!parsedMode.valid) {
+    return createRewardsBotGate({ mode: env?.BOT_GATE_MODE });
+  }
+
+  let configError = null;
+  let stampStore = null;
+  try {
+    if (env?.AGENTBV_STAMP_STORE && typeof env.AGENTBV_STAMP_STORE.get === "function") {
+      stampStore = createKvStampStore(env.AGENTBV_STAMP_STORE);
+    } else if (env?.AGENTBV_STAMP_STORE_JSON) {
+      stampStore = createSnapshotStampStore(env.AGENTBV_STAMP_STORE_JSON);
+    }
+  } catch (err) {
+    configError = err?.message || "Bot gate stamp store configuration is invalid.";
+  }
+
+  let rosterStore = null;
+  if (!configError) {
+    try {
+      const rosterKey = env?.BOT_GATE_ROSTER_KEY || DEFAULT_ROSTER_KV_KEY;
+      if (env?.BOT_GATE_ROSTER_KV && typeof env.BOT_GATE_ROSTER_KV.get === "function") {
+        rosterStore = createKvRosterStore(env.BOT_GATE_ROSTER_KV, rosterKey);
+      } else if (env?.BOT_GATE_ROSTER_JSON) {
+        rosterStore = createSnapshotRosterStore(env.BOT_GATE_ROSTER_JSON);
+      } else if (env?.BOT_GATE_ROSTER_KEY && env?.AGENTBV_STAMP_STORE && typeof env.AGENTBV_STAMP_STORE.get === "function") {
+        rosterStore = createKvRosterStore(env.AGENTBV_STAMP_STORE, rosterKey);
+      }
+    } catch (err) {
+      configError = err?.message || "Bot gate roster configuration is invalid.";
+    }
+  }
+
+  let replayStore = null;
+  if (!configError && storage) {
+    try {
+      replayStore = createLedgerReplayStore(storage, { now });
+    } catch (err) {
+      configError = err?.message || "Bot gate replay store configuration is invalid.";
+    }
+  }
+
+  const attestorVkKv =
+    env?.BOT_GATE_ROSTER_KV && typeof env.BOT_GATE_ROSTER_KV.get === "function"
+      ? env.BOT_GATE_ROSTER_KV
+      : env?.AGENTBV_STAMP_STORE && typeof env.AGENTBV_STAMP_STORE.get === "function"
+        ? env.AGENTBV_STAMP_STORE
+        : null;
+
+  return createRewardsBotGate({
+    mode: parsedMode.mode,
+    stampStore,
+    rosterStore,
+    replayStore,
+    attestorVkB64: env?.BOT_GATE_ATTESTOR_VK_B64 || null,
+    attestorVkSha256: env?.BOT_GATE_ATTESTOR_VK_SHA256 || null,
+    attestorVkKv,
+    attestorVkKey: env?.BOT_GATE_ATTESTOR_VK_KEY || DEFAULT_ATTESTOR_VK_KV_KEY,
+    denylist: env?.BOT_GATE_DENYLIST_JSON || env?.AGENTBV_DENYLIST_JSON || [],
+    configError,
+  });
+}

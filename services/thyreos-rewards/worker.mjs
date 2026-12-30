@@ -9,6 +9,7 @@ import { createThyreosChainClient } from "./src/chainClient.mjs";
 import { BATCH_INTERVAL_MS, PINNED_CHAIN_ID, PINNED_NETWORK_ID } from "./src/constants.mjs";
 import { parseOperatorCredentials } from "./src/auth.mjs";
 import { createRewardsHttpHandler } from "./src/http.mjs";
+import { buildRewardsBotGateFromEnv } from "./src/botGateAdapter.mjs";
 import { RewardsService } from "./src/ledger.mjs";
 import { createTestnetSignerFromSeed } from "./src/signer.mjs";
 import { DurableObjectStorageAdapter } from "./src/storage.mjs";
@@ -30,11 +31,13 @@ function buildServiceFromEnv(storage, env) {
     fetchImpl: globalThis.fetch.bind(globalThis),
     liveEnabled: env.LIVE_PAYOUT_ENABLED === "true",
   });
+  const botGate = buildRewardsBotGateFromEnv(env, storage);
   const service = new RewardsService({
     storage,
     chainClient,
     signer,
     broadcaster,
+    botGate,
     poolAddresses: {
       reserveAddress: env.THYREOS_POOL_RESERVE_ADDRESS || null,
       payoutWalletAddress: env.THYREOS_POOL_PAYOUT_ADDRESS || signer?.address || null,
