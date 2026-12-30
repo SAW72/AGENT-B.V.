@@ -70,7 +70,9 @@ export class RewardsLedgerDO {
   async ensureAlarm() {
     const existing = await this.state.storage.getAlarm();
     if (existing == null) {
-      await this.state.storage.setAlarm(Date.now() + BATCH_INTERVAL_MS);
+      const regular = Date.now() + BATCH_INTERVAL_MS;
+      await this.state.storage.put("regularAlarmAt", regular);
+      await this.state.storage.setAlarm(regular);
     }
   }
 
@@ -80,10 +82,19 @@ export class RewardsLedgerDO {
   }
 
   async alarm() {
+    const now = Date.now();
+    let summary = null;
     try {
-      await this.service.tick();
+      summary = await this.service.tick();
     } finally {
-      await this.state.storage.setAlarm(Date.now() + BATCH_INTERVAL_MS);
+      const storedRegular = await this.state.storage.get("regularAlarmAt");
+      const scheduled = chooseNextAlarm({
+        nowMs: now,
+        regularAlarmAt: typeof storedRegular === "number" ? storedRegular : null,
+        followUpAtMs: summary?.payoutFollowUpAtMs ?? null,
+      });
+      await this.state.storage.put("regularAlarmAt", scheduled.regularAlarmAt);
+      await this.state.storage.setAlarm(scheduled.nextAlarmAt);
     }
   }
 }
@@ -95,3 +106,19 @@ export default {
     return stub.fetch(request);
   },
 };
+
+export function chooseNextAlarm({ nowMs, regularAlarmAt, followUpAtMs }) {
+  let regular = regularAlarmAt;
+  if (regular == null || nowMs >= regular) {
+    regular = nowMs + BATCH_INTERVAL_MS;
+  }
+  let next = regular;
+  if (
+    typeof followUpAtMs === "number" &&
+    followUpAtMs > nowMs &&
+    followUpAtMs < regular
+  ) {
+    next = followUpAtMs;
+  }
+  return { nextAlarmAt: next, regularAlarmAt: regular };
+}

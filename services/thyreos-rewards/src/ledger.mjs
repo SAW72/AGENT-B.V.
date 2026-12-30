@@ -2381,6 +2381,7 @@ export class RewardsService {
         summary.reconciledPaid += await this._reconcilePayingBatchesLocked(state, nowMs);
       }
 
+      let deferredByPace = false;
       // 4. Batched payouts (only if pool refreshed, unpaused, season open, signer & broadcaster present)
       if (poolRefreshed && !state.paused && state.season.status === "open" && this.signer && this.broadcaster) {
         const globalPaidOrPaying24h = Object.values(state.payoutBatches)
@@ -2438,26 +2439,24 @@ export class RewardsService {
           .filter((b) => b.status === "paying" && b.submitRetryLater === true && b.signedTx)
           .sort((a, b) => a.nonce - b.nonce);
         for (const batch of retryable) {
-          if (stopSubmits || submitsThisCycle >= PAYOUT_SUBMIT_MAX_PER_CYCLE) break;
-          if (this._submitGate(state, nowMs)) break;
+          if (stopSubmits || submitsThisCycle >= PAYOUT_SUBMIT_MAX_PER_CYCLE) {
+            deferredByPace = true;
+            break;
+          }
+          if (this._submitGate(state, nowMs)) {
+            deferredByPace = true;
+            break;
+          }
           const refusal = this._rebroadcastRefusal(state, batch, nowMs);
           if (refusal) {
-            this._audit(state, "system", "payout_batch_retry_refused", {
-              batchId: batch.batchId,
-              tx: batch.tx,
-              reason: refusal,
-            });
+            this._auditRetryRefusalOnce(state, batch, refusal);
             continue;
           }
           const signedRetry = batch.signedTx;
           try {
             this._assertRebroadcastPinned(batch, signedRetry);
           } catch (err) {
-            this._audit(state, "system", "payout_batch_retry_refused", {
-              batchId: batch.batchId,
-              tx: batch.tx,
-              reason: err?.code || "invalid_state",
-            });
+            this._auditRetryRefusalOnce(state, batch, err?.code || "invalid_state");
             continue;
           }
           const outbound = {
@@ -2470,6 +2469,7 @@ export class RewardsService {
             submitsThisCycle += 1;
             await this.broadcaster.submitTransfer(outbound);
             batch.submitRetryLater = false;
+            batch.retryRefusalLogged = null;
             summary.batchesBroadcast += 1;
             this._audit(state, "system", "payout_batch_retry_broadcast", {
               batchId: batch.batchId,
@@ -2490,6 +2490,7 @@ export class RewardsService {
               this._noteSubmitThrottle(state, nowMs, err);
               batch.submitRetryLater = true;
               stopSubmits = true;
+              deferredByPace = true;
               break;
             }
           }
@@ -2506,8 +2507,14 @@ export class RewardsService {
             let nextNonce = Math.max(chainNonce.next, state.signerNextNonce || 0);
             let availableHot = this._poolMetrics(state).availableHot;
             for (const [recipient, groupedRewards] of byRecipient.entries()) {
-              if (stopSubmits || submitsThisCycle >= PAYOUT_SUBMIT_MAX_PER_CYCLE) break;
-              if (this._submitGate(state, nowMs)) break;
+              if (stopSubmits || submitsThisCycle >= PAYOUT_SUBMIT_MAX_PER_CYCLE) {
+                if (!stopSubmits || deferredByPace) deferredByPace = true;
+                break;
+              }
+              if (this._submitGate(state, nowMs)) {
+                deferredByPace = true;
+                break;
+              }
               const rewardList = [];
               for (const r of groupedRewards) {
                 const action = state.actions[r.actionId];
@@ -2598,6 +2605,7 @@ export class RewardsService {
                   batch.submitRetryLater = true;
                   this._noteSubmitThrottle(state, nowMs, err);
                   stopSubmits = true;
+                  deferredByPace = true;
                 }
                 this._audit(state, "system", "payout_batch_uncertain", {
                   batchId,
@@ -2613,6 +2621,11 @@ export class RewardsService {
 
       const metrics = this._poolMetrics(state);
       summary.lowPoolAlert = metrics.lowPoolAlert;
+      summary.payoutFollowUpAtMs = this._payoutFollowUpAt(state, nowMs, {
+        deferredByPace: typeof deferredByPace === "boolean" ? deferredByPace : false,
+        livePayoutDisabled: summary.livePayoutDisabled,
+        poolRefreshFailed: summary.poolRefreshFailed,
+      });
       await this._saveState(state);
       return summary;
     });
@@ -2987,6 +3000,29 @@ export class RewardsService {
   }
 
 
+
+
+  _auditRetryRefusalOnce(state, batch, reason) {
+    if (batch.retryRefusalLogged === reason) return;
+    batch.retryRefusalLogged = reason;
+    this._audit(state, "system", "payout_batch_retry_refused", {
+      batchId: batch.batchId,
+      tx: batch.tx,
+      reason,
+    });
+  }
+
+
+  _payoutFollowUpAt(state, nowMs, flags) {
+    if (state.paused || state.season?.status !== "open") return null;
+    if (!this.broadcaster?.liveEnabled || flags.livePayoutDisabled || flags.poolRefreshFailed) return null;
+    if (!flags.deferredByPace) return null;
+    const gate = state.payoutSubmit || { lastSubmitAtMs: 0, backoffUntilMs: 0 };
+    const pacedAt = gate.lastSubmitAtMs ? gate.lastSubmitAtMs + PAYOUT_SUBMIT_MIN_INTERVAL_MS : nowMs + PAYOUT_SUBMIT_MIN_INTERVAL_MS;
+    const backoffAt = gate.backoffUntilMs || 0;
+    const at = Math.max(pacedAt, backoffAt, nowMs + 1000);
+    return at;
+  }
 
   _submitGate(state, nowMs) {
     const gate = state.payoutSubmit || { lastSubmitAtMs: 0, backoffUntilMs: 0 };
@@ -3509,8 +3545,15 @@ export class RewardsService {
         decision: body.decision,
         status: reward.status,
       };
-      if (body.decision === "uphold_appeal" && body.replacementTx) {
-        auditDetails.replacementTx = normalizeHex(body.replacementTx, 32) || null;
+      if (body.decision === "uphold_appeal") {
+        const linked = reward.payoutBatchId ? state.payoutBatches[reward.payoutBatchId] : null;
+        const released = Object.values(state.payoutBatches).find(
+          (b) => b.replacementProof?.replacementTx && Array.isArray(b.rewardIds) && b.rewardIds.includes(reward.rewardId),
+        );
+        const batch = linked?.replacementProof ? linked : released || linked;
+        const reused = batch?.replacementProof?.replacementTx || null;
+        const supplied = body.replacementTx ? normalizeHex(body.replacementTx, 32) : null;
+        if (supplied || reused) auditDetails.replacementTx = supplied || reused;
       }
       if (body.decision === "approve") {
         auditDetails.operatorAttestationOverride = reward.review?.operatorAttestationOverride === true;

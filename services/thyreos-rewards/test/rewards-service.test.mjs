@@ -3157,3 +3157,107 @@ test("failed on-chain payout stays unrepayable through appeal even with a replac
   });
   assert.equal(uphold.status, 409, JSON.stringify(uphold.body));
 });
+
+test("several recipients are paid by 10-second follow-up alarms within one regular cycle", async () => {
+  const { chooseNextAlarm } = await import("../worker.mjs");
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  await approvedRoutine(h, "proj-pace-a");
+  await approvedRoutine(h, "proj-pace-b");
+  await approvedRoutine(h, "proj-pace-c");
+  const start = h.now();
+  const regular = start + 10 * 60 * 1000;
+  let tick = await h.service.tick();
+  assert.equal(h.broadcasts.length, 1);
+  assert.equal(tick.payoutFollowUpAtMs, start + 10_000);
+  let schedule = chooseNextAlarm({ nowMs: start, regularAlarmAt: regular, followUpAtMs: tick.payoutFollowUpAtMs });
+  assert.equal(schedule.nextAlarmAt, start + 10_000);
+  assert.equal(schedule.regularAlarmAt, regular);
+
+  h.advance(10_000);
+  tick = await h.service.tick();
+  assert.equal(h.broadcasts.length, 2);
+  schedule = chooseNextAlarm({ nowMs: h.now(), regularAlarmAt: schedule.regularAlarmAt, followUpAtMs: tick.payoutFollowUpAtMs });
+  assert.equal(schedule.nextAlarmAt, start + 20_000);
+  assert.equal(schedule.regularAlarmAt, regular);
+
+  h.advance(10_000);
+  tick = await h.service.tick();
+  assert.equal(h.broadcasts.length, 3);
+  assert.equal(tick.payoutFollowUpAtMs, null);
+  schedule = chooseNextAlarm({ nowMs: h.now(), regularAlarmAt: schedule.regularAlarmAt, followUpAtMs: tick.payoutFollowUpAtMs });
+  assert.equal(schedule.nextAlarmAt, regular);
+  assert.ok(h.now() - start < 60_000);
+});
+
+test("follow-up alarms are not scheduled for paused, disabled, backoff-only, held, or refused payouts", async () => {
+  const paused = createHarness();
+  await paused.openFundedSeason("80000", "20000");
+  await approvedRoutine(paused, "proj-follow-paused");
+  await approvedRoutine(paused, "proj-follow-paused-2");
+  await paused.callAdmin({ method: "POST", path: "/v1/admin/pause", body: { paused: true, reason: "hold" } });
+  let tick = await paused.service.tick();
+  assert.equal(tick.payoutFollowUpAtMs, null);
+  assert.equal(paused.broadcasts.length, 0);
+
+  const disabled = createHarness({ broadcasterMode: "disabled" });
+  await disabled.openFundedSeason("80000", "20000");
+  await approvedRoutine(disabled, "proj-follow-disabled");
+  await approvedRoutine(disabled, "proj-follow-disabled-2");
+  tick = await disabled.service.tick();
+  assert.equal(tick.livePayoutDisabled, true);
+  assert.equal(tick.payoutFollowUpAtMs, null);
+
+  const refused = createHarness();
+  await refused.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(refused, "proj-follow-refused");
+  refused.service.broadcaster.submitTransfer = async (signed) => {
+    refused.broadcasts.push(signed);
+    throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 60_000 });
+  };
+  await refused.service.tick();
+  let state = await refused.service._loadState();
+  const batch = Object.values(state.payoutBatches).find((b) => b.status === "paying");
+  const action = state.actions[routine.reg.body.actionId];
+  await refused.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: { denylistTarget: action.builderId, denied: true },
+  });
+  refused.advance(60_000);
+  tick = await refused.service.tick();
+  assert.equal(refused.broadcasts.length, 1);
+  assert.equal(tick.payoutFollowUpAtMs, null);
+  state = await refused.service._loadState();
+  assert.equal(state.payoutBatches[batch.batchId].status, "paying");
+
+  const held = createHarness();
+  await held.openFundedSeason("80000", "20000");
+  tick = await held.service.tick();
+  assert.equal(tick.payoutFollowUpAtMs, null);
+});
+
+test("refused automatic retry writes one audit entry per refusal state", async () => {
+  const h = createHarness();
+  await h.openFundedSeason("80000", "20000");
+  const routine = await approvedRoutine(h, "proj-refusal-once");
+  h.service.broadcaster.submitTransfer = async (signed) => {
+    h.broadcasts.push(signed);
+    throw Object.assign(new Error("slow"), { code: "rate_limited", retryLater: true, retryAfterMs: 60_000 });
+  };
+  await h.service.tick();
+  const state = await h.service._loadState();
+  const action = state.actions[routine.reg.body.actionId];
+  await h.callAdmin({
+    method: "POST",
+    path: "/v1/admin/attestations",
+    body: { denylistTarget: action.builderId, denied: true },
+  });
+  h.advance(60_000);
+  await h.service.tick();
+  h.advance(10 * 60 * 1000);
+  await h.service.tick();
+  const after = await h.service._loadState();
+  const refusals = after.auditLog.filter((e) => e.action === "payout_batch_retry_refused");
+  assert.equal(refusals.length, 1);
+});
