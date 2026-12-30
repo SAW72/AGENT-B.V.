@@ -131,6 +131,39 @@ async function unsealSessionToken(body, secret) {
   return copy;
 }
 
+
+function parseFlaggedExpiryPaging(pathAndQuery) {
+  const qIndex = pathAndQuery.indexOf("?");
+  if (qIndex === -1) return { offset: 0, limit: 100, includeNextCursor: false };
+  const params = new URLSearchParams(pathAndQuery.slice(qIndex + 1));
+  const allowed = new Set(["limit", "cursor"]);
+  for (const key of params.keys()) {
+    if (!allowed.has(key)) {
+      throw new ApiError(400, "invalid_request", "Unknown query parameter " + key + ".");
+    }
+  }
+  if (params.getAll("limit").length > 1 || params.getAll("cursor").length > 1) {
+    throw new ApiError(400, "invalid_request", "limit and cursor may be sent only once.");
+  }
+  let limit = 100;
+  if (params.has("limit")) {
+    const raw = params.get("limit");
+    if (!/^[1-9][0-9]{0,2}$/.test(raw) || Number(raw) > 100) {
+      throw new ApiError(400, "invalid_request", "limit must be an integer from 1 to 100.");
+    }
+    limit = Number(raw);
+  }
+  let offset = 0;
+  if (params.has("cursor")) {
+    const raw = params.get("cursor");
+    if (!/^(0|[1-9][0-9]{0,8})$/.test(raw)) {
+      throw new ApiError(400, "invalid_request", "cursor must be a non-negative integer offset.");
+    }
+    offset = Number(raw);
+  }
+  return { offset, limit, includeNextCursor: true };
+}
+
 export function createRewardsHttpHandler({ service, appSecrets, operatorSecrets }) {
   async function handleAdmin(request, method, path, pathAndQuery, rawBody, json) {
     await service.enqueue(async () => {
@@ -149,7 +182,7 @@ export function createRewardsHttpHandler({ service, appSecrets, operatorSecrets 
     const operatorId = request.headers.get("x-rewards-operator").trim();
 
     if (method === "GET" && path === "/v1/admin/status") {
-      return jsonResponse(200, await service.adminGetStatus());
+      return jsonResponse(200, await service.adminGetStatus(parseFlaggedExpiryPaging(pathAndQuery)));
     }
     if (method === "POST" && path === "/v1/admin/pause") {
       return jsonResponse(200, await service.adminSetPause({ operatorId, body: json }));
