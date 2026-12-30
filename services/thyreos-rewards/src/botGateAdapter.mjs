@@ -1118,7 +1118,6 @@ export function createRewardsBotGate({
 
       const result = { ok: true, enforced: parsedMode.mode === "enforce", observedFailure: null, matchedKeys, verifiedBot };
       if (deferred && pendingConsume) {
-        result.commitProof = () => replayStore.consume(pendingConsume);
         result.prepareProof = () => {
           if (typeof replayStore.prepare !== "function") {
             throw Object.assign(new Error("Bot gate replay store cannot prepare a proof record."), {

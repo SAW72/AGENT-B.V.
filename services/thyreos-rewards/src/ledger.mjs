@@ -1623,8 +1623,6 @@ export class RewardsService {
     });
   }
 
-
-
   async _saveStateWithDeferredProof(state, gateRes) {
     if (!gateRes || typeof gateRes.prepareProof !== "function") {
       await this._saveState(state);
@@ -2183,8 +2181,6 @@ export class RewardsService {
           retryable: true,
         });
       }
-      let registrationSaved = false;
-      try {
       // Refresh live on-chain pool balances & reconcile paying batches before solvency check
       await this._refreshPoolBalancesLocked(state, nowMs);
       const maxFeePerPayout = BigInt(state.pool.maxFeePerPayout || "0");
@@ -2239,28 +2235,6 @@ export class RewardsService {
           "Unable to verify pinned Thyreos testnet height and sender nonce.",
           { retryable: true },
         );
-      }
-
-      let proofPut = null;
-      if (typeof registerGateRes.prepareProof === "function") {
-        let prepared;
-        try {
-          prepared = await registerGateRes.prepareProof();
-        } catch {
-          throw new ApiError(503, "bot_gate_unconfigured", "Bot proof replay store could not record this proof.", {
-            retryable: true,
-          });
-        }
-        if (!prepared || prepared.ok !== true) {
-          throw new ApiError(403, "bot_gate_denied", prepared?.reason || "This bot proof nonce was already used.", {
-            details: { gateCode: prepared?.code || "proof_replayed" },
-          });
-        }
-        proofPut = { key: prepared.key, record: prepared.record, prepare: registerGateRes.prepareProof };
-      } else if (typeof registerGateRes.commitProof === "function") {
-        throw new ApiError(503, "bot_gate_unconfigured", "Bot proof replay store cannot prepare a proof record.", {
-          retryable: true,
-        });
       }
 
       const actionId = this._nextId(state, "action", "act");
@@ -2380,42 +2354,13 @@ export class RewardsService {
         rules: plannedRewards.map((p) => p.rule),
         totalReserved: totalPlannedAmount.toString(),
       });
-      if (proofPut) {
-        let again;
-        try {
-          again = await proofPut.prepare();
-        } catch {
-          throw new ApiError(503, "bot_gate_unconfigured", "Bot proof replay store could not record this proof.", {
-            retryable: true,
-          });
-        }
-        if (!again || again.ok !== true) {
-          throw new ApiError(403, "bot_gate_denied", again?.reason || "This bot proof nonce was already used.", {
-            details: { gateCode: again?.code || "proof_replayed" },
-          });
-        }
-        proofPut = { key: again.key, record: again.record };
-      }
-      const replayStorage = this.botGate && this.botGate.replayStorage;
-      const sameReplayStorage = !proofPut || replayStorage === this.storage || replayStorage == null;
-      if (proofPut && !sameReplayStorage && typeof replayStorage.put === "function") {
-        // Test harnesses sometimes keep replay records on a different MemoryStorage.
-        // The worker builds the replay store on the ledger storage, so this path is not used there.
-        await replayStorage.put(proofPut.key, proofPut.record);
-        await this._saveState(state);
-      } else {
-        await this._saveState(state, proofPut ? { puts: { [proofPut.key]: proofPut.record } } : undefined);
-      }
-      registrationSaved = true;
+      await this._saveStateWithDeferredProof(state, registerGateRes);
       await this._clearRegistrationAttempts(attemptKeys);
 
       return {
         status: 201,
         body: this._formatAction(state, actionRecord, { includeRegistrationFields: true }),
       };
-      } catch (err) {
-        throw err;
-      }
     });
   }
 
@@ -3283,11 +3228,15 @@ export class RewardsService {
       });
       try {
         await pruneExpiredBotReplayRecords(this.storage, { now: this.now });
-      await this._pruneRegistrationAttempts();
       } catch {
         // Do not log the raw error: storage errors can contain sensitive data.
         // Keep the records and retry on a later regular tick without changing alarm scheduling.
         console.error("thyreos_rewards_bot_replay_prune_failed: expired replay records could not be pruned; retrying on a later tick.");
+      }
+      try {
+        await this._pruneRegistrationAttempts();
+      } catch {
+        console.error("thyreos_rewards_registration_attempt_prune_failed: expired registration attempt records could not be pruned; retrying on a later tick.");
       }
       await this._saveState(state);
       return summary;

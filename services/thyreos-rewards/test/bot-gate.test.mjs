@@ -1626,9 +1626,10 @@ test("tick prunes a bounded page of expired replay records without removing vali
     console.error = originalError;
   }
   assert.equal(failedPrune.payoutFollowUpAtMs, null);
-  assert.equal(pruneLogs.length, 1);
+  assert.equal(pruneLogs.length, 2);
   assert.match(pruneLogs[0], /thyreos_rewards_bot_replay_prune_failed/);
-  assert.ok(!pruneLogs[0].includes("synthetic-secret-value"));
+  assert.match(pruneLogs[1], /thyreos_rewards_registration_attempt_prune_failed/);
+  for (const line of pruneLogs) assert.ok(!line.includes("synthetic-secret-value"));
 });
 
 test("durable object replay pruning lists only a bounded page", async () => {
@@ -3700,4 +3701,123 @@ test("atomic proof save: storage commit failure leaves nothing partly written", 
   h.storage.commit = original;
   const retry = await f.register();
   assert.equal(retry.status, 201, JSON.stringify(retry.body));
+});
+
+
+test("retry limit: each tick pruning runs independently when the other fails", async () => {
+  for (const failing of ["rewards:bot-replay:", "rewards:reg-attempt:"]) {
+    const h = createGateHarness({ botGate: createRewardsBotGate({ mode: "off" }) });
+    await h.openSeason();
+    const oldSec = Math.floor(h.now() / 1000) - 4000;
+    await h.storage.put("rewards:bot-replay:expired", { usedAtSec: oldSec, expiresAtSec: oldSec + 600 });
+    await h.storage.put("rewards:reg-attempt:builder:expired", { attempts: [h.now() - 11 * 60_000] });
+
+    const logs = [];
+    const originalError = console.error;
+    const originalList = h.storage.listPage.bind(h.storage);
+    console.error = (...args) => logs.push(args);
+    h.storage.listPage = async (prefix, options) => {
+      if (prefix === failing) throw new Error("synthetic private pruning failure");
+      return originalList(prefix, options);
+    };
+    let tick;
+    try {
+      tick = await h.service.tick();
+    } finally {
+      console.error = originalError;
+      h.storage.listPage = originalList;
+    }
+    assert.equal(tick.botGateUnavailable, false);
+    const replay = await h.storage.get("rewards:bot-replay:expired");
+    const attempt = await h.storage.get("rewards:reg-attempt:builder:expired");
+    if (failing === "rewards:bot-replay:") {
+      assert.ok(replay);
+      assert.equal(attempt, undefined);
+      assert.deepEqual(logs, [["thyreos_rewards_bot_replay_prune_failed: expired replay records could not be pruned; retrying on a later tick."]]);
+    } else {
+      assert.equal(replay, undefined);
+      assert.ok(attempt);
+      assert.deepEqual(logs, [["thyreos_rewards_registration_attempt_prune_failed: expired registration attempt records could not be pruned; retrying on a later tick."]]);
+    }
+    await h.service.tick();
+    assert.equal(await h.storage.get("rewards:bot-replay:expired"), undefined);
+    assert.equal(await h.storage.get("rewards:reg-attempt:builder:expired"), undefined);
+  }
+});
+
+test("retry limit: same verified bot under a different builder is still limited", async () => {
+  const attestor = generateWallet();
+  const bot = generateWallet();
+  const firstBuilder = generateWallet();
+  const store = createSnapshotStampStore({ version: 1, records: {} });
+  await issueSyntheticStamp({ profileId: "synth-two-builders", botWallet: bot, attestor, store });
+  const storage = new MemoryStorage();
+  const gate = createRewardsBotGate({
+    mode: "enforce",
+    stampStore: store,
+    rosterStore: createSnapshotRosterStore({ version: 1, bots: [{ botId: "synth-two-builders", address: bot.address }] }),
+    replayStore: createLedgerReplayStore(storage, { now: () => NOW_MS }),
+    attestorVkB64: toBase64(attestor.publicKey),
+  });
+  const h = createGateHarness({ botGate: gate, storage });
+  await h.openSeason();
+  await h.provisionBuilder(firstBuilder);
+  const firstSession = await h.startSession(firstBuilder);
+  const agentId = await h.registerAgent(firstBuilder, bot, firstSession, { proofWallet: bot });
+  await h.provisionBuilder(bot);
+  const secondSession = await h.startSession(bot, { proofWallet: bot });
+
+  const state = await h.service._loadState();
+  const firstId = state.walletToBuilder[firstBuilder.address];
+  const secondId = state.walletToBuilder[bot.address];
+  assert.notEqual(firstId, secondId);
+
+  function register(second) {
+    const body = {
+      networkId: PINNED_NETWORK_ID,
+      chainId: PINNED_CHAIN_ID,
+      actionType: "stamp",
+      sender: second ? bot.address : firstBuilder.address,
+      projectId: "proj-two-builders",
+      ...(second ? {} : { agentId }),
+      details: {
+        botId: "synth-two-builders",
+        projectFingerprint: randomHex(32),
+        projectDescription: "Synthetic shared bot limit",
+        revisionHash: randomHex(32),
+        changeDescription: "init",
+        sample: false,
+        sourceChainId: 84532,
+      },
+    };
+    const commitment = computeBotGateCommitment({
+      app: "agent-bv",
+      action: BOT_GATE_ACTIONS.actionRegister,
+      pathParams: {},
+      body,
+    });
+    return h.callApp({
+      path: "/v1/actions",
+      session: second ? secondSession : firstSession,
+      bindBotGate: false,
+      body: { ...body, botGate: makeBotGateProof(bot, BOT_GATE_ACTIONS.actionRegister, h.now(), commitment) },
+    });
+  }
+
+  failRegistrationChainReads(h);
+  for (let i = 0; i < 5; i += 1) {
+    const res = await register(false);
+    assert.equal(res.status, 503, JSON.stringify(res.body));
+  }
+  assert.equal((await h.storage.get("rewards:reg-attempt:bot:" + bot.address)).attempts.length, 5);
+  assert.equal(await h.storage.get("rewards:reg-attempt:builder:" + encodeURIComponent(secondId)), undefined);
+
+  const counts = countRegistrationChainReads(h);
+  const beforeReplay = Object.keys(await h.storage.list("rewards:bot-replay:")).length;
+  const refused = await register(true);
+  assert.equal(refused.status, 429, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "rate_limited");
+  assert.equal(counts.reads, 0);
+  assert.equal(await h.storage.get("rewards:reg-attempt:builder:" + encodeURIComponent(secondId)), undefined);
+  assert.equal(Object.keys(await h.storage.list("rewards:bot-replay:")).length, beforeReplay);
 });
