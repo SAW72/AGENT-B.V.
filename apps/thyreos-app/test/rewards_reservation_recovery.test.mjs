@@ -1176,7 +1176,7 @@ describe("security items on Agent BV", () => {
       await anchor(app, "s2-lost", "51".repeat(32));
       svc.faults.dropAllRepliesFor = null;
       await anchor(app, "s2-next", "52".repeat(32));
-            assert.match(rewardsText(app), /An earlier stamp lost its reward: bot id s2-lost/);
+            assert.match(rewardsText(app), /An earlier stamp lost its reward: stamp s2-lost/);
     } finally {
       await app.cleanup();
     }
@@ -2584,7 +2584,7 @@ describe("Agent BV follow-up on 9b71e00", () => {
       }
       t.localStorage.setItem(REWARDS_RESERVATION_STORE_KEY, JSON.stringify(store));
       await anchor(t.app, "item8-b", "b8".repeat(32));
-      assert.match(rewardsText(t.app), /An earlier stamp lost its reward: bot id item8-a/, rewardsText(t.app));
+      assert.match(rewardsText(t.app), /An earlier stamp lost its reward: stamp item8-a/, rewardsText(t.app));
     } finally { Date.now = realNow; await t.app.cleanup(); }
   });
 
@@ -2726,7 +2726,8 @@ describe("anchor send rule paths", () => {
         const prompts = [];
         globalThis.confirm = (m) => { prompts.push(String(m)); return false; };
         await anchor(t.app, "mark-a", "ad".repeat(32));
-        assert.ok(prompts.some((m) => MAYBE.test(m)), "prompts=" + prompts.join(" | ") + " text=" + rewardsText(t.app));
+        assert.ok(prompts.some((m) => m === "This stamp may already have been sent, and we couldn't confirm its state on the Thyreos testnet. Check your earlier transactions before you continue. Anchor it again? This sends a new transaction. Cancel sends nothing."), "prompts=" + prompts.join(" | ") + " text=" + rewardsText(t.app));
+        assert.equal(prompts.some((m) => /storage is full/i.test(m)), false, prompts.join(" | "));
         assert.equal(countChainSubmissions(t.chain), 0);
       } finally { await t.app.cleanup(); }
     });

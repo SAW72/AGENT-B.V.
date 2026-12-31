@@ -6,6 +6,7 @@ import {
   createThrowawayWallet,
   createThyreosClient,
   createAnchorGuard,
+  checkAnchorOnChain,
   TESTNET_UNREACHABLE_TEXT,
   bytesToHex,
   wipeWallet,
@@ -130,6 +131,8 @@ const els = {
   saveWallet: document.getElementById("save-wallet"),
   unlockWallet: document.getElementById("unlock-wallet"),
   persistBox: document.getElementById("persist-box"),
+  persistRewardsNote: document.getElementById("persist-rewards-note"),
+  persistNote: document.getElementById("persist-note"),
   rewardsFingerprint: document.getElementById("rewards-fingerprint"),
   rewardsPartial: document.getElementById("rewards-partial"),
   rewardsPartialText: document.getElementById("rewards-partial-text"),
@@ -874,6 +877,8 @@ async function initRewards() {
     }
   }
   if (!els.rewardsPanel) return;
+  if (els.persistRewardsNote) els.persistRewardsNote.hidden = !state.rewardsEnabled;
+  if (els.persistNote) els.persistNote.hidden = Boolean(state.rewardsEnabled);
   if (!state.rewardsEnabled) {
     els.rewardsPanel.hidden = true;
     // Saving the wallet is not a rewards feature. Keep it available with rewards off.
@@ -1040,6 +1045,7 @@ async function firstActionBlockedMessage() {
   if (key === "STATE_UNCONFIRMED" && refusalAttempt) {
     // This click will still anchor the stamp, unless it reuses an earlier anchor.
     refusalAttempt.unconfirmed = true;
+    refusalAttempt.anchoredMessage = true;
     return messageFor("STATE_UNCONFIRMED_ANCHORED");
   }
   return messageFor(key);
@@ -1243,7 +1249,7 @@ async function checkExpiredReplay(actionId) {
 
 function earlierLabel(body) {
   const botId = body?.details?.botId;
-  return botId ? `bot id ${botId}` : "an earlier stamp";
+  return botId ? AGENT_BV_NOUNS.item + " " + botId : "an earlier " + AGENT_BV_NOUNS.item;
 }
 
 function earlierRecordsForWallet(currentIds) {
@@ -1652,6 +1658,74 @@ function firstRewardPendingForDifferentStamp(actions, botId, fingerprint) {
   return false;
 }
 
+// Ask the chain about the earlier transaction itself. Only included means confirmed.
+async function earlierAnchorChainState(wallet, botId, fingerprint, tx, fallbackCommitment = "") {
+  const n = (value) => String(value ?? "").trim().toLowerCase().replace(/^0x/, "");
+  const hash = n(tx);
+  if (!/^[0-9a-f]{64}$/.test(hash)) return "unknown";
+  let found;
+  try {
+    found = await client.getTransaction(hash);
+  } catch {
+    return "unknown";
+  }
+  if (!found || (found.tx && n(found.tx) !== hash)) return "unknown";
+  const candidates = [];
+  const add = (owner, commitment, recordedTx) => {
+    if (n(recordedTx) === hash && commitment) candidates.push({ owner: n(owner || wallet), commitment: n(commitment) });
+  };
+  const stamp = String(botId || "") + ":" + fingerprint;
+  const shared = anchorGuard.read(wallet, stamp);
+  if (shared.ok && shared.record) add(wallet, shared.record.commitment, shared.record.tx);
+  try {
+    for (const entry of anchorGuard.pending()) add(entry.wallet, entry.commitment, entry.tx);
+  } catch {
+    // Other saved records can still identify this transaction.
+  }
+  // The same stamp may have been anchored earlier by another wallet in this browser.
+  const payload = n(found.payload);
+  const recordedSender = payload.length === 240 ? payload.slice(64, 128) : n(found.sender);
+  if (recordedSender && recordedSender !== n(wallet)) {
+    const other = anchorGuard.read(recordedSender, stamp);
+    if (other.ok && other.record) add(recordedSender, other.record.commitment, other.record.tx);
+  }
+  const history = historyEntryForTx(hash);
+  if (history) {
+    add(history.preimage?.attestor || history.preimage?.attestorHex || wallet, history.commitment, history.tx);
+  }
+  try {
+    for (const { id, record } of listReservationRecords()) {
+      let body = null;
+      try { body = JSON.parse(id); } catch { /* Use the current wallet. */ }
+      add(body?.sender || wallet, record?.anchorCommitment, record?.anchorTx);
+    }
+  } catch {
+    // Other saved records can still identify this transaction.
+  }
+  if (fallbackCommitment) add(wallet, fallbackCommitment, hash);
+  const cached = { getTransaction: async () => found };
+  for (const candidate of candidates) {
+    const checked = await checkAnchorOnChain(cached, {
+      wallet: candidate.owner,
+      tx: hash,
+      commitment: candidate.commitment,
+    });
+    if (checked.state === "included" || checked.state === "pending") return checked.state;
+  }
+  return "unknown";
+}
+
+// Change only the unconfirmed-reward line that this click wrote before sending.
+function showUnconfirmedRewardChainState(chainState) {
+  if (!refusalAttempt?.anchoredMessage || !els.rewardsState) return;
+  const anchored = messageFor("STATE_UNCONFIRMED_ANCHORED");
+  const pending = messageFor("STATE_UNCONFIRMED_PENDING");
+  const current = els.rewardsState.textContent;
+  if (current !== anchored && current !== pending) return;
+  if (chainState === "pending") els.rewardsState.textContent = pending;
+  else if (chainState === "included") els.rewardsState.textContent = anchored;
+}
+
 async function onAnchor() {
   if (state.busy) return;
   if (!state.wallet) {
@@ -1710,8 +1784,11 @@ async function onAnchor() {
     const deferToGuard = Boolean(maybeUnsaved && sharedRecord.ok && sharedRecord.record);
     if (
       maybeUnsaved && !deferToGuard &&
-      globalThis.confirm(messageFor("STORAGE_MAYBE_ANCHORED_WARNING")) !== true
+      globalThis.confirm(messageFor(marker.unsaved === true
+        ? "STORAGE_MAYBE_ANCHORED_WARNING"
+        : "UNKNOWN_MARKER_RETRY_WARNING")) !== true
     ) {
+      setStatus("");
       els.anchorProgress.textContent = "Anchor not repeated.";
       return;
     }
@@ -1994,21 +2071,35 @@ async function onAnchor() {
         }
       if (repeatDecision === "already_anchored_rewarded") {
           recoveredAnchorTx = knowledge.tx;
-          const text = messageFor("ALREADY_ANCHORED_NOT_REPEATED", AGENT_BV_NOUNS, { tx: knowledge.tx });
+          const chainState = await earlierAnchorChainState(sendWallet, els.botId.value, originalFingerprint, knowledge.tx, commitmentHex);
+          const statusKey = chainState === "pending" ? "PENDING_NOT_REPEATED" : "ALREADY_ANCHORED_NOT_REPEATED";
+          const text = messageFor(statusKey, AGENT_BV_NOUNS, { tx: knowledge.tx });
           setStatus(text);
           if (els.rewardsState) els.rewardsState.textContent = (text + " " + rewardText).trim();
           els.anchorProgress.textContent = "Anchor not repeated.";
           return;
         }
       if (repeatDecision === "ask_retry" || repeatDecision === "ask_retry_unconfirmed") {
-        const warning = repeatDecision === "ask_retry"
+        let warning = repeatDecision === "ask_retry"
           ? "ALREADY_ANCHORED_RETRY_WARNING"
           : "ALREADY_ANCHORED_UNCONFIRMED_RETRY_WARNING";
+        let cancelled = "ALREADY_ANCHORED_NOT_REPEATED";
+        if (repeatDecision === "ask_retry_unconfirmed") {
+          const chainState = await earlierAnchorChainState(sendWallet, els.botId.value, originalFingerprint, knowledge.tx, commitmentHex);
+          showUnconfirmedRewardChainState(chainState);
+          if (chainState === "pending") {
+            warning = "PENDING_UNCONFIRMED_RETRY_WARNING";
+            cancelled = "PENDING_NOT_REPEATED";
+          } else if (chainState !== "included") {
+            warning = "UNKNOWN_CHAIN_RETRY_WARNING";
+            cancelled = "UNKNOWN_CHAIN_NOT_REPEATED";
+          }
+        }
         const again = globalThis.confirm(
           messageFor(warning, AGENT_BV_NOUNS, { tx: knowledge.tx }),
         );
         if (again !== true) {
-          const text = messageFor("ALREADY_ANCHORED_NOT_REPEATED", AGENT_BV_NOUNS, { tx: knowledge.tx });
+          const text = messageFor(cancelled, AGENT_BV_NOUNS, { tx: knowledge.tx });
           setStatus(text);
           if (els.rewardsState) els.rewardsState.textContent = text;
           els.anchorProgress.textContent = "Anchor not repeated.";
@@ -2026,7 +2117,16 @@ async function onAnchor() {
           currentMarker.botId === els.botId.value &&
           currentMarker.fingerprint === originalFingerprint
         );
-        if (!inFlight && globalThis.confirm(messageFor("STORAGE_MAYBE_ANCHORED_WARNING")) !== true) {
+        const markerWithoutHash = Boolean(
+          currentMarker && !currentMarker.tx &&
+          currentMarker.botId === els.botId.value &&
+          currentMarker.fingerprint === originalFingerprint
+        );
+        const uncertainWarning = markerWithoutHash && currentMarker.unsaved !== true
+          ? "UNKNOWN_MARKER_RETRY_WARNING"
+          : "STORAGE_MAYBE_ANCHORED_WARNING";
+        if (!inFlight && globalThis.confirm(messageFor(uncertainWarning)) !== true) {
+          setStatus("");
           els.anchorProgress.textContent = "Anchor not repeated.";
           return;
         }
@@ -2034,6 +2134,14 @@ async function onAnchor() {
       }
     }
     if (!recoveredAnchorTx) {
+      if (refusalAttempt?.anchoredMessage && els.rewardsState?.textContent === messageFor("STATE_UNCONFIRMED_ANCHORED")) {
+        const known = anchorSendKnowledge(els.botId.value, originalFingerprint);
+        if (known.kind === "known") {
+          showUnconfirmedRewardChainState(
+            await earlierAnchorChainState(sendWallet, els.botId.value, originalFingerprint, known.tx, commitmentHex),
+          );
+        }
+      }
       // Older builds kept anchors only in this tab's history. Use that only as
       // an additional hint; the shared record is what other tabs see.
       let legacy = null;
@@ -2075,6 +2183,7 @@ async function onAnchor() {
       }
       const markerSaved = writeAnchorMarker({ botId: els.botId.value, fingerprint: originalFingerprint, tx: null });
       if (!markerSaved && !repeatApproved && globalThis.confirm(messageFor("STORAGE_MAYBE_ANCHORED_WARNING")) !== true) {
+        setStatus("");
         els.anchorProgress.textContent = "Anchor not repeated.";
         return;
       }
@@ -2202,6 +2311,17 @@ async function onAnchor() {
     }
 
     els.anchorProgress.textContent = "Waiting for the transaction to land in a block...";
+    if (
+      refusalAttempt?.anchoredMessage && els.rewardsState &&
+      [messageFor("STATE_UNCONFIRMED_ANCHORED"), messageFor("STATE_UNCONFIRMED_PENDING")].includes(els.rewardsState.textContent)
+    ) {
+      if (recoveredAnchorTx) {
+        const chainState = await earlierAnchorChainState(sendWallet, els.botId.value, originalFingerprint, receipt.tx, commitmentHex);
+        showUnconfirmedRewardChainState(chainState === "unknown" ? "pending" : chainState);
+      } else {
+        showUnconfirmedRewardChainState("pending");
+      }
+    }
     const included = await client.waitForInclusion(receipt.tx, {
       timeoutMs: 90000,
       intervalMs: 1500,
@@ -2250,6 +2370,7 @@ async function onAnchor() {
       const marker = readAnchorMarker();
       if (marker && marker.tx === receipt.tx && historyEntryForTx(receipt.tx)) clearAnchorMarker();
     }
+    showUnconfirmedRewardChainState("included");
     if (previousUnrewarded && recoveredAnchorTx === previousUnrewarded) {
       const earlierText = messageFor("ALREADY_ANCHORED_NOT_REPEATED", AGENT_BV_NOUNS, { tx: previousUnrewarded });
       if (els.rewardsState) {

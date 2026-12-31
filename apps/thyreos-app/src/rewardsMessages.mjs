@@ -64,6 +64,8 @@ export const REWARD_MESSAGE_TEXT = Object.freeze({
     "Browser storage is full, so this browser cannot tell whether this {item} was already {anchored}. Check your earlier transactions before you continue. {Anchor} it anyway? This sends a new transaction. Cancel sends nothing.",
   STATE_UNCONFIRMED_ANCHORED:
     "{Item} {anchored}. We couldn't confirm the reward. {Anchor} this same {item} again in a minute to check it.",
+  STATE_UNCONFIRMED_PENDING:
+    "This transaction is still pending. We couldn't confirm the reward. Check this same {item} again in a minute.",
   ALREADY_ANCHORED_RETRY_WARNING:
     "This {item} was already {anchored} as transaction {tx} without a reward. {Anchor} it again to try for a reward? This sends a new transaction. Cancel sends nothing.",
   RESERVATION_RATE_LIMITED:
@@ -76,6 +78,16 @@ export const REWARD_MESSAGE_TEXT = Object.freeze({
     "This {item} was already {anchored} as transaction {tx}. We couldn't confirm whether it earned a reward. {Anchor} it again? This sends a new transaction. Cancel sends nothing.",
   ALREADY_ANCHORED_NOT_REPEATED:
     "This {item} was already {anchored} as transaction {tx}. It was not {anchored} again.",
+  PENDING_UNCONFIRMED_RETRY_WARNING:
+    "Transaction {tx} for this {item} is still pending. We couldn't confirm whether it earned a reward. {Anchor} it again? This sends a new transaction. Cancel sends nothing.",
+  PENDING_NOT_REPEATED:
+    "Transaction {tx} for this {item} is still pending. This {item} was not {anchored} again.",
+  UNKNOWN_MARKER_RETRY_WARNING:
+    "This {item} may already have been sent, and we couldn't confirm its state on the " + THYREOS_NETWORK.name + ". Check your earlier transactions before you continue. {Anchor} it again? This sends a new transaction. Cancel sends nothing.",
+  UNKNOWN_CHAIN_RETRY_WARNING:
+    "This {item} may already have been sent as transaction {tx}, and we couldn't confirm its state on the " + THYREOS_NETWORK.name + ". Check your earlier transactions before you continue. {Anchor} it again? This sends a new transaction. Cancel sends nothing.",
+  UNKNOWN_CHAIN_NOT_REPEATED:
+    "This {item} may already have been sent as transaction {tx}, and we couldn't confirm its state. This {item} was not {anchored} again.",
 });
 
 function cap(text) {

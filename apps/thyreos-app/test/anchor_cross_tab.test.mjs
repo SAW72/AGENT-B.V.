@@ -87,6 +87,10 @@ async function fixture(rewardsEnabled) {
   const originalFetch = chain.fetchImpl;
   chain.fetchImpl = async (url, init) => {
     const href = String(url);
+    if (f.intercept) {
+      const intercepted = await f.intercept(href, init || {});
+      if (intercepted) return intercepted;
+    }
     if (href.includes("/api/thyreos/nonce/")) {
       return response({ confirmed: f.submits, pending: f.submits });
     }
@@ -706,4 +710,332 @@ describe("anchoring without Web Locks", { timeout: 30000 }, () => {
       }
     }
   });
+});
+
+describe("rewards-on wording follows the earlier transaction on chain", { timeout: 30000 }, () => {
+  const unknownQuestion = (tx) =>
+    "This stamp may already have been sent as transaction " + tx + ", and we couldn't confirm its state on the Thyreos testnet. Check your earlier transactions before you continue. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+  const unknownCancel = (tx) =>
+    "This stamp may already have been sent as transaction " + tx + ", and we couldn't confirm its state. This stamp was not anchored again.";
+  const pendingQuestion = (tx) =>
+    "Transaction " + tx + " for this stamp is still pending. We couldn't confirm whether it earned a reward. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+  const pendingStatus = (tx) =>
+    "Transaction " + tx + " for this stamp is still pending. This stamp was not anchored again.";
+  const confirmedQuestion = (tx) =>
+    "This stamp was already anchored as transaction " + tx + ". We couldn't confirm whether it earned a reward. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+
+  async function dropped(drop = "after_unknown") {
+    const f = await fixture(true);
+    f.useRelay(drop);
+    const a = await f.tab();
+    f.blockTxReads = drop !== "after_unknown";
+    await a.click();
+    assert.equal(f.submits, 1);
+    f.blockTxReads = false;
+    f.drop = "none";
+    const tx = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker"))?.tx || [...f.chain.txs.keys()][0];
+    assert.match(tx, /^[0-9a-f]{64}$/);
+    return { f, a, tx };
+  }
+
+  function unknownRewards(f) {
+    f.intercept = (href, init) => {
+      if (href === "/api/rewards/builder" && String(init.method || "GET").toUpperCase() === "GET") {
+        return response({ error: "unavailable" }, 503);
+      }
+      return null;
+    };
+  }
+
+  for (const variant of ["not stored", "stored but unreadable"]) {
+    it("rewards on, retry after a dropped connection with an unknown result asks the unconfirmed question (" + variant + ")", async () => {
+      const { f, a, tx } = await dropped(variant === "not stored" ? "after_unknown" : "after_included");
+      f.blockTxReads = variant !== "not stored";
+      unknownRewards(f);
+      f.answer = false;
+      await a.click();
+      assert.deepEqual(f.prompts, [unknownQuestion(tx)]);
+      assert.equal(f.submits, 1);
+    });
+  }
+
+  it("rewards on, Cancel after a dropped connection with an unknown result shows the unknown state and sends nothing", async () => {
+    const { f, a, tx } = await dropped();
+    unknownRewards(f);
+    f.answer = false;
+    await a.click();
+    assert.equal(a.el("status").textContent, unknownCancel(tx));
+    assert.equal(a.el("rewards-state").textContent, unknownCancel(tx));
+    assert.equal(a.progress(), "Anchor not repeated.");
+    assert.equal(f.submits, 1);
+    assert.equal(countChainSubmissions(f.chain), 0);
+
+    f.prompts.length = 0;
+    f.answer = true;
+    await a.click();
+    assert.deepEqual(f.prompts, [unknownQuestion(tx)]);
+    assert.equal(f.submits, 2);
+  });
+
+  async function withPending(run) {
+    const f = await fixture(true);
+    const set = f.chain.txs.set.bind(f.chain.txs);
+    f.chain.txs.set = (tx, record) => {
+      record.included = false;
+      return set(tx, record);
+    };
+    const a = await f.tab();
+    await f.save(a);
+    const first = a.click();
+    try {
+      await waitFor(() => {
+        const marker = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker") || "null");
+        return marker?.tx && a.progress() === "Waiting for the transaction to land in a block...";
+      });
+      const tx = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker")).tx;
+      const b = await f.tab("unlock");
+      await run({ f, a, b, tx, first });
+    } finally {
+      for (const record of f.chain.txs.values()) record.included = true;
+      f.chain.txs.set = set;
+      await first;
+    }
+  }
+
+  it("rewards on, retry while the earlier transaction is pending asks the pending question", async () => {
+    await withPending(async ({ f, b, tx }) => {
+      unknownRewards(f);
+      f.answer = false;
+      await b.click();
+      assert.deepEqual(f.prompts, [pendingQuestion(tx)]);
+      assert.equal(b.el("status").textContent, pendingStatus(tx));
+      assert.equal(b.el("rewards-state").textContent, pendingStatus(tx));
+      assert.equal(f.submits, 1);
+    });
+  });
+
+  it("rewards on, a confirmed transaction with an unknown reward keeps the unknown-reward question", async () => {
+    await withPending(async ({ f, b, tx }) => {
+      unknownRewards(f);
+      f.answer = false;
+      await b.click();
+      assert.deepEqual(f.prompts, [pendingQuestion(tx)]);
+
+      f.chain.txs.get(tx).included = true;
+      f.prompts.length = 0;
+      await b.click();
+      assert.deepEqual(f.prompts, [confirmedQuestion(tx)]);
+      const cancelled = "This stamp was already anchored as transaction " + tx + ". It was not anchored again.";
+      assert.equal(b.el("status").textContent, cancelled);
+      assert.equal(b.el("rewards-state").textContent, cancelled);
+      assert.equal(f.submits, 1);
+    });
+  });
+
+  it("rewards on, a second tab reports that the rewarded earlier transaction is still pending", async () => {
+    await withPending(async ({ f, b, tx }) => {
+      f.intercept = (href, init) => {
+        const method = String(init.method || "GET").toUpperCase();
+        if (href === "/api/rewards/builder" && method === "GET") {
+          return response({
+            builderId: "bld_000001",
+            allowance: { routineRemaining24h: "13000", seasonRemaining: "298000" },
+            capReached: false,
+            recentActions: [{ actionId: "act_000001", status: "pending" }],
+          });
+        }
+        if (href === "/api/rewards/actions/act_000001" && method === "GET") {
+          return response({
+            actionId: "act_000001",
+            status: "pending",
+            tx,
+            rewards: [{ rewardId: "rwd_000001", rule: "A1", amount: "2000", status: "pending" }],
+          });
+        }
+        return null;
+      };
+      await b.click();
+      assert.deepEqual(f.prompts, []);
+      assert.equal(b.el("status").textContent, pendingStatus(tx));
+      assert.equal(b.el("rewards-state").textContent, pendingStatus(tx) + " A1: pending (2000 test tokens)");
+      assert.equal(f.submits, 1);
+    });
+  });
+
+  it("rewards on, a failed reward lookup reports a pending transaction as pending", async () => {
+    await withPending(async ({ f, b, tx }) => {
+      f.intercept = (href, init) => {
+        const method = String(init.method || "GET").toUpperCase();
+        if (method === "GET" && (href === "/api/rewards/builder" || href.startsWith("/api/rewards/actions/"))) {
+          return response({ error: "unavailable" }, 503);
+        }
+        if (method === "POST" && href === "/api/rewards/actions") {
+          return response({ error: "first_action_in_progress", code: "first_action_in_progress" }, 409);
+        }
+        return null;
+      };
+      const seen = [];
+      b.tab.confirm = (message) => {
+        f.prompts.push(String(message));
+        seen.push(b.el("rewards-state").textContent);
+        return false;
+      };
+      await b.click();
+      const expected = "This transaction is still pending. We couldn't confirm the reward. Check this same stamp again in a minute.";
+      assert.deepEqual(seen, [expected]);
+      assert.deepEqual(f.prompts, [pendingQuestion(tx)]);
+      assert.equal(f.submits, 1);
+    });
+  });
+
+  it("rewards on, a new transaction with an unknown reward changes from pending to anchored after inclusion", async () => {
+    const f = await fixture(true);
+    f.intercept = (href, init) => {
+      const method = String(init.method || "GET").toUpperCase();
+      if (method === "GET" && (href === "/api/rewards/builder" || href.startsWith("/api/rewards/actions/"))) {
+        return response({ error: "unavailable" }, 503);
+      }
+      if (method === "POST" && href === "/api/rewards/actions") {
+        return response({ error: "first_action_in_progress", code: "first_action_in_progress" }, 409);
+      }
+      return null;
+    };
+    const set = f.chain.txs.set.bind(f.chain.txs);
+    f.chain.txs.set = (tx, record) => {
+      record.included = false;
+      return set(tx, record);
+    };
+    const a = await f.tab();
+    const first = a.click();
+    try {
+      await waitFor(() => a.progress() === "Waiting for the transaction to land in a block...");
+      assert.equal(a.el("rewards-state").textContent,
+        "This transaction is still pending. We couldn't confirm the reward. Check this same stamp again in a minute.");
+    } finally {
+      for (const record of f.chain.txs.values()) record.included = true;
+      f.chain.txs.set = set;
+      await first;
+    }
+    assert.equal(a.progress(), "Anchor included.");
+    assert.equal(a.el("rewards-state").textContent,
+      "Stamp anchored. We couldn't confirm the reward. Anchor this same stamp again in a minute to check it.");
+    assert.equal(f.submits, 1);
+  });
+
+  it("failing to save that the stamp is being sent warns that continuing sends a new transaction", async () => {
+    const f = await fixture(false);
+    const original = f.localStorage.setItem.bind(f.localStorage);
+    f.localStorage.setItem = (key, value) => {
+      if (String(key).startsWith("thyreos-abv-anchor-send:")) throw new Error("QuotaExceededError");
+      return original(key, value);
+    };
+    const a = await f.tab();
+    f.answer = false;
+    await a.click();
+    assert.deepEqual(f.prompts, [
+      "This browser couldn't save that this stamp is being sent. If you continue and the page closes, it may not remember this transaction. Anchor it anyway? This sends a new transaction. Cancel sends nothing.",
+    ]);
+    assert.equal(f.submits, 0);
+  });
+
+  for (const enabled of [false, true]) {
+    it("the rewards-only wallet saving note is " + (enabled ? "shown when rewards are on" : "hidden when rewards are off"), async () => {
+      const f = await fixture(enabled);
+      const a = await f.tab();
+      await waitFor(() => a.el("persist-box").hidden === false);
+      const { readFileSync } = await import("node:fs");
+      const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+      assert.equal((html.match(/Optional for rewards sessions/g) || []).length, 1);
+      assert.match(html, /<span id="persist-rewards-note" hidden>Optional for rewards sessions:/);
+      assert.equal(a.el("persist-rewards-note").hidden, !enabled);
+      assert.equal(a.el("persist-note").hidden, enabled);
+    });
+  }
+});
+
+describe("Cancel when browser storage is full", { timeout: 30000 }, () => {
+  for (const enabled of [false, true]) {
+    it("Cancel after the anchor marker cannot be saved clears the checking status (" + (enabled ? "rewards on" : "rewards off") + ")", async () => {
+      const f = await fixture(enabled);
+      const a = await f.tab();
+      const original = f.localStorage.setItem.bind(f.localStorage);
+      f.localStorage.setItem = (key, value) => {
+        if (key === "thyreos-abv-anchor-marker") throw new Error("QuotaExceededError");
+        return original(key, value);
+      };
+      const statusAtPrompt = [];
+      a.tab.confirm = (message) => {
+        f.prompts.push(String(message));
+        statusAtPrompt.push(a.el("status").textContent);
+        return false;
+      };
+      await a.click();
+      assert.deepEqual(f.prompts, [
+        "Browser storage is full, so this browser cannot tell whether this stamp was already anchored. Check your earlier transactions before you continue. Anchor it anyway? This sends a new transaction. Cancel sends nothing.",
+      ]);
+      assert.deepEqual(statusAtPrompt, ["Checking the Thyreos testnet..."]);
+      assert.equal(a.el("status").textContent, "");
+      assert.equal(a.progress(), "Anchor not repeated.");
+      assert.equal(f.submits, 0);
+      assert.equal(countChainSubmissions(f.chain), 0);
+    });
+  }
+
+  it("rewards on, Cancel on the storage warning for an uncertain stamp clears the checking status", async () => {
+    const f = await fixture(true);
+    const a = await f.tab();
+    f.localStorage.setItem("thyreos-abv-unconfirmed-anchors", "not valid json");
+    f.answer = false;
+    await a.click();
+    assert.equal(f.prompts.length, 1);
+    assert.match(f.prompts[0], /Browser storage is full/);
+    assert.equal(a.el("status").textContent, "");
+    assert.equal(a.progress(), "Anchor not repeated.");
+    assert.equal(f.submits, 0);
+  });
+});
+
+describe("a saved marker without a transaction hash", { timeout: 30000 }, () => {
+  const unknownQuestion =
+    "This stamp may already have been sent, and we couldn't confirm its state on the Thyreos testnet. Check your earlier transactions before you continue. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+  const storageQuestion =
+    "Browser storage is full, so this browser cannot tell whether this stamp was already anchored. Check your earlier transactions before you continue. Anchor it anyway? This sends a new transaction. Cancel sends nothing.";
+
+  for (const enabled of [false, true]) {
+    const mode = enabled ? "rewards on" : "rewards off";
+    it("a marker with no transaction hash and no failed save asks the unknown-state question (" + mode + ")", async () => {
+      const f = await fixture(enabled);
+      const a = await f.tab();
+      f.localStorage.setItem("thyreos-abv-anchor-marker", JSON.stringify({
+        botId: "shared-stamp", fingerprint: "ab".repeat(32), tx: null,
+      }));
+      f.answer = false;
+      await a.click();
+      assert.equal(f.prompts[0], unknownQuestion);
+      assert.equal(f.prompts.some((p) => /storage is full/i.test(p)), false);
+      assert.equal(a.progress(), "Anchor not repeated.");
+      assert.equal(a.el("status").textContent, "");
+      assert.equal(f.submits, 0);
+
+      f.prompts.length = 0;
+      f.answer = true;
+      await a.click();
+      assert.equal(f.prompts[0], unknownQuestion);
+      assert.equal(f.prompts.some((p) => /storage is full/i.test(p)), false);
+      assert.equal(f.submits, 1);
+    });
+
+    it("a marker with no transaction hash and a recorded failed save still says storage is full (" + mode + ")", async () => {
+      const f = await fixture(enabled);
+      const a = await f.tab();
+      f.localStorage.setItem("thyreos-abv-anchor-marker", JSON.stringify({
+        botId: "shared-stamp", fingerprint: "ab".repeat(32), tx: null, unsaved: true,
+      }));
+      f.answer = false;
+      await a.click();
+      assert.deepEqual(f.prompts, [storageQuestion]);
+      assert.equal(a.progress(), "Anchor not repeated.");
+      assert.equal(f.submits, 0);
+    });
+  }
 });

@@ -288,7 +288,7 @@ export function createAnchorGuard({
       } catch {
         if (!approved) {
           const text = fill(
-            "This browser couldn't save that this {item} is being sent. If you continue and the page closes, it may not remember this transaction. {Anchor} it anyway? Cancel sends nothing.",
+            "This browser couldn't save that this {item} is being sent. If you continue and the page closes, it may not remember this transaction. {Anchor} it anyway? This sends a new transaction. Cancel sends nothing.",
             nouns,
           );
           if (confirm(text) !== true) {
