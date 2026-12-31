@@ -303,7 +303,7 @@ async function anchor(app, botId, fingerprint) {
   d.getElementById("bot-id").value = botId;
   d.getElementById("fingerprint").value = fingerprint;
   await d.getElementById("anchor").click();
-  await waitFor(() => d.getElementById("anchor").disabled === false && /Anchor included\.|did not finish|not repeated/.test(d.getElementById("anchor-progress").textContent), 20000);
+  await waitFor(() => d.getElementById("anchor").disabled === false && /Anchor included\.|did not finish|not repeated|This attempt sent nothing\./.test(d.getElementById("anchor-progress").textContent), 20000);
 }
 
 const rewardsText = (app) => app.document.getElementById("rewards-state").textContent;
