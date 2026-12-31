@@ -88,6 +88,10 @@ export const REWARD_MESSAGE_TEXT = Object.freeze({
     "This browser couldn't read the saved data for this {item}. This {item} may already have been sent, and we couldn't confirm its state on the " + THYREOS_NETWORK.name + ". Check your earlier transactions before you continue. {Anchor} it again? This sends a new transaction. Cancel sends nothing.",
   UNKNOWN_CHAIN_RETRY_WARNING:
     "This {item} may already have been sent as transaction {tx}, and we couldn't confirm its state on the " + THYREOS_NETWORK.name + ". Check your earlier transactions before you continue. {Anchor} it again? This sends a new transaction. Cancel sends nothing.",
+  NONCE_REJECTED:
+    "Another transaction from this wallet used the same transaction number. This {item} was not {anchored}, and it is safe to try again.",
+  NONCE_REJECTED_REPEAT:
+    "Another transaction from this wallet used the same transaction number. This attempt did not {anchor} this {item} again, and its earlier record is unchanged. It is safe to try again.",
   UNKNOWN_CHAIN_NOT_REPEATED:
     "This {item} may already have been sent as transaction {tx}, and we couldn't confirm its state. This {item} was not {anchored} again.",
 });

@@ -233,6 +233,46 @@ function setStatus(message) {
   els.status.textContent = message;
 }
 
+const localWalletSendQueues = new Map();
+
+// Different stamps still share one wallet nonce. Always take this lock after
+// the per-stamp guard, and release it before waiting for block inclusion.
+async function withWalletSendLock(address, operation) {
+  const key = "thyreos-abv-wallet-send:" + String(address || "").trim().toLowerCase().replace(/^0x/, "");
+  const locks = globalThis.navigator?.locks;
+  if (locks && typeof locks.request === "function") {
+    let started = false;
+    try {
+      return await locks.request(key, { mode: "exclusive" }, async () => {
+        started = true;
+        return await operation();
+      });
+    } catch (err) {
+      if (!started && err && typeof err === "object") err.sendState = "not_sent";
+      throw err;
+    }
+  }
+  // Without Web Locks, the per-stamp guard has already asked the user first.
+  const previous = localWalletSendQueues.get(key) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => { release = resolve; });
+  const tail = previous.then(() => current);
+  localWalletSendQueues.set(key, tail);
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (localWalletSendQueues.get(key) === tail) localWalletSendQueues.delete(key);
+  }
+}
+
+function isNonceRejection(err) {
+  if (err?.name !== "SubmitRejectedError" || err?.sendState !== "not_sent") return false;
+  const body = err.details?.body || {};
+  return [body.code, body.error].some((value) => /^ERR\s+Nonce\b/i.test(String(value || "").trim()));
+}
+
 function friendlyError(err) {
   if (!err) return "Something went wrong.";
   if (err.friendly) return err.friendly;
@@ -2305,15 +2345,37 @@ async function onAnchor() {
       receipt = { tx: recoveredAnchorTx };
     } else {
       try {
-        receipt = await client.submitZeroAmountAnchor({
-          wallet: state.wallet,
-          commitmentHex: submitted.receipt.commitmentHex,
-          beforeSubmit: (info) => sendLease.beforeSubmit(info),
+        const signingWallet = sendingWallet;
+        receipt = await withWalletSendLock(signingWallet.addressHex, async () => {
+          // Read the nonce only after every earlier send for this wallet has finished.
+          let freshNonce;
+          try {
+            freshNonce = (await client.getNonce(signingWallet.addressHex)).nonce;
+          } catch (err) {
+            if (err && typeof err === "object") err.sendState = "not_sent";
+            throw err;
+          }
+          const result = await client.submitZeroAmountAnchor({
+            wallet: signingWallet,
+            commitmentHex: submitted.receipt.commitmentHex,
+            nonce: freshNonce,
+            beforeSubmit: (info) => sendLease.beforeSubmit(info),
+          });
+          sendLease.sent(result.tx);
+          sendLease = null;
+          acceptedTx = result.tx;
+          return result;
         });
       } catch (err) {
         const lease = sendLease;
         sendLease = null;
-        await lease.failed(err);
+        if (lease) await lease.failed(err);
+        if (isNonceRejection(err)) {
+          const earlier = Boolean(lease?.previous);
+          const text = messageFor(earlier ? "NONCE_REJECTED_REPEAT" : "NONCE_REJECTED");
+          err.friendly = text;
+          err.nonceRejectedText = text;
+        }
         if (err?.sendState === "not_sent") {
           const markerNow = ownMarker();
           if (markerNow && !markerNow.tx) {
@@ -2326,9 +2388,6 @@ async function onAnchor() {
         }
         throw err;
       }
-      sendLease.sent(receipt.tx);
-      sendLease = null;
-      acceptedTx = receipt.tx;
     }
     if (!recoveredAnchorTx) {
       const marker = ownMarker();
@@ -2516,6 +2575,13 @@ async function onAnchor() {
       return;
     }
     setError(friendlyError(err));
+    if (err?.nonceRejectedText) {
+      failStatus(err.nonceRejectedText);
+      anchorDidNotFinish = true;
+      els.anchorProgress.textContent = err.nonceRejectedText;
+      if (state.rewardsEnabled && els.rewardsState) els.rewardsState.textContent = err.nonceRejectedText;
+      return;
+    }
     if (err?.stopAnchor) {
       failStatus(err.rateLimitMessage || messageFor("NOT_ANCHORED_UNCONFIRMED"));
       anchorDidNotFinish = true;

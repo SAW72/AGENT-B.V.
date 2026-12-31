@@ -1157,7 +1157,9 @@ describe("two tabs writing the shared anchor marker", { timeout: 30000 }, () => 
     const f = await fixture(false);
     const a = await f.tab();
     await f.save(a);
-    const b = await f.tab("unlock");
+    // Different wallets can still submit at the same time and share the marker storage.
+    const b = await f.tab("create");
+    assert.notEqual(a.el("wallet-address").textContent, b.el("wallet-address").textContent);
     b.el("bot-id").value = "other-stamp";
     const marker = () => JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker") || "null");
     const firstHold = deferred();
@@ -1187,7 +1189,7 @@ describe("two tabs writing the shared anchor marker", { timeout: 30000 }, () => 
       assert.equal(b.progress(), "Anchor included.", b.text());
       assert.equal(f.submits, 2);
       const shared = (stamp) => JSON.parse(f.localStorage.getItem(
-        "thyreos-abv-anchor-send:" + a.el("wallet-address").textContent.trim().toLowerCase().replace(/^0x/, "") +
+        "thyreos-abv-anchor-send:" + (stamp === "shared-stamp" ? a : b).el("wallet-address").textContent.trim().toLowerCase().replace(/^0x/, "") +
         ":" + stamp + ":" + "ab".repeat(32),
       ) || "null");
       assert.equal(shared("shared-stamp")?.tx, firstTx);
@@ -1256,5 +1258,112 @@ describe("two tabs cleaning up reward reservations", { timeout: 30000 }, () => {
       hold.resolve();
       if (first) await Promise.allSettled([first]);
     }
+  });
+});
+
+describe("wallet-level ordering of sends across tabs", { timeout: 30000 }, () => {
+  async function strictFixture(rewardsEnabled = false) {
+    const f = await fixture(rewardsEnabled);
+    const Original = f.chain.MockWebSocket;
+    f.attempts = [];
+    f.accepted = [];
+    f.rejectNext = false;
+    f.replyHold = null;
+    f.intercept = (href) => {
+      if (href.includes("/api/thyreos/nonce/")) {
+        const n = f.accepted.length;
+        return response({ confirmed: n, pending: n });
+      }
+      return null;
+    };
+    f.chain.MockWebSocket = class extends Original {
+      send(text) {
+        const payload = JSON.parse(text);
+        f.attempts.push(Number(payload.nonce));
+        if (f.rejectNext || Number(payload.nonce) !== f.accepted.length) {
+          f.rejectNext = false;
+          f.submits += 1;
+          queueMicrotask(() => this.dispatch("message", {
+            data: JSON.stringify({ ok: false, code: "ERR Nonce", error: "ERR Nonce" }),
+          }));
+          return;
+        }
+        f.accepted.push({ nonce: Number(payload.nonce), commitment: payload.commitment });
+        const hold = f.replyHold;
+        if (hold) {
+          const dispatch = this.dispatch.bind(this);
+          this.dispatch = (type, event) => {
+            if (type === "message") hold.promise.then(() => dispatch(type, event));
+            else dispatch(type, event);
+          };
+        }
+        super.send(text);
+      }
+    };
+    return f;
+  }
+
+  for (const rewardsEnabled of [false, true]) {
+    it("simultaneous different stamps from the same wallet send with consecutive nonces (rewards " + (rewardsEnabled ? "on" : "off") + ")", async () => {
+      const f = await strictFixture(rewardsEnabled);
+      const a = await f.tab();
+      await f.save(a);
+      const b = await f.tab("unlock");
+      b.el("bot-id").value = "different-stamp";
+      b.el("fingerprint").value = "cd".repeat(32);
+      const hold = deferred();
+      f.replyHold = hold;
+      let pending = [];
+      try {
+        pending = [a.click(), b.click()];
+        const wallet = a.el("wallet-address").textContent.trim().toLowerCase().replace(/^0x/, "");
+        await waitFor(() => f.attempts.length >= 1);
+        await waitFor(() => f.attempts.length >= 2 ||
+          f.lockNames.filter((name) => name === "thyreos-abv-wallet-send:" + wallet).length === 2);
+        assert.deepEqual(f.attempts, [0], "the second tab must wait for the first submission");
+        f.replyHold = null;
+        hold.resolve();
+        await Promise.all(pending);
+        assert.deepEqual(f.attempts, [0, 1], a.text() + "\n" + b.text());
+        assert.equal(f.accepted.length, 2);
+        assert.notEqual(f.accepted[0].commitment, f.accepted[1].commitment);
+        assert.equal(a.progress(), "Anchor included.", a.text());
+        assert.equal(b.progress(), "Anchor included.", b.text());
+        assert.deepEqual(f.prompts, []);
+        assert.equal(f.lockNames.filter((name) => name.includes("-anchor-send:")).length, 2);
+        await b.click();
+        assert.equal(f.attempts.length, 2);
+        assert.equal(f.prompts.length, 1);
+      } finally {
+        f.replyHold = null;
+        hold.resolve();
+        await Promise.allSettled(pending);
+      }
+    });
+  }
+
+  it("ERR Nonce says the rejected stamp was not anchored and can safely be tried again", async () => {
+    const f = await strictFixture(false);
+    const a = await f.tab();
+    await f.save(a);
+    const b = await f.tab("unlock");
+    await a.click();
+    assert.equal(a.progress(), "Anchor included.", a.text());
+
+    b.el("bot-id").value = "different-stamp";
+    f.rejectNext = true;
+    await b.click();
+    const text = "Another transaction from this wallet used the same transaction number. This stamp was not anchored, and it is safe to try again.";
+    assert.equal(b.el("error").textContent, text, b.text());
+    assert.equal(b.el("status").textContent, text, b.text());
+    assert.equal(b.progress(), text, b.text());
+    assert.equal(f.accepted.length, 1);
+    assert.equal(f.localStorage.getItem("thyreos-abv-anchor-marker"), null);
+
+    await b.click();
+    assert.equal(b.progress(), "Anchor included.", b.text());
+    assert.equal(b.el("error").textContent, "");
+    assert.equal(f.accepted.length, 2);
+    assert.deepEqual(f.prompts, []);
   });
 });
