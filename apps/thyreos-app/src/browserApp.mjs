@@ -1650,9 +1650,18 @@ function noteActiveReservationAnchor(tx, commitmentHex) {
   }
   activeReservation.anchorTx = tx;
   activeReservation.anchorCommitment = commitmentHex;
+  const markerNonce = readAnchorMarker(
+    els.botId.value,
+    String(els.fingerprint.value || "").trim().toLowerCase().replace(/^0x/, ""),
+  )?.nonce;
+  if (isStrictNonce(markerNonce)) activeReservation.anchorNonce = markerNonce;
   try {
     if (loadReservationRecord(activeReservation.body)) {
-      updateReservationRecord(activeReservation.body, { anchorTx: tx, anchorCommitment: commitmentHex });
+      updateReservationRecord(activeReservation.body, {
+        anchorTx: tx,
+        anchorCommitment: commitmentHex,
+        ...(isStrictNonce(markerNonce) ? { anchorNonce: markerNonce, anchorSentAt: Date.now() } : {}),
+      });
     }
   } catch {
     markAnchorUnsaved(tx, els.botId.value, String(els.fingerprint.value || "").trim().toLowerCase().replace(/^0x/, ""));
@@ -1938,6 +1947,7 @@ function stopForRecovery(text, key = "stop") {
     friendly: text,
     recoveryText: text,
     recoveryStop: true,
+    recoveryState: key,
     sendState: "not_sent",
   });
 }
@@ -3090,9 +3100,15 @@ async function onAnchor() {
     }
     if (err?.recoveryStop) {
       removeShownAnchorQuestion();
+      anchorDidNotFinish = true;
+      if (err.recoveryState === "settling") {
+        setError("");
+        failStatus(err.recoveryText);
+        els.anchorProgress.textContent = "Anchor not repeated.";
+        return;
+      }
       setError(err.recoveryText);
       failStatus(err.recoveryText);
-      anchorDidNotFinish = true;
       els.anchorProgress.textContent = err.recoveryText;
       if (state.rewardsEnabled && els.rewardsState) els.rewardsState.textContent = err.recoveryText;
       return;

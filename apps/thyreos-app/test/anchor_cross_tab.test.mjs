@@ -1697,17 +1697,77 @@ describe("recovering an earlier transaction from the live node response", { time
     return consumer;
   }
 
-  it("settling: a passed nonce without a depth-2 consumer sends nothing", async () => {
+  it("ABV-F2: settling shows one sentence and a later click rechecks without sending", async () => {
     const { f, a, c } = await stuck(false, { confirmed: 1 });
+    f.answer = true;
+    await a.click();
+    const settling = "Transaction " + c.old + " is not found on the Thyreos testnet right now. This wallet's transaction number is spent on the current tip and still settling. This attempt sent nothing. Try again after the chain settles.";
+    assert.deepEqual(f.prompts, []);
+    assert.equal(f.submits, 1);
+    assert.equal(a.el("status").textContent, settling, a.text());
+    assert.equal(a.el("error").textContent, "");
+    assert.equal(a.progress(), "Anchor not repeated.");
+    await a.click();
+    assert.equal(f.submits, 1);
+    assert.equal(a.el("status").textContent, settling, a.text());
+  });
+
+  it("TG-8: a depth-2 consumer with a different payload nonce stays settling", async () => {
+    const { f, a, c } = await stuck(false, { confirmed: 1 });
+    const consumer = installConsumer(f, c, 2);
+    const record = f.chain.txs.get(consumer);
+    const le = Buffer.alloc(8);
+    le.writeBigUInt64LE(1n);
+    record.payload = record.payload.slice(0, 224) + le.toString("hex");
     f.answer = true;
     await a.click();
     assert.deepEqual(f.prompts, []);
     assert.equal(f.submits, 1);
-    assert.equal(
-      a.el("status").textContent,
-      "Transaction " + c.old + " is not found on the Thyreos testnet right now. This wallet's transaction number is spent on the current tip and still settling. This attempt sent nothing. Try again after the chain settles.",
-      a.text(),
-    );
+    assert.match(a.el("status").textContent, /still settling/);
+  });
+
+  it("GATE-ABV-01: a consumer hash saved only on the marker can reach never_lands", async () => {
+    const { f, a, c } = await stuck(false, { confirmed: 1 });
+    const consumer = installConsumer(f, c, 2);
+    f.localStorage.removeItem("thyreos-abv-anchor-send:" + c.wallet + ":consumer-stamp:" + "11".repeat(32));
+    const pending = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-pending") || "[]")
+      .filter((entry) => entry.tx !== consumer);
+    if (pending.length) f.localStorage.setItem("thyreos-abv-anchor-pending", JSON.stringify(pending));
+    else f.localStorage.removeItem("thyreos-abv-anchor-pending");
+    f.localStorage.setItem("thyreos-abv-anchor-marker", JSON.stringify({
+      botId: "consumer-stamp",
+      fingerprint: "11".repeat(32),
+      wallet: c.wallet,
+      tx: consumer,
+      nonce: 0,
+    }));
+    f.answer = false;
+    await a.click();
+    assert.deepEqual(f.prompts, [neverQuestion(c.old)]);
+    assert.equal(f.submits, 1);
+  });
+
+  it("GATE-ABV-01: a consumer hash saved only on a reservation can reach never_lands", async () => {
+    const { f, a, c } = await stuck(true, { confirmed: 1 });
+    const consumer = installConsumer(f, c, 2);
+    f.localStorage.removeItem("thyreos-abv-anchor-send:" + c.wallet + ":consumer-stamp:" + "11".repeat(32));
+    f.localStorage.removeItem("thyreos-abv-anchor-marker");
+    const pending = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-pending") || "[]")
+      .filter((entry) => entry.tx !== consumer);
+    if (pending.length) f.localStorage.setItem("thyreos-abv-anchor-pending", JSON.stringify(pending));
+    else f.localStorage.removeItem("thyreos-abv-anchor-pending");
+    f.localStorage.setItem("thyreos-abv-rewards-reservations", JSON.stringify({
+      reservation: {
+        key: "abv-consumer-record1",
+        anchorTx: consumer,
+        anchorCommitment: "11".repeat(32),
+        anchorNonce: 0,
+      },
+    }));
+    f.answer = false;
+    await a.click();
+    assert.deepEqual(f.prompts, [neverQuestion(c.old)]);
+    assert.equal(f.submits, 1);
   });
 
   it("never_lands: live response and a passed nonce offer a new send only after asking", async () => {

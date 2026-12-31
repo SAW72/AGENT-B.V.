@@ -107,7 +107,7 @@ export function verifyStampLookup({ requestedHash, tx, preimage }) {
     return {
       ok: false,
       match: false,
-      error: "Not found: that transaction is not included on the testnet.",
+      error: "Not found now: that transaction is not found on the testnet right now. An older hash can read this way after it leaves the index.",
     };
   }
 

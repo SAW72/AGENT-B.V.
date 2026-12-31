@@ -22,7 +22,13 @@ function livePending(tx = TX, height = 3634597) {
   };
 }
 
-function liveIncluded(tx = TX, height = 3634597, confirmations = 1) {
+function payloadFor(wallet, nonce, commitment = "11".repeat(32)) {
+  const le = Buffer.alloc(8);
+  le.writeBigUInt64LE(BigInt(nonce));
+  return "00".repeat(32) + wallet + commitment + "00".repeat(16) + le.toString("hex");
+}
+
+function liveIncluded(tx = TX, height = 3634597, confirmations = 1, nonce = 0) {
   return {
     confirmations,
     height,
@@ -30,6 +36,7 @@ function liveIncluded(tx = TX, height = 3634597, confirmations = 1) {
     label: confirmations >= CONFIRMATION_DEPTH ? "NODE-CLAIMED FINAL" : "probabilistic pending",
     tx,
     sender: WALLET,
+    payload: payloadFor(WALLET, nonce),
   };
 }
 
@@ -69,6 +76,7 @@ describe("txRecovery classifyTx", () => {
       savedNonce: 0,
       waitedEnough: true,
       consumerRead: { ok: true, body: liveIncluded(CONSUMER, 3634597, 1) },
+      wallet: WALLET,
     }), "settling");
   });
 
@@ -79,7 +87,27 @@ describe("txRecovery classifyTx", () => {
       savedNonce: 0,
       waitedEnough: false,
       consumerRead: { ok: true, body: liveIncluded(CONSUMER, 3634596, 2) },
+      wallet: WALLET,
     }), "never_lands");
+  });
+
+  it("TG-8: stays settling when the consumer payload nonce is not the saved nonce", () => {
+    assert.equal(classifyTx({
+      txRead: { ok: true, body: livePending() },
+      nonceRead: nonceOk(1, 1),
+      savedNonce: 0,
+      waitedEnough: true,
+      consumerRead: { ok: true, body: liveIncluded(CONSUMER, 3634596, 2, 1) },
+      wallet: WALLET,
+    }), "settling");
+    assert.equal(classifyTx({
+      txRead: { ok: true, body: livePending() },
+      nonceRead: nonceOk(1, 1),
+      savedNonce: 0,
+      waitedEnough: true,
+      consumerRead: { ok: true, body: { ...liveIncluded(CONSUMER, 3634596, 2), payload: undefined } },
+      wallet: WALLET,
+    }), "settling");
   });
 
   it("returns unknown when the live pending shape has not passed the saved nonce", () => {
@@ -131,6 +159,7 @@ describe("txRecovery classifyTx", () => {
       savedNonce: 0,
       waitedEnough: true,
       consumerRead: { ok: true, body: liveIncluded(CONSUMER, 3634596, 2) },
+      wallet: WALLET,
     }), "never_lands");
   });
 
@@ -237,7 +266,7 @@ describe("txRecovery checkTxRecovery", () => {
     const client = mockClient({
       txs: {
         [TX]: livePending(),
-        [CONSUMER]: liveIncluded(CONSUMER, 3634596, 2),
+        [CONSUMER]: liveIncluded(CONSUMER, 3634596, 2, 0),
       },
       nonce: { confirmed: 1, pending: 1 },
     });

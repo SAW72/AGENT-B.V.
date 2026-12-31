@@ -225,6 +225,36 @@ export function createAnchorGuard({
         }
       }
     }
+    try {
+      const marker = JSON.parse(storage?.getItem(namespace + "-anchor-marker") || "null");
+      const entries = !marker ? [] : Array.isArray(marker)
+        ? marker
+        : [marker, ...(Array.isArray(marker.otherMarkers) ? marker.otherMarkers : [])];
+      for (const entry of entries) {
+        const found = consider(entry);
+        if (found) return found;
+      }
+    } catch {
+      // A damaged marker cannot name the consuming transaction.
+    }
+    try {
+      const store = JSON.parse(storage?.getItem(namespace + "-rewards-reservations") || "{}");
+      if (store && typeof store === "object" && !Array.isArray(store)) {
+        for (const [id, record] of Object.entries(store)) {
+          let sender = "";
+          try { sender = JSON.parse(id)?.sender || ""; } catch { sender = ""; }
+          const found = consider({
+            ...record,
+            wallet: record?.wallet || record?.sender || sender,
+            tx: record?.anchorTx,
+            nonce: record?.anchorNonce,
+          });
+          if (found) return found;
+        }
+      }
+    } catch {
+      // A damaged reservation store cannot name the consuming transaction.
+    }
     return "";
   }
 

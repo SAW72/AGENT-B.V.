@@ -48,11 +48,34 @@ function txIncluded(txRead) {
   return { failed: false, included: r.body.included, body: r.body };
 }
 
-function consumerConfirmations(consumerRead) {
+function payloadNonce(payload) {
+  if (typeof payload !== "string" || payload.length !== 240) return null;
+  const hex = payload.slice(224, 240);
+  if (!/^[0-9a-f]{16}$/.test(hex)) return null;
+  let value = 0n;
+  for (let i = 7; i >= 0; i -= 1) {
+    value = (value << 8n) + BigInt(parseInt(hex.slice(i * 2, i * 2 + 2), 16));
+  }
+  if (value > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  return Number(value);
+}
+
+function consumerMatchesSavedNonce(body, wallet, savedNonce) {
+  const payload = typeof body?.payload === "string" ? norm(body.payload) : "";
+  if (payload.length !== 240) return false;
+  const sender = payload.slice(64, 128);
+  if (wallet && sender !== norm(wallet)) return false;
+  return payloadNonce(payload) === savedNonce;
+}
+
+function consumerConfirmations(consumerRead, { wallet, savedNonce } = {}) {
   if (consumerRead == null) return null;
   const seen = txIncluded(consumerRead);
   if (seen.failed) return "read_failed";
   if (!seen.included) return null;
+  // A same-wallet included hash is not enough. The payload nonce must be the
+  // saved nonce, or recovery stays settling and offers no resend.
+  if (!consumerMatchesSavedNonce(seen.body, wallet, savedNonce)) return null;
   const confirmations = seen.body?.confirmations;
   if (!isStrictNonce(confirmations)) return "read_failed";
   return confirmations;
@@ -66,7 +89,7 @@ export function hasWaitedEnough(sentAt, now = Date.now()) {
 /**
  * @returns {"confirmed"|"never_lands"|"settling"|"unknown"|"read_failed"}
  */
-export function classifyTx({ txRead, nonceRead, savedNonce, waitedEnough, consumerRead } = {}) {
+export function classifyTx({ txRead, nonceRead, savedNonce, waitedEnough, consumerRead, wallet } = {}) {
   const confirmed = confirmedNonce(nonceRead);
   if (confirmed === null) return "read_failed";
   const seen = txIncluded(txRead);
@@ -78,7 +101,7 @@ export function classifyTx({ txRead, nonceRead, savedNonce, waitedEnough, consum
     // A passed tip nonce is not enough. never_lands needs the consuming
     // transaction at CONFIRMATION_DEPTH. Until then the nonce is spent on
     // this tip and still settling.
-    const depth = consumerConfirmations(consumerRead);
+    const depth = consumerConfirmations(consumerRead, { wallet, savedNonce });
     if (depth === "read_failed") return "read_failed";
     if (depth !== null && depth >= CONFIRMATION_DEPTH) return "never_lands";
     return "settling";
@@ -164,7 +187,7 @@ export async function checkTxRecovery(client, {
   ) {
     consumerRead = checkIdentity(await readTx(client, consumerHash), { wallet, tx: consumerHash });
   }
-  const state = classifyTx({ txRead, nonceRead, savedNonce, waitedEnough: waited, consumerRead });
+  const state = classifyTx({ txRead, nonceRead, savedNonce, waitedEnough: waited, consumerRead, wallet });
   return {
     state,
     tx: hash,
