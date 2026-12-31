@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en" data-thyreos-network="testnet">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent BV Thyreos Testnet</title>
+    <link rel="icon" href="./favicon.ico" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="top">
+      <p class="kicker">Testnet only. Tokens have no value.</p>
+      <h1>Agent BV stamp on Thyreos</h1>
+      <p class="lede">
+        Create a throwaway wallet, get free test tokens, and anchor a 32-byte stamp
+        commitment on the <span data-network-name></span>.
+      </p>
+    </header>
+
+    <ol class="progress" id="progress" aria-label="Progress">
+      <li data-step="1" class="current">1. Wallet</li>
+      <li data-step="2">2. Stamp</li>
+      <li data-step="3">3. Receipt</li>
+      <li data-step="4">4. Look up</li>
+    </ol>
+
+    <p id="status" class="status" role="status">Next: create a throwaway wallet.</p>
+    <p id="error" class="error" role="alert" hidden></p>
+
+    <main>
+      <section class="card next" id="step-1" aria-labelledby="step-1-title">
+        <h2 id="step-1-title">Step 1. Create a throwaway wallet</h2>
+        <p>
+          This page makes a new ML-DSA-87 key in browser memory only. The key is not
+          saved, downloaded, or sent to a server. Closing or refreshing the page
+          discards it.
+        </p>
+        <button type="button" id="create-wallet" class="primary">Create throwaway wallet</button>
+        <div id="persist-box" hidden>
+          <p class="hint">
+            <span id="persist-rewards-note" hidden>Optional for rewards sessions: save this wallet encrypted with a password.</span><span id="persist-note">Save this wallet encrypted with a password.</span>
+            The throwaway in-memory wallet remains the default.
+          </p>
+          <label for="wallet-password">Wallet password</label>
+          <input id="wallet-password" type="password" autocomplete="new-password" />
+          <p class="hint">A weak password can be guessed. Do not reuse a password.</p>
+          <button type="button" id="save-wallet">Save encrypted wallet</button>
+          <button type="button" id="unlock-wallet">Unlock saved wallet</button>
+        </div>
+        <div id="wallet-box" hidden>
+          <label>Your testnet address</label>
+          <div class="copy-row">
+            <code id="wallet-address"></code>
+            <button type="button" class="copy" data-copy="wallet-address">Copy</button>
+          </div>
+          <button type="button" id="faucet" class="primary">Get free test tokens</button>
+          <p class="balance">Balance: <strong id="balance">not loaded</strong></p>
+        </div>
+      </section>
+
+      <section class="card" id="rewards-panel" hidden>
+        <h2>Testnet rewards</h2>
+        <p id="rewards-disclaimer" class="hint">
+          Testnet only. These tokens have no monetary value. No conversion to a future mainnet token is promised.
+        </p>
+        <p class="hint">
+          Sign in with this wallet using an ML-DSA-87 challenge. The secret key stays in this browser.
+        </p>
+        <button type="button" id="rewards-sign-in" class="primary">Sign in to rewards</button>
+        <p id="rewards-allowance" class="hint">Daily and season allowance appear after sign-in.</p>
+        <p id="rewards-state" class="hint"></p>
+        <p id="rewards-fingerprint" class="hint" hidden></p>
+        <div id="rewards-partial" hidden>
+          <p id="rewards-partial-text" class="hint"></p>
+          <button type="button" id="rewards-accept-partial" class="primary">Accept partial reward</button>
+          <button type="button" id="rewards-skip-partial">Skip rewards</button>
+        </div>
+        <button type="button" id="rewards-link-wallet">Link current wallet</button>
+        <button type="button" id="rewards-register-agent">Register agent</button>
+        <p id="rewards-agent" class="hint">No agent registered in this session.</p>
+        <label>
+          <input id="rewards-milestone-b3" type="checkbox" />
+          Pursue B3 milestone with a registered agent
+        </label>
+        <div id="rewards-evidence" hidden>
+          <h3>Agent and milestone evidence</h3>
+          <label for="rewards-tool-hash">Tool actions hash (64 hex characters)</label>
+          <input id="rewards-tool-hash" autocomplete="off" spellcheck="false" />
+          <label for="rewards-artifact-hash">Milestone artifact hash (40 or 64 hex characters)</label>
+          <input id="rewards-artifact-hash" autocomplete="off" spellcheck="false" />
+          <label for="rewards-demo-url">Demo URL</label>
+          <input id="rewards-demo-url" autocomplete="off" spellcheck="false" placeholder="https://example.com/demo" />
+          <label for="rewards-change-summary">Change summary</label>
+          <textarea id="rewards-change-summary" rows="3"></textarea>
+          <button type="button" id="rewards-submit-evidence" class="primary">Submit evidence</button>
+        </div>
+      </section>
+
+      <section class="card" id="step-2" aria-labelledby="step-2-title">
+        <h2 id="step-2-title">Step 2. Anchor a stamp</h2>
+        <p>
+          On chain, Thyreos stores only a 32-byte <code>abv/stamp/v1</code> SHA3-256
+          commitment as a zero-amount anchor. The stamp preimage (Bot ID, fingerprint,
+          times, and attestor) stays off chain in this browser session.
+        </p>
+        <label for="bot-id">Bot ID</label>
+        <input id="bot-id" name="bot-id" maxlength="64" autocomplete="off" placeholder="example-bot" />
+
+        <label for="fingerprint">Fingerprint (64 hex characters)</label>
+        <div class="copy-row">
+          <input id="fingerprint" name="fingerprint" autocomplete="off" spellcheck="false" />
+          <button type="button" id="fill-sample">Fill sample</button>
+        </div>
+
+        <label for="source-chain">Source chain</label>
+        <select id="source-chain">
+          <option id="source-chain-testnet" selected></option>
+        </select>
+        <p id="chain-note" class="hint">Base Sepolia is the allowed test source chain.</p>
+
+        <label for="erc8004-agent-id">ERC-8004 agent id (optional)</label>
+        <input id="erc8004-agent-id" name="erc8004-agent-id" autocomplete="off" spellcheck="false" placeholder="1" />
+
+        <label for="erc8004-registry">ERC-8004 registry address (optional, 20-byte 0x address)</label>
+        <input id="erc8004-registry" name="erc8004-registry" autocomplete="off" spellcheck="false" placeholder="0x1111111111111111111111111111111111111111" />
+        <p id="erc8004-rewards-note" class="hint" hidden>Rewarded stamps don't include this link yet.</p>
+        <p class="hint">Leave both ERC-8004 fields empty to anchor a stamp with no link. Fill both to include a Base Sepolia ERC-8004 agent id and registry in the stamp commitment. This page does not send a Base Sepolia transaction.</p>
+
+        <button type="button" id="anchor" class="primary" disabled>Anchor stamp on Thyreos</button>
+        <p id="anchor-progress" class="hint" hidden></p>
+      </section>
+
+      <section class="card" id="step-3" aria-labelledby="step-3-title">
+        <h2 id="step-3-title">Step 3. Receipt</h2>
+        <div id="pending-anchors" role="status" aria-live="polite" hidden></div>
+        <div id="receipt-empty" class="hint">A receipt appears here after a stamp is anchored.</div>
+        <div id="receipt" hidden>
+          <label>Transaction hash</label>
+          <div class="copy-row">
+            <code id="receipt-tx"></code>
+            <button type="button" class="copy" data-copy="receipt-tx">Copy</button>
+          </div>
+          <p>Block height: <strong id="receipt-height"></strong></p>
+          <p>Confirmations: <strong id="receipt-confirmations"></strong></p>
+          <p>Finality: <strong id="receipt-finality"></strong></p>
+          <p id="receipt-finality-help" class="hint">
+            Submitted means the node accepted the transaction. Included means it is in a block.
+            Finalized means the network treats it as settled.
+          </p>
+          <label>On-chain 32-byte commitment</label>
+          <div class="copy-row">
+            <code id="receipt-commitment"></code>
+            <button type="button" class="copy" data-copy="receipt-commitment">Copy</button>
+          </div>
+          <p>ERC-8004 link: <strong id="receipt-erc8004">none</strong></p>
+          <p>
+            <a id="receipt-link" href="#" target="_blank" rel="noopener noreferrer">
+              Open transaction on the testnet API
+            </a>
+          </p>
+        </div>
+      </section>
+
+      <section class="card" id="step-4" aria-labelledby="step-4-title">
+        <h2 id="step-4-title">Step 4. Look up a past stamp</h2>
+        <p>
+          Session history stays in this browser. Secret keys are never stored. You can
+          also paste a transaction hash and the stamp preimage to recompute the commitment.
+        </p>
+        <h3>Stamps from this session</h3>
+        <ul id="session-list" class="session-list"></ul>
+
+        <label for="lookup-tx">Transaction hash</label>
+        <input id="lookup-tx" autocomplete="off" spellcheck="false" />
+
+        <label for="lookup-json">Stamp preimage JSON</label>
+        <textarea id="lookup-json" rows="6" spellcheck="false" placeholder='{"botId":"example-bot","fingerprint":"..."}'></textarea>
+
+        <label for="lookup-bot">Or Bot ID</label>
+        <input id="lookup-bot" autocomplete="off" />
+        <label for="lookup-fingerprint">And fingerprint</label>
+        <input id="lookup-fingerprint" autocomplete="off" spellcheck="false" />
+
+        <button type="button" id="lookup" class="primary">Look up stamp</button>
+        <p id="lookup-result" class="lookup-result" hidden></p>
+      </section>
+    </main>
+
+    <footer>
+      <p><span data-network-name></span> only. No private key leaves this page.</p>
+    </footer>
+    <script type="module" src="./app.bundle.js"></script>
+  </body>
+</html>

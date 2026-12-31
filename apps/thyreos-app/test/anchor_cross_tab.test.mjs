@@ -1,0 +1,1260 @@
+import assert from "node:assert/strict";
+import { after, afterEach, describe, it } from "node:test";
+import {
+  createMemoryStorage,
+  createChainMock,
+  waitFor,
+  loadBrowserApp,
+  countChainSubmissions,
+  readHistory,
+} from "./browser_app_harness.mjs";
+import {
+  buildAnchorMessage,
+  bytesToHex,
+  computeAnchorTxId,
+  deriveThyreosAddress,
+  hexToBytes,
+} from "../shared/thyreos-client/wallet.mjs";
+import { PINNED_CHAIN_ID } from "../shared/thyreos-client/version.mjs";
+import { attachThyreosSessionWebSocket } from "../shared/thyreos-client/relay.mjs";
+
+const apps = [];
+let restoreEnv = null;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+}
+function response(body, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get() { return "application/json"; } },
+    async text() { return JSON.stringify(body); },
+    async json() { return body; },
+  };
+}
+
+afterEach(async () => {
+  const closing = apps.splice(0);
+  for (const app of closing) {
+    app.document.hidden = true;
+    for (const handler of app.document.listeners?.visibilitychange || []) {
+      handler({ type: "visibilitychange", target: app.document });
+    }
+  }
+  // Keep bindings until the fixture timers below are cleared is unnecessary:
+  // each test restores only the navigation lock descriptor.
+  if (restoreEnv) restoreEnv();
+  restoreEnv = null;
+});
+after(() => {
+  setTimeout(() => process.exit(process.exitCode || 0), 100).unref();
+});
+
+async function fixture(rewardsEnabled) {
+  const originalLocks = Object.getOwnPropertyDescriptor(globalThis.navigator, "locks");
+  const queues = new Map();
+  const lockNames = [];
+  const locks = {
+    request(name, options, callback) {
+      lockNames.push(name);
+      const run = typeof options === "function" ? options : callback;
+      const previous = queues.get(name) || Promise.resolve();
+      const current = previous.then(() => run({ name }));
+      queues.set(name, current.catch(() => {}));
+      return current;
+    },
+  };
+  Object.defineProperty(globalThis.navigator, "locks", { configurable: true, value: locks });
+  restoreEnv = () => {
+    if (originalLocks) Object.defineProperty(globalThis.navigator, "locks", originalLocks);
+    else delete globalThis.navigator.locks;
+  };
+
+  const chain = createChainMock({ rewardsEnabled });
+  const localStorage = createMemoryStorage();
+  const f = {
+    chain, localStorage, lockNames, prompts: [], answer: false,
+    submits: 0,
+    mode: "normal",
+    holdReply: null,
+    holdInclusion: null,
+    savedAtSubmit: [],
+    failHistory: false,
+  };
+  const originalFetch = chain.fetchImpl;
+  chain.fetchImpl = async (url, init) => {
+    const href = String(url);
+    if (f.intercept) {
+      const intercepted = await f.intercept(href, init || {});
+      if (intercepted) return intercepted;
+    }
+    if (href.includes("/api/thyreos/nonce/")) {
+      return response({ confirmed: f.submits, pending: f.submits });
+    }
+    const tx = href.match(/^\/api\/thyreos\/tx\/([0-9a-f]+)$/i);
+    if (tx && f.blockTxReads) {
+      f.blockedTxReads = (f.blockedTxReads || 0) + 1;
+      return response({ error: "unavailable" }, 503);
+    }
+    if (tx && f.holdInclusion) await f.holdInclusion.promise;
+    return originalFetch(url, init);
+  };
+
+  const Base = chain.MockWebSocket;
+  function record(payload) {
+    const sender = bytesToHex(deriveThyreosAddress(hexToBytes(payload.publicKey)));
+    const nonce = Number(payload.nonce || 0);
+    const commitment = String(payload.commitment).toLowerCase();
+    const tx = bytesToHex(computeAnchorTxId(buildAnchorMessage({
+      chainIdHex: PINNED_CHAIN_ID, senderAddress: sender, commitment, nonce,
+    })));
+    const le = Buffer.alloc(24);
+    le.writeBigUInt64LE(BigInt(nonce), 16);
+    return {
+      tx, included: true,
+      payload: PINNED_CHAIN_ID + sender + commitment + le.toString("hex"),
+      blockHeight: 7, height: 7, confirmations: 100, finality: "final", commitment,
+    };
+  }
+
+  chain.MockWebSocket = class extends Base {
+    send(text) {
+      const payload = JSON.parse(text);
+      f.submits += 1;
+      f.savedAtSubmit.push({
+        pending: localStorage.getItem("thyreos-abv-anchor-pending"),
+        record: (() => {
+          const key = "thyreos-abv-anchor-send:" + bytesToHex(deriveThyreosAddress(hexToBytes(payload.publicKey))) + ":shared-stamp:" + "ab".repeat(32);
+          return localStorage.getItem(key);
+        })(),
+      });
+      if (f.holdReply) {
+        super.send(text);
+        const originalDispatch = this.dispatch.bind(this);
+        this.dispatch = (type, event) => {
+          if (type === "message") {
+            f.holdReply.promise.then(() => originalDispatch(type, event));
+            return;
+          }
+          originalDispatch(type, event);
+        };
+        return;
+      }
+      super.send(text);
+    }
+  };
+
+  f.useRelay = (drop) => {
+    f.relaySubmits = 0;
+    f.drop = drop;
+    chain.MockWebSocket = class {
+      constructor() {
+        this.readyState = 0;
+        this.events = new Map();
+        const serverEvents = new Map();
+        const client = this;
+        const server = {
+          accept() {},
+          addEventListener(type, fn) {
+            if (!serverEvents.has(type)) serverEvents.set(type, []);
+            serverEvents.get(type).push(fn);
+          },
+          send(data) {
+            queueMicrotask(() => client.dispatch("message", { data }));
+          },
+          close() {
+            queueMicrotask(() => {
+              if (client.readyState !== 3) {
+                client.readyState = 3;
+                client.dispatch("close", {});
+              }
+            });
+          },
+        };
+        this.serverEvents = serverEvents;
+        const connectTcp = async () => {
+          if (f.drop === "closed_port") {
+            const err = new Error("connect ECONNREFUSED");
+            err.code = "ECONNREFUSED";
+            throw err;
+          }
+          let controller;
+          const encoder = new TextEncoder();
+          const readable = new ReadableStream({ start(c) { controller = c; } });
+          const end = () => { try { controller.close(); } catch {} };
+          const writable = new WritableStream({
+            write(chunk) {
+              const line = new TextDecoder().decode(chunk).trim();
+              const reply = (s) => controller.enqueue(encoder.encode(s + "\n"));
+              if (line === "CHAIN") return reply("CHAIN " + PINNED_CHAIN_ID);
+              if (line === "CHALLENGE") return reply("CHALLENGE " + "ab".repeat(32));
+              if (line.startsWith("AUTH ")) {
+                if (f.drop === "before") return end();
+                return reply("ADMIT session token");
+              }
+              if (line.startsWith("SUBMIT ")) {
+                f.submits += 1;
+                f.relaySubmits += 1;
+                const entry = record(client.payload);
+                if (f.drop === "after_included") {
+                  chain.txs.set(entry.tx, entry);
+                  return end();
+                }
+                if (f.drop === "after_unknown") return end();
+                chain.txs.set(entry.tx, entry);
+                return reply("OK " + entry.tx);
+              }
+              reply("REJECT unknown");
+            },
+          });
+          return {
+            readable, writable, opened: Promise.resolve({}),
+            async close() { end(); },
+          };
+        };
+        queueMicrotask(() => {
+          this.readyState = 1;
+          this.dispatch("open", {});
+          attachThyreosSessionWebSocket(server, { connectTcp, idleTimeoutMs: 5000 });
+        });
+      }
+      addEventListener(type, fn) {
+        if (!this.events.has(type)) this.events.set(type, []);
+        this.events.get(type).push(fn);
+      }
+      dispatch(type, event) {
+        for (const fn of this.events.get(type) || []) fn(event);
+      }
+      send(text) {
+        this.payload = JSON.parse(text);
+        for (const fn of this.serverEvents.get("message") || []) fn({ data: text });
+      }
+      close() {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        for (const fn of this.serverEvents.get("close") || []) fn({});
+        this.dispatch("close", {});
+      }
+    };
+  };
+
+  f.tab = async (kind = "create") => {
+    const app = await loadBrowserApp({
+      rewardsEnabled,
+      sessionStorage: createMemoryStorage(),
+      chain,
+      localStorage,
+      isolated: true,
+    });
+    apps.push(app);
+    app.el = (id) => app.document.getElementById(id);
+    app.tab.confirm = (message) => {
+      f.prompts.push(String(message));
+      return f.answer;
+    };
+    if (kind === "create") {
+      await app.el("create-wallet").click();
+      await waitFor(() => app.el("wallet-address").textContent);
+    } else if (kind === "unlock") {
+      app.el("wallet-password").value = "cross-tab-test-password";
+      await app.el("unlock-wallet").click();
+      await waitFor(() => app.el("wallet-address").textContent);
+    }
+    if (rewardsEnabled && kind !== "none") {
+      await waitFor(() => app.el("rewards-panel").hidden === false);
+      await app.el("rewards-sign-in").click();
+    }
+    app.el("bot-id").value = "shared-stamp";
+    app.el("fingerprint").value = "ab".repeat(32);
+    app.click = () => app.el("anchor").click();
+    app.progress = () => app.el("anchor-progress").textContent;
+    app.text = () => [app.el("status").textContent, app.el("error").textContent, app.el("anchor-progress").textContent].join("\n");
+    return app;
+  };
+  f.save = async (app) => {
+    app.el("wallet-password").value = "cross-tab-test-password";
+    await app.el("save-wallet").click();
+    await waitFor(() => /Wallet saved encrypted/.test(app.el("status").textContent));
+  };
+  return f;
+}
+
+for (const rewardsEnabled of [false, true]) {
+  const mode = rewardsEnabled ? "rewards on" : "rewards off";
+  describe("cross-tab and repeated anchor clicks, " + mode, { timeout: 30000 }, () => {
+    it("two tabs clicking together send once and the second tab asks before sending", async () => {
+      const f = await fixture(rewardsEnabled);
+      const a = await f.tab();
+      await f.save(a);
+      const b = await f.tab("unlock");
+      assert.equal(a.el("wallet-address").textContent, b.el("wallet-address").textContent);
+      f.holdReply = deferred();
+      const first = a.click();
+      await waitFor(() => f.submits === 1);
+      const sending = JSON.parse(f.savedAtSubmit[0].record);
+      assert.equal(sending.status, "sending");
+      assert.match(sending.tx, /^[0-9a-f]{64}$/);
+      assert.equal(JSON.parse(f.savedAtSubmit[0].pending)[0].tx, sending.tx);
+      const second = b.click();
+      await sleep(300);
+      assert.equal(f.submits, 1);
+      f.holdReply.resolve();
+      f.holdReply = null;
+      await Promise.all([first, second]);
+      assert.equal(countChainSubmissions(f.chain), 1);
+      assert.equal(f.prompts.length, 1);
+      assert.match(f.prompts[0], /Anchor it again\?/);
+      assert.equal(a.progress(), "Anchor included.");
+      assert.equal(b.progress(), "Anchor not repeated.");
+      assert.equal(f.lockNames.length > 0, true);
+
+      await b.click();
+      assert.equal(f.submits, 1);
+      assert.equal(f.prompts.length, 2);
+      assert.equal(b.progress(), "Anchor not repeated.");
+
+      const reloaded = await f.tab("unlock");
+      await reloaded.click();
+      assert.equal(f.submits, 1);
+      assert.equal(f.prompts.length, 3);
+      assert.equal(reloaded.progress(), "Anchor not repeated.");
+    });
+
+    for (const delay of [0, 50]) {
+      it("double click " + (delay === 0 ? "in the same tick" : "50 ms apart") + " opens at most one prompt and sends once", async () => {
+        const f = await fixture(rewardsEnabled);
+        const a = await f.tab();
+        f.holdInclusion = deferred();
+        const first = a.click();
+        assert.equal(a.el("anchor").disabled, true);
+        if (delay) await sleep(delay);
+        const second = a.click();
+        await sleep(20);
+        f.holdInclusion.resolve();
+        f.holdInclusion = null;
+        await Promise.all([first, second]);
+        assert.equal(f.submits, 1);
+        assert.deepEqual(f.prompts, []);
+        assert.equal(a.progress(), "Anchor included.");
+        assert.equal(a.el("status").textContent, "Stamp anchored. Next: review the receipt, then look the stamp up.");
+        assert.equal(a.el("error").textContent, "");
+        const tx = a.el("receipt-tx").textContent;
+        assert.equal(f.chain.txs.get(tx)?.included, true);
+
+        f.answer = true;
+        f.holdInclusion = deferred();
+        const repeat1 = a.click();
+        if (delay) await sleep(delay);
+        const repeat2 = a.click();
+        await sleep(20);
+        f.holdInclusion.resolve();
+        f.holdInclusion = null;
+        await Promise.all([repeat1, repeat2]);
+        assert.equal(f.prompts.length, 1);
+        assert.equal(f.submits, 2);
+        assert.equal(a.progress(), "Anchor included.");
+        assert.equal(a.el("error").textContent, "");
+      });
+    }
+
+    it("a landed anchor stays anchored when saving history fails", async () => {
+      const f = await fixture(rewardsEnabled);
+      const a = await f.tab();
+      const original = a.sessionStorage.setItem;
+      a.sessionStorage.setItem = (key, value) => {
+        if (key === "thyreos-abv-stamp-history") throw new Error("QuotaExceededError");
+        return original(key, value);
+      };
+      await a.click();
+      assert.equal(f.submits, 1);
+      assert.equal(a.progress(), "Anchor included.");
+      assert.match(a.el("status").textContent, /^Stamp anchored/);
+      assert.doesNotMatch(a.text(), /Fix the error and retry|Anchor did not finish/);
+    });
+
+    it("reload before the submit reply shows the saved transaction without a wallet", async () => {
+      const f = await fixture(rewardsEnabled);
+      const a = await f.tab();
+      f.holdReply = deferred();
+      f.holdInclusion = deferred();
+      void a.click();
+      await waitFor(() => f.submits === 1);
+      const saved = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-pending"));
+      assert.equal(saved.length, 1);
+      const reloaded = await f.tab("none");
+      await waitFor(() => /checking the Thyreos testnet/.test(reloaded.el("pending-anchors").textContent));
+      const tx = saved[0].tx;
+      assert.equal(reloaded.el("wallet-address").textContent, "");
+      assert.ok(reloaded.el("pending-anchors").textContent.includes(tx));
+      assert.ok(reloaded.el("pending-anchors").textContent.includes(saved[0].wallet));
+      f.holdInclusion.resolve();
+      const hold = f.holdReply;
+      f.holdInclusion = null;
+      await waitFor(() => /confirmed on the Thyreos testnet/.test(reloaded.el("pending-anchors").textContent));
+      assert.equal(
+        reloaded.el("pending-anchors").textContent,
+        "Saved stamp shared-stamp: confirmed on the Thyreos testnet. Transaction " + tx + ". Sender " + saved[0].wallet + ".",
+      );
+      assert.equal(reloaded.el("receipt-tx").textContent, tx);
+      assert.equal(f.submits, 1);
+      hold.resolve();
+      await waitFor(() => a.progress() === "Anchor included.");
+    });
+
+    it("reload after the submit reply and before confirmation says the transaction is waiting", async () => {
+      const f = await fixture(rewardsEnabled);
+      const a = await f.tab();
+      f.holdInclusion = deferred();
+      const first = a.click();
+      await waitFor(() => {
+        const saved = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-pending") || "[]");
+        return saved.length === 1 && saved[0].status === "sent";
+      });
+      const saved = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-pending"))[0];
+      const record = f.chain.txs.get(saved.tx);
+      record.included = false;
+      const gate = f.holdInclusion;
+      f.holdInclusion = null;
+      const reloaded = await f.tab("none");
+      await waitFor(() => reloaded.el("pending-anchors").textContent && !/checking/.test(reloaded.el("pending-anchors").textContent));
+      assert.equal(
+        reloaded.el("pending-anchors").textContent,
+        "Saved stamp shared-stamp: still waiting to be included on the Thyreos testnet. Transaction " + saved.tx + ". Sender " + saved.wallet + ".",
+      );
+      assert.equal(reloaded.el("receipt-tx").textContent, "");
+      assert.equal(f.submits, 1);
+      record.included = true;
+      gate.resolve();
+      await first;
+    });
+
+    it("reload with an unknown transaction says it cannot tell whether it was anchored", async () => {
+      const f = await fixture(rewardsEnabled);
+      const a = await f.tab();
+      f.holdReply = deferred();
+      const first = a.click();
+      await waitFor(() => f.submits === 1);
+      const saved = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-pending"))[0];
+      const record = f.chain.txs.get(saved.tx);
+      f.chain.txs.delete(saved.tx);
+      const reloaded = await f.tab("none");
+      await waitFor(() => reloaded.el("pending-anchors").textContent && !/checking/.test(reloaded.el("pending-anchors").textContent));
+      assert.equal(
+        reloaded.el("pending-anchors").textContent,
+        "Saved stamp shared-stamp: we can't tell whether it was anchored. Transaction " + saved.tx + ". Sender " + saved.wallet + ".",
+      );
+      assert.equal(f.submits, 1);
+      f.chain.txs.set(saved.tx, record);
+      f.holdReply.resolve();
+      f.holdReply = null;
+      await first;
+    });
+  });
+}
+
+describe("node connection drops through the relay", { timeout: 30000 }, () => {
+  it("a drop before submit says it is safe to try again and a retry sends once", async () => {
+    const f = await fixture(false);
+    f.useRelay("before");
+    const a = await f.tab();
+    await a.click();
+    assert.equal(f.submits, 0);
+    assert.equal(a.el("error").textContent, "The connection to the Thyreos testnet dropped before the transaction was sent. It is safe to try again.");
+    f.drop = "none";
+    await a.click();
+    assert.equal(f.submits, 1);
+    assert.deepEqual(f.prompts, []);
+    assert.equal(a.progress(), "Anchor included.");
+  });
+
+  it("a drop after an included submit shows the landed transaction", async () => {
+    const f = await fixture(false);
+    f.useRelay("after_included");
+    const a = await f.tab();
+    await a.click();
+    assert.equal(f.submits, 1);
+    const tx = [...f.chain.txs.keys()][0];
+    assert.equal(a.progress(), "Anchor included.");
+    assert.equal(a.el("receipt-tx").textContent, tx);
+    assert.equal(a.el("status").textContent, "The connection to the Thyreos testnet dropped, but transaction " + tx + " is on the chain. It was sent once.");
+    assert.equal(a.el("error").textContent, "");
+    assert.equal(readHistory(a.sessionStorage).length, 1);
+  });
+
+  it("a drop after submit with an unknown result asks before any retry", async () => {
+    const f = await fixture(false);
+    f.useRelay("after_unknown");
+    const a = await f.tab();
+    await a.click();
+    assert.equal(f.submits, 1);
+    assert.equal(a.el("error").textContent, "The connection to the Thyreos testnet dropped. We couldn't confirm whether the transaction was sent. Check your earlier transactions before you try again.");
+    assert.equal(a.el("receipt-tx").textContent, "");
+    f.drop = "none";
+    await a.click();
+    assert.equal(f.prompts.length, 1);
+    assert.equal(f.submits, 1);
+    assert.equal(a.progress(), "Anchor not repeated.");
+  });
+
+  it("a closed node port shows the unreachable message and sends nothing", async () => {
+    const f = await fixture(false);
+    f.useRelay("closed_port");
+    const a = await f.tab();
+    await a.click();
+    assert.equal(f.submits, 0);
+    assert.equal(a.el("error").textContent, "The Thyreos testnet can't be reached right now. Try again in a minute.");
+  });
+});
+
+
+describe("reward state for a repeated anchor", { timeout: 30000 }, () => {
+  for (const scenario of ["pending reward", "recent actions fail", "second wallet"]) {
+    it(scenario + " never claims that the earlier anchor had no reward", async () => {
+      const f = await fixture(true);
+      let repeat = false;
+      const original = f.chain.fetchImpl;
+      f.chain.fetchImpl = async (url, init = {}) => {
+        const href = String(url);
+        const method = String(init.method || "GET").toUpperCase();
+        if (repeat && href === "/api/rewards/builder" && method === "GET") {
+          if (scenario === "recent actions fail") return response({ error: "unavailable" }, 503);
+          const base = await (await original(url, init)).json();
+          base.recentActions = scenario === "pending reward" ? [{ actionId: "act_000001", status: "pending" }] : [];
+          return response(base);
+        }
+        if (repeat && href === "/api/rewards/actions/act_000001" && method === "GET" && scenario === "pending reward") {
+          return response({
+            actionId: "act_000001",
+            status: "pending",
+            tx: [...f.chain.txs.keys()][0],
+            rewards: [{ rewardId: "rwd_000001", rule: "A1", amount: "2000", status: "pending" }],
+          });
+        }
+        return original(url, init);
+      };
+      const a = await f.tab();
+      await a.click();
+      assert.equal(f.submits, 1);
+      assert.equal(a.progress(), "Anchor included.");
+      const tx = a.el("receipt-tx").textContent;
+      repeat = true;
+      let current = a;
+      if (scenario === "second wallet") current = await f.tab("create");
+      await current.click();
+
+      assert.equal(f.submits, 1);
+      assert.equal(f.prompts.some((p) => /without a reward/.test(p)), false);
+      assert.doesNotMatch(current.el("status").textContent + current.el("rewards-state").textContent, /without a reward/);
+      assert.equal(current.progress(), "Anchor not repeated.");
+      if (scenario === "pending reward") {
+        assert.deepEqual(f.prompts, []);
+        assert.equal(current.el("status").textContent, "This stamp was already anchored as transaction " + tx + ". It was not anchored again.");
+        assert.equal(current.el("rewards-state").textContent.includes("A1: pending (2000 test tokens)"), true);
+      } else {
+        assert.deepEqual(f.prompts, [
+          "This stamp was already anchored as transaction " + tx + ". We couldn't confirm whether it earned a reward. Anchor it again? This sends a new transaction. Cancel sends nothing.",
+        ]);
+      }
+    });
+  }
+});
+
+describe("repeat anchor questions match the earlier transaction", { timeout: 30000 }, () => {
+  const unknownQuestion =
+    "This stamp may already have been sent, and we couldn't confirm its state on the Thyreos testnet. Check your earlier transactions before you continue. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+
+  it("second tab asks the pending question while the first tab's transaction is pending", async () => {
+    const f = await fixture(false);
+    const a = await f.tab();
+    await f.save(a);
+    const b = await f.tab("unlock");
+    assert.equal(a.el("wallet-address").textContent, b.el("wallet-address").textContent);
+    assert.equal(a.localStorage, b.localStorage);
+
+    const set = f.chain.txs.set.bind(f.chain.txs);
+    f.chain.txs.set = (tx, record) => {
+      if (f.submits === 1) record.included = false;
+      return set(tx, record);
+    };
+    const first = a.click();
+    try {
+      await waitFor(() => {
+        const marker = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker") || "null");
+        const pending = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-pending") || "[]");
+        return marker?.tx && pending[0]?.status === "sent" && a.progress() === "Waiting for the transaction to land in a block...";
+      });
+      const tx = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker")).tx;
+      assert.deepEqual(f.prompts, []);
+      assert.equal(readHistory(b.sessionStorage).length, 0);
+      const expected = "Transaction " + tx + " for this stamp is still pending. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+
+      f.answer = false;
+      await b.click();
+      assert.deepEqual(f.prompts, [expected]);
+      assert.equal(f.submits - 1, 0);
+
+      f.prompts.length = 0;
+      f.answer = true;
+      await b.click();
+      assert.deepEqual(f.prompts, [expected]);
+      assert.equal(f.submits - 1, 1);
+    } finally {
+      for (const record of f.chain.txs.values()) record.included = true;
+      f.chain.txs.set = set;
+      await first;
+    }
+  });
+
+  it("retry after a drop with an unknown result asks whether to send again", async () => {
+    const f = await fixture(false);
+    f.useRelay("after_unknown");
+    const a = await f.tab();
+    await a.click();
+    assert.equal(f.submits, 1);
+    assert.deepEqual(f.prompts, []);
+    assert.match(a.el("error").textContent, /couldn't confirm whether the transaction was sent/);
+    f.drop = "none";
+
+    f.answer = false;
+    await a.click();
+    assert.deepEqual(f.prompts, [unknownQuestion]);
+    assert.equal(f.submits - 1, 0);
+
+    f.prompts.length = 0;
+    f.answer = true;
+    await a.click();
+    assert.deepEqual(f.prompts, [unknownQuestion]);
+    assert.equal(f.submits - 1, 1);
+  });
+
+  it("retry after a dropped reply and blocked transaction read reports the included earlier transaction", async () => {
+    const f = await fixture(false);
+    f.useRelay("after_included");
+    const a = await f.tab();
+    await f.save(a);
+    f.blockTxReads = true;
+    await a.click();
+    assert.equal(f.submits, 1);
+    assert.ok(f.blockedTxReads > 0);
+    assert.deepEqual(f.prompts, []);
+    assert.equal(a.el("error").textContent, "The connection to the Thyreos testnet dropped. We couldn't confirm whether the transaction was sent. Check your earlier transactions before you try again.");
+    const tx = [...f.chain.txs.keys()][0];
+    assert.equal(f.chain.txs.get(tx).included, true);
+    const expected = "This stamp was already anchored as transaction " + tx + ". Anchor it again? This sends a new transaction. Cancel sends nothing.";
+
+    f.drop = "none";
+    f.blockTxReads = false;
+    f.answer = false;
+    await a.click();
+    assert.deepEqual(f.prompts, [expected]);
+    assert.equal(f.submits - 1, 0);
+    assert.doesNotMatch(a.text(), /storage is full|couldn't be saved/);
+
+    f.prompts.length = 0;
+    f.answer = true;
+    await a.click();
+    assert.deepEqual(f.prompts, [expected]);
+    assert.equal(f.submits - 1, 1);
+  });
+
+  it("a save that really failed in this tab still asks the storage-full question", async () => {
+    const f = await fixture(false);
+    const a = await f.tab();
+    const original = a.sessionStorage.setItem;
+    a.sessionStorage.setItem = (key, value) => {
+      if (key === "thyreos-abv-stamp-history") throw new Error("QuotaExceededError");
+      return original(key, value);
+    };
+    await a.click();
+    assert.equal(f.submits, 1);
+    const tx = [...f.chain.txs.keys()][0];
+    f.answer = false;
+    await a.click();
+    assert.deepEqual(f.prompts, [
+      "This stamp was already anchored as transaction " + tx + ", but it couldn't be saved in this browser. Anchor it again? This sends a new transaction. Cancel sends nothing.",
+    ]);
+    assert.equal(f.submits - 1, 0);
+    f.answer = true;
+    await a.click();
+    assert.equal(f.submits - 1, 1);
+  });
+});
+
+describe("anchoring without Web Locks", { timeout: 30000 }, () => {
+  it("without navigator.locks the page asks first and Cancel sends nothing", async () => {
+    const f = await fixture(false);
+    const removed = [];
+    try {
+      for (let owner = globalThis.navigator; owner; owner = Object.getPrototypeOf(owner)) {
+        const descriptor = Object.getOwnPropertyDescriptor(owner, "locks");
+        if (descriptor) {
+          assert.equal(delete owner.locks, true);
+          removed.push({ owner, descriptor });
+        }
+      }
+      assert.equal(globalThis.navigator.locks, undefined);
+      const a = await f.tab();
+      f.answer = false;
+      await a.click();
+      assert.deepEqual(f.prompts, [
+        "This browser can't coordinate with other tabs, so it can't be sure another tab isn't sending this stamp. Check your other tabs. Anchor it anyway? This sends a new transaction. Cancel sends nothing.",
+      ]);
+      assert.equal(f.submits, 0);
+      assert.equal(countChainSubmissions(f.chain), 0);
+    } finally {
+      for (const { owner, descriptor } of removed.reverse()) {
+        Object.defineProperty(owner, "locks", descriptor);
+      }
+    }
+  });
+});
+
+describe("rewards-on wording follows the earlier transaction on chain", { timeout: 30000 }, () => {
+  const unknownQuestion = (tx) =>
+    "This stamp may already have been sent as transaction " + tx + ", and we couldn't confirm its state on the Thyreos testnet. Check your earlier transactions before you continue. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+  const unknownCancel = (tx) =>
+    "This stamp may already have been sent as transaction " + tx + ", and we couldn't confirm its state. This stamp was not anchored again.";
+  const pendingQuestion = (tx) =>
+    "Transaction " + tx + " for this stamp is still pending. We couldn't confirm whether it earned a reward. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+  const pendingStatus = (tx) =>
+    "Transaction " + tx + " for this stamp is still pending. This stamp was not anchored again.";
+  const confirmedQuestion = (tx) =>
+    "This stamp was already anchored as transaction " + tx + ". We couldn't confirm whether it earned a reward. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+
+  async function dropped(drop = "after_unknown") {
+    const f = await fixture(true);
+    f.useRelay(drop);
+    const a = await f.tab();
+    f.blockTxReads = drop !== "after_unknown";
+    await a.click();
+    assert.equal(f.submits, 1);
+    f.blockTxReads = false;
+    f.drop = "none";
+    const tx = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker"))?.tx || [...f.chain.txs.keys()][0];
+    assert.match(tx, /^[0-9a-f]{64}$/);
+    return { f, a, tx };
+  }
+
+  function unknownRewards(f) {
+    f.intercept = (href, init) => {
+      if (href === "/api/rewards/builder" && String(init.method || "GET").toUpperCase() === "GET") {
+        return response({ error: "unavailable" }, 503);
+      }
+      return null;
+    };
+  }
+
+  for (const variant of ["not stored", "stored but unreadable"]) {
+    it("rewards on, retry after a dropped connection with an unknown result asks the unconfirmed question (" + variant + ")", async () => {
+      const { f, a, tx } = await dropped(variant === "not stored" ? "after_unknown" : "after_included");
+      f.blockTxReads = variant !== "not stored";
+      unknownRewards(f);
+      f.answer = false;
+      await a.click();
+      assert.deepEqual(f.prompts, [unknownQuestion(tx)]);
+      assert.equal(f.submits, 1);
+    });
+  }
+
+  it("rewards on, Cancel after a dropped connection with an unknown result shows the unknown state and sends nothing", async () => {
+    const { f, a, tx } = await dropped();
+    unknownRewards(f);
+    f.answer = false;
+    await a.click();
+    assert.equal(a.el("status").textContent, unknownCancel(tx));
+    assert.equal(a.el("rewards-state").textContent, unknownCancel(tx));
+    assert.equal(a.progress(), "Anchor not repeated.");
+    assert.equal(f.submits, 1);
+    assert.equal(countChainSubmissions(f.chain), 0);
+
+    f.prompts.length = 0;
+    f.answer = true;
+    await a.click();
+    assert.deepEqual(f.prompts, [unknownQuestion(tx)]);
+    assert.equal(f.submits, 2);
+  });
+
+  async function withPending(run) {
+    const f = await fixture(true);
+    const set = f.chain.txs.set.bind(f.chain.txs);
+    f.chain.txs.set = (tx, record) => {
+      record.included = false;
+      return set(tx, record);
+    };
+    const a = await f.tab();
+    await f.save(a);
+    const first = a.click();
+    try {
+      await waitFor(() => {
+        const marker = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker") || "null");
+        return marker?.tx && a.progress() === "Waiting for the transaction to land in a block...";
+      });
+      const tx = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker")).tx;
+      const b = await f.tab("unlock");
+      await run({ f, a, b, tx, first });
+    } finally {
+      for (const record of f.chain.txs.values()) record.included = true;
+      f.chain.txs.set = set;
+      await first;
+    }
+  }
+
+  it("rewards on, retry while the earlier transaction is pending asks the pending question", async () => {
+    await withPending(async ({ f, b, tx }) => {
+      unknownRewards(f);
+      f.answer = false;
+      await b.click();
+      assert.deepEqual(f.prompts, [pendingQuestion(tx)]);
+      assert.equal(b.el("status").textContent, pendingStatus(tx));
+      assert.equal(b.el("rewards-state").textContent, pendingStatus(tx));
+      assert.equal(f.submits, 1);
+    });
+  });
+
+  it("rewards on, a confirmed transaction with an unknown reward keeps the unknown-reward question", async () => {
+    await withPending(async ({ f, b, tx }) => {
+      unknownRewards(f);
+      f.answer = false;
+      await b.click();
+      assert.deepEqual(f.prompts, [pendingQuestion(tx)]);
+
+      f.chain.txs.get(tx).included = true;
+      f.prompts.length = 0;
+      await b.click();
+      assert.deepEqual(f.prompts, [confirmedQuestion(tx)]);
+      const cancelled = "This stamp was already anchored as transaction " + tx + ". It was not anchored again.";
+      assert.equal(b.el("status").textContent, cancelled);
+      assert.equal(b.el("rewards-state").textContent, cancelled);
+      assert.equal(f.submits, 1);
+    });
+  });
+
+  it("rewards on, a second tab reports that the rewarded earlier transaction is still pending", async () => {
+    await withPending(async ({ f, b, tx }) => {
+      f.intercept = (href, init) => {
+        const method = String(init.method || "GET").toUpperCase();
+        if (href === "/api/rewards/builder" && method === "GET") {
+          return response({
+            builderId: "bld_000001",
+            allowance: { routineRemaining24h: "13000", seasonRemaining: "298000" },
+            capReached: false,
+            recentActions: [{ actionId: "act_000001", status: "pending" }],
+          });
+        }
+        if (href === "/api/rewards/actions/act_000001" && method === "GET") {
+          return response({
+            actionId: "act_000001",
+            status: "pending",
+            tx,
+            rewards: [{ rewardId: "rwd_000001", rule: "A1", amount: "2000", status: "pending" }],
+          });
+        }
+        return null;
+      };
+      await b.click();
+      assert.deepEqual(f.prompts, []);
+      assert.equal(b.el("status").textContent, pendingStatus(tx));
+      assert.equal(b.el("rewards-state").textContent, pendingStatus(tx) + " A1: pending (2000 test tokens)");
+      assert.equal(f.submits, 1);
+    });
+  });
+
+  it("rewards on, a failed reward lookup reports a pending transaction as pending", async () => {
+    await withPending(async ({ f, b, tx }) => {
+      f.intercept = (href, init) => {
+        const method = String(init.method || "GET").toUpperCase();
+        if (method === "GET" && (href === "/api/rewards/builder" || href.startsWith("/api/rewards/actions/"))) {
+          return response({ error: "unavailable" }, 503);
+        }
+        if (method === "POST" && href === "/api/rewards/actions") {
+          return response({ error: "first_action_in_progress", code: "first_action_in_progress" }, 409);
+        }
+        return null;
+      };
+      const seen = [];
+      b.tab.confirm = (message) => {
+        f.prompts.push(String(message));
+        seen.push(b.el("rewards-state").textContent);
+        return false;
+      };
+      await b.click();
+      const expected = "This transaction is still pending. We couldn't confirm the reward. Check this same stamp again in a minute.";
+      assert.deepEqual(seen, [expected]);
+      assert.deepEqual(f.prompts, [pendingQuestion(tx)]);
+      assert.equal(f.submits, 1);
+    });
+  });
+
+  it("rewards on, a new transaction with an unknown reward changes from pending to anchored after inclusion", async () => {
+    const f = await fixture(true);
+    f.intercept = (href, init) => {
+      const method = String(init.method || "GET").toUpperCase();
+      if (method === "GET" && (href === "/api/rewards/builder" || href.startsWith("/api/rewards/actions/"))) {
+        return response({ error: "unavailable" }, 503);
+      }
+      if (method === "POST" && href === "/api/rewards/actions") {
+        return response({ error: "first_action_in_progress", code: "first_action_in_progress" }, 409);
+      }
+      return null;
+    };
+    const set = f.chain.txs.set.bind(f.chain.txs);
+    f.chain.txs.set = (tx, record) => {
+      record.included = false;
+      return set(tx, record);
+    };
+    const a = await f.tab();
+    const first = a.click();
+    try {
+      await waitFor(() => a.progress() === "Waiting for the transaction to land in a block...");
+      assert.equal(a.el("rewards-state").textContent,
+        "This transaction is still pending. We couldn't confirm the reward. Check this same stamp again in a minute.");
+    } finally {
+      for (const record of f.chain.txs.values()) record.included = true;
+      f.chain.txs.set = set;
+      await first;
+    }
+    assert.equal(a.progress(), "Anchor included.");
+    assert.equal(a.el("rewards-state").textContent,
+      "Stamp anchored. We couldn't confirm the reward. Anchor this same stamp again in a minute to check it.");
+    assert.equal(f.submits, 1);
+  });
+
+  it("failing to save that the stamp is being sent warns that continuing sends a new transaction", async () => {
+    const f = await fixture(false);
+    const original = f.localStorage.setItem.bind(f.localStorage);
+    f.localStorage.setItem = (key, value) => {
+      if (String(key).startsWith("thyreos-abv-anchor-send:")) throw new Error("QuotaExceededError");
+      return original(key, value);
+    };
+    const a = await f.tab();
+    f.answer = false;
+    await a.click();
+    assert.deepEqual(f.prompts, [
+      "This browser couldn't save that this stamp is being sent. If you continue and the page closes, it may not remember this transaction. Anchor it anyway? This sends a new transaction. Cancel sends nothing.",
+    ]);
+    assert.equal(f.submits, 0);
+  });
+
+  for (const enabled of [false, true]) {
+    it("the rewards-only wallet saving note is " + (enabled ? "shown when rewards are on" : "hidden when rewards are off"), async () => {
+      const f = await fixture(enabled);
+      const a = await f.tab();
+      await waitFor(() => a.el("persist-box").hidden === false);
+      const { readFileSync } = await import("node:fs");
+      const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+      assert.equal((html.match(/Optional for rewards sessions/g) || []).length, 1);
+      assert.match(html, /<span id="persist-rewards-note" hidden>Optional for rewards sessions:/);
+      assert.equal(a.el("persist-rewards-note").hidden, !enabled);
+      assert.equal(a.el("persist-note").hidden, enabled);
+    });
+  }
+});
+
+describe("Cancel when browser storage is full", { timeout: 30000 }, () => {
+  for (const enabled of [false, true]) {
+    it("Cancel after the anchor marker cannot be saved clears the checking status (" + (enabled ? "rewards on" : "rewards off") + ")", async () => {
+      const f = await fixture(enabled);
+      const a = await f.tab();
+      const original = f.localStorage.setItem.bind(f.localStorage);
+      f.localStorage.setItem = (key, value) => {
+        if (key === "thyreos-abv-anchor-marker") throw new Error("QuotaExceededError");
+        return original(key, value);
+      };
+      const statusAtPrompt = [];
+      a.tab.confirm = (message) => {
+        f.prompts.push(String(message));
+        statusAtPrompt.push(a.el("status").textContent);
+        return false;
+      };
+      await a.click();
+      assert.deepEqual(f.prompts, [
+        "Browser storage is full, so this browser cannot tell whether this stamp was already anchored. Check your earlier transactions before you continue. Anchor it anyway? This sends a new transaction. Cancel sends nothing.",
+      ]);
+      assert.deepEqual(statusAtPrompt, ["Checking the Thyreos testnet..."]);
+      assert.equal(a.el("status").textContent, "");
+      assert.equal(a.progress(), "Anchor not repeated.");
+      assert.equal(f.submits, 0);
+      assert.equal(countChainSubmissions(f.chain), 0);
+    });
+  }
+
+  it("rewards on, Cancel on the storage warning for an uncertain stamp clears the checking status", async () => {
+    const f = await fixture(true);
+    const a = await f.tab();
+    f.localStorage.setItem("thyreos-abv-unconfirmed-anchors", "not valid json");
+    f.answer = false;
+    await a.click();
+    assert.equal(f.prompts.length, 1);
+    assert.match(f.prompts[0], /^This browser couldn't read the saved data for this stamp\./);
+    assert.equal(a.el("status").textContent, "");
+    assert.equal(a.progress(), "Anchor not repeated.");
+    assert.equal(f.submits, 0);
+  });
+});
+
+describe("a saved marker without a transaction hash", { timeout: 30000 }, () => {
+  const unknownQuestion =
+    "This stamp may already have been sent, and we couldn't confirm its state on the Thyreos testnet. Check your earlier transactions before you continue. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+  const storageQuestion =
+    "Browser storage is full, so this browser cannot tell whether this stamp was already anchored. Check your earlier transactions before you continue. Anchor it anyway? This sends a new transaction. Cancel sends nothing.";
+
+  for (const enabled of [false, true]) {
+    const mode = enabled ? "rewards on" : "rewards off";
+    it("a marker with no transaction hash and no failed save asks the unknown-state question (" + mode + ")", async () => {
+      const f = await fixture(enabled);
+      const a = await f.tab();
+      f.localStorage.setItem("thyreos-abv-anchor-marker", JSON.stringify({
+        botId: "shared-stamp", fingerprint: "ab".repeat(32), tx: null,
+      }));
+      f.answer = false;
+      await a.click();
+      assert.equal(f.prompts[0], unknownQuestion);
+      assert.equal(f.prompts.some((p) => /storage is full/i.test(p)), false);
+      assert.equal(a.progress(), "Anchor not repeated.");
+      assert.equal(a.el("status").textContent, "");
+      assert.equal(f.submits, 0);
+
+      f.prompts.length = 0;
+      f.answer = true;
+      await a.click();
+      assert.equal(f.prompts[0], unknownQuestion);
+      assert.equal(f.prompts.some((p) => /storage is full/i.test(p)), false);
+      assert.equal(f.submits, 1);
+    });
+
+    it("a marker with no transaction hash and a recorded failed save still says storage is full (" + mode + ")", async () => {
+      const f = await fixture(enabled);
+      const a = await f.tab();
+      f.localStorage.setItem("thyreos-abv-anchor-marker", JSON.stringify({
+        botId: "shared-stamp", fingerprint: "ab".repeat(32), tx: null, unsaved: true,
+      }));
+      f.answer = false;
+      await a.click();
+      assert.deepEqual(f.prompts, [storageQuestion]);
+      assert.equal(a.progress(), "Anchor not repeated.");
+      assert.equal(f.submits, 0);
+    });
+  }
+});
+
+describe("mobile layout, recovered pending rewards and unreadable saved data", { timeout: 30000 }, () => {
+  const unreadableQuestion =
+    "This browser couldn't read the saved data for this stamp. This stamp may already have been sent, and we couldn't confirm its state on the Thyreos testnet. Check your earlier transactions before you continue. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+
+  it("status and reward messages wrap long transaction numbers", async () => {
+    const { readFileSync } = await import("node:fs");
+    const css = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+    const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+    assert.match(html, /id="status"/);
+    assert.match(html, /id="rewards-state"/);
+    assert.ok(css.split("\n").includes("#status, #rewards-state { overflow-wrap: anywhere; }"));
+  });
+
+  for (const variant of ["reward submission fails", "reward lookups fail"]) {
+    it("rewards on, second tab waiting for a recovered pending transaction shows the pending reward message (" + variant + ")", async () => {
+      const f = await fixture(true);
+      f.intercept = (href, init) => {
+        const method = String(init.method || "GET").toUpperCase();
+        if (method === "POST" && href === "/api/rewards/actions/act_000001/submission") {
+          return response({ error: "unavailable" }, 503);
+        }
+        if (f.failLookups && (
+          (method === "GET" && (href === "/api/rewards/builder" || href.startsWith("/api/rewards/actions/"))) ||
+          (method === "POST" && href === "/api/rewards/actions")
+        )) {
+          return response({ error: "unavailable" }, 503);
+        }
+        return null;
+      };
+      const set = f.chain.txs.set.bind(f.chain.txs);
+      f.chain.txs.set = (tx, record) => {
+        record.included = false;
+        return set(tx, record);
+      };
+      const a = await f.tab();
+      await f.save(a);
+      const first = a.click();
+      let second = null;
+      try {
+        await waitFor(() => a.progress() === "Waiting for the transaction to land in a block...");
+        assert.equal(a.el("rewards-state").textContent,
+          "This transaction is still pending. We couldn't confirm the reward. Check this same stamp again in a minute.");
+        const b = await f.tab("unlock");
+        f.failLookups = variant === "reward lookups fail";
+        second = b.click();
+        await waitFor(() => b.progress() === "Waiting for the transaction to land in a block...");
+        await waitFor(() => b.el("rewards-state").textContent !== "");
+        // Let the chain check before the inclusion wait finish.
+        await sleep(100);
+        assert.equal(b.el("rewards-state").textContent,
+          "This transaction is still pending. We couldn't confirm the reward. Check this same stamp again in a minute.",
+          b.text());
+        assert.deepEqual(f.prompts, []);
+        assert.equal(f.submits, 1);
+        for (const record of f.chain.txs.values()) record.included = true;
+        await second;
+        assert.equal(b.progress(), "Anchor included.");
+        assert.equal(b.el("rewards-state").textContent,
+          "Stamp anchored. We couldn't confirm the reward. Anchor this same stamp again in a minute to check it.");
+      } finally {
+        for (const record of f.chain.txs.values()) record.included = true;
+        f.chain.txs.set = set;
+        await Promise.allSettled([first, second].filter(Boolean));
+      }
+    });
+  }
+
+  for (const [name, key, value] of [
+    ["saved anchor list", "thyreos-abv-unconfirmed-anchors", "not valid json"],
+    ["saved anchor list entries", "thyreos-abv-unconfirmed-anchors", JSON.stringify([{ broken: true }])],
+    ["saved marker", "thyreos-abv-anchor-marker", "not valid json"],
+  ]) {
+    it("rewards on, unreadable " + name + " asks the unreadable-data question", async () => {
+      const f = await fixture(true);
+      const a = await f.tab();
+      f.localStorage.setItem(key, value);
+      f.answer = false;
+      await a.click();
+      assert.deepEqual(f.prompts, [unreadableQuestion]);
+      assert.equal(a.progress(), "Anchor not repeated.");
+      assert.equal(f.submits, 0);
+
+      f.prompts.length = 0;
+      f.answer = true;
+      await a.click();
+      assert.deepEqual(f.prompts, [unreadableQuestion]);
+      assert.equal(f.submits, 1);
+    });
+  }
+
+  for (const damaged of ["not valid json", "42"]) {
+    it("rewards off, damaged marker with no other record asks before a fresh stamp sends (" + damaged + ")", async () => {
+      const f = await fixture(false);
+      const a = await f.tab();
+      f.localStorage.setItem("thyreos-abv-anchor-marker", damaged);
+      assert.equal(f.localStorage.getItem("thyreos-abv-anchor-pending"), null);
+      f.answer = false;
+      await a.click();
+      assert.deepEqual(f.prompts, [unreadableQuestion]);
+      assert.equal(a.progress(), "Anchor not repeated.");
+      assert.equal(f.submits, 0);
+
+      f.prompts.length = 0;
+      f.answer = true;
+      await a.click();
+      assert.deepEqual(f.prompts, [unreadableQuestion]);
+      assert.equal(f.submits, 1);
+    });
+  }
+
+});
+
+describe("two tabs writing the shared anchor marker", { timeout: 30000 }, () => {
+  it("a late reply does not put its transaction on another tab's marker", async () => {
+    const f = await fixture(false);
+    const a = await f.tab();
+    await f.save(a);
+    const b = await f.tab("unlock");
+    b.el("bot-id").value = "other-stamp";
+    const marker = () => JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker") || "null");
+    const firstHold = deferred();
+    const secondHold = deferred();
+    let first = null;
+    let second = null;
+    try {
+      f.holdReply = firstHold;
+      first = a.click();
+      await waitFor(() => f.submits === 1);
+      const firstTx = [...f.chain.txs.keys()][0];
+      f.holdReply = secondHold;
+      second = b.click();
+      await waitFor(() => f.submits === 2);
+      const both = marker();
+      const secondTx = [...f.chain.txs.keys()].find((tx) => tx !== firstTx);
+      firstHold.resolve();
+      await first;
+      assert.equal(a.progress(), "Anchor included.", a.text());
+      const remaining = marker();
+      assert.equal(remaining?.botId, "other-stamp");
+      assert.equal(remaining?.fingerprint, "ab".repeat(32));
+      assert.equal(remaining?.tx, null);
+      assert.equal(both?.otherMarkers?.[0]?.botId, "shared-stamp");
+      secondHold.resolve();
+      await second;
+      assert.equal(b.progress(), "Anchor included.", b.text());
+      assert.equal(f.submits, 2);
+      const shared = (stamp) => JSON.parse(f.localStorage.getItem(
+        "thyreos-abv-anchor-send:" + a.el("wallet-address").textContent.trim().toLowerCase().replace(/^0x/, "") +
+        ":" + stamp + ":" + "ab".repeat(32),
+      ) || "null");
+      assert.equal(shared("shared-stamp")?.tx, firstTx);
+      assert.equal(shared("other-stamp")?.tx, secondTx);
+      f.answer = false;
+      await a.click();
+      await b.click();
+      assert.equal(f.submits, 2);
+      assert.equal(f.prompts.length, 2);
+    } finally {
+      firstHold.resolve();
+      secondHold.resolve();
+      f.holdReply = null;
+      await Promise.allSettled([first, second].filter(Boolean));
+    }
+  });
+});
+
+describe("two tabs cleaning up reward reservations", { timeout: 30000 }, () => {
+  it("cleanup keeps a reservation that another tab anchored while the check waited", async () => {
+    const f = await fixture(true);
+    const key = "thyreos-abv-rewards-reservations";
+    const saved = () => Object.values(JSON.parse(f.localStorage.getItem(key) || "{}"));
+    let mode = "";
+    let held = false;
+    const hold = deferred();
+    let first = null;
+    try {
+      f.intercept = async (href, init) => {
+        const method = String(init.method || "GET").toUpperCase();
+        if (mode === "reserve fails" && method === "POST" && href === "/api/rewards/actions") {
+          return response({ error: "unavailable" }, 503);
+        }
+        if (method === "POST" && href.endsWith("/submission")) {
+          return response({ error: "unavailable" }, 503);
+        }
+        if (mode === "hold cleanup" && method === "GET" && href === "/api/rewards/actions/act_000001" && !held) {
+          held = true;
+          await hold.promise;
+          return response({ actionId: "act_000001", status: "expired", rewards: [] });
+        }
+        return null;
+      };
+      const a = await f.tab();
+      await f.save(a);
+      const b = await f.tab("unlock");
+      mode = "reserve fails";
+      await b.click();
+      assert.equal(saved().length, 1, b.text());
+      mode = "hold cleanup";
+      a.el("bot-id").value = "other-stamp";
+      f.answer = false;
+      first = a.click();
+      await waitFor(() => held);
+      await b.click();
+      assert.equal(f.submits, 1, b.text());
+      const before = saved().find((r) => r.anchorTx);
+      assert.ok(before, JSON.stringify(saved()) + b.text());
+
+      // Stop the first tab before it sends anything unrelated.
+      mode = "reserve fails";
+      hold.resolve();
+      await first;
+      assert.deepEqual(saved().find((r) => r.key === before.key), before);
+    } finally {
+      hold.resolve();
+      if (first) await Promise.allSettled([first]);
+    }
+  });
+});

@@ -263,6 +263,39 @@ jobs:
         working-directory: services/thyreos-rewards
         run: npm test
 
+  thyreos-app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            apps/thyreos-app/package-lock.json
+            services/thyreos-rewards/package-lock.json
+            bot_registration/package-lock.json
+      - name: Install bot registration deps (imported by thyreos-rewards)
+        working-directory: bot_registration
+        run: npm ci
+      - name: Install Thyreos rewards deps (used by test:service)
+        working-directory: services/thyreos-rewards
+        run: npm ci
+      - name: Install Thyreos app deps
+        working-directory: apps/thyreos-app
+        run: npm ci
+      - name: Thyreos app tests (offline, simulated chain, no network, no deploy)
+        working-directory: apps/thyreos-app
+        run: npm test
+      - name: Thyreos app tests against services/thyreos-rewards (offline, no deploy)
+        working-directory: apps/thyreos-app
+        env:
+          THYREOS_REWARDS_SERVICE_DIR: ${{ github.workspace }}/services/thyreos-rewards
+        run: npm run test:service
+
   bot-registration:
     runs-on: ubuntu-latest
     timeout-minutes: 10
