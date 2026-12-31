@@ -247,7 +247,7 @@ export function createAnchorGuard({
       let storageApproved = false;
       if (!lock.crossTab) {
         const text = fill(
-          "This browser can't coordinate with other tabs, so it can't be sure another tab isn't sending this {item}. Check your other tabs. {Anchor} it anyway? Cancel sends nothing.",
+          "This browser can't coordinate with other tabs, so it can't be sure another tab isn't sending this {item}. Check your other tabs. {Anchor} it anyway? This sends a new transaction. Cancel sends nothing.",
           nouns,
         );
         if (confirm(text) !== true) {

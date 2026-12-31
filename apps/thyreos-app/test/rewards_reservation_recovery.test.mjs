@@ -1454,6 +1454,7 @@ describe("storage full across reload and expiry boundary", () => {
     }
     const marker = localStorage.getItem("thyreos-abv-anchor-marker");
     assert.ok(marker && JSON.parse(marker).tx, "marker with tx survives: " + marker);
+    assert.equal(JSON.parse(marker).unsaved, true, "marker records the failed save");
     const reloaded = await loadBrowserApp({ rewardsEnabled: true, sessionStorage, chain, localStorage });
     try {
       const d = reloaded.document;

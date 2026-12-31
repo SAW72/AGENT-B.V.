@@ -91,6 +91,10 @@ async function fixture(rewardsEnabled) {
       return response({ confirmed: f.submits, pending: f.submits });
     }
     const tx = href.match(/^\/api\/thyreos\/tx\/([0-9a-f]+)$/i);
+    if (tx && f.blockTxReads) {
+      f.blockedTxReads = (f.blockedTxReads || 0) + 1;
+      return response({ error: "unavailable" }, 503);
+    }
     if (tx && f.holdInclusion) await f.holdInclusion.promise;
     return originalFetch(url, init);
   };
@@ -552,4 +556,154 @@ describe("reward state for a repeated anchor", { timeout: 30000 }, () => {
       }
     });
   }
+});
+
+describe("repeat anchor questions match the earlier transaction", { timeout: 30000 }, () => {
+  const unknownQuestion =
+    "This stamp may already have been sent, and we couldn't confirm its state on the Thyreos testnet. Check your earlier transactions before you continue. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+
+  it("second tab asks the pending question while the first tab's transaction is pending", async () => {
+    const f = await fixture(false);
+    const a = await f.tab();
+    await f.save(a);
+    const b = await f.tab("unlock");
+    assert.equal(a.el("wallet-address").textContent, b.el("wallet-address").textContent);
+    assert.equal(a.localStorage, b.localStorage);
+
+    const set = f.chain.txs.set.bind(f.chain.txs);
+    f.chain.txs.set = (tx, record) => {
+      if (f.submits === 1) record.included = false;
+      return set(tx, record);
+    };
+    const first = a.click();
+    try {
+      await waitFor(() => {
+        const marker = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker") || "null");
+        const pending = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-pending") || "[]");
+        return marker?.tx && pending[0]?.status === "sent" && a.progress() === "Waiting for the transaction to land in a block...";
+      });
+      const tx = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker")).tx;
+      assert.deepEqual(f.prompts, []);
+      assert.equal(readHistory(b.sessionStorage).length, 0);
+      const expected = "Transaction " + tx + " for this stamp is still pending. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+
+      f.answer = false;
+      await b.click();
+      assert.deepEqual(f.prompts, [expected]);
+      assert.equal(f.submits - 1, 0);
+
+      f.prompts.length = 0;
+      f.answer = true;
+      await b.click();
+      assert.deepEqual(f.prompts, [expected]);
+      assert.equal(f.submits - 1, 1);
+    } finally {
+      for (const record of f.chain.txs.values()) record.included = true;
+      f.chain.txs.set = set;
+      await first;
+    }
+  });
+
+  it("retry after a drop with an unknown result asks whether to send again", async () => {
+    const f = await fixture(false);
+    f.useRelay("after_unknown");
+    const a = await f.tab();
+    await a.click();
+    assert.equal(f.submits, 1);
+    assert.deepEqual(f.prompts, []);
+    assert.match(a.el("error").textContent, /couldn't confirm whether the transaction was sent/);
+    f.drop = "none";
+
+    f.answer = false;
+    await a.click();
+    assert.deepEqual(f.prompts, [unknownQuestion]);
+    assert.equal(f.submits - 1, 0);
+
+    f.prompts.length = 0;
+    f.answer = true;
+    await a.click();
+    assert.deepEqual(f.prompts, [unknownQuestion]);
+    assert.equal(f.submits - 1, 1);
+  });
+
+  it("retry after a dropped reply and blocked transaction read reports the included earlier transaction", async () => {
+    const f = await fixture(false);
+    f.useRelay("after_included");
+    const a = await f.tab();
+    await f.save(a);
+    f.blockTxReads = true;
+    await a.click();
+    assert.equal(f.submits, 1);
+    assert.ok(f.blockedTxReads > 0);
+    assert.deepEqual(f.prompts, []);
+    assert.equal(a.el("error").textContent, "The connection to the Thyreos testnet dropped. We couldn't confirm whether the transaction was sent. Check your earlier transactions before you try again.");
+    const tx = [...f.chain.txs.keys()][0];
+    assert.equal(f.chain.txs.get(tx).included, true);
+    const expected = "This stamp was already anchored as transaction " + tx + ". Anchor it again? This sends a new transaction. Cancel sends nothing.";
+
+    f.drop = "none";
+    f.blockTxReads = false;
+    f.answer = false;
+    await a.click();
+    assert.deepEqual(f.prompts, [expected]);
+    assert.equal(f.submits - 1, 0);
+    assert.doesNotMatch(a.text(), /storage is full|couldn't be saved/);
+
+    f.prompts.length = 0;
+    f.answer = true;
+    await a.click();
+    assert.deepEqual(f.prompts, [expected]);
+    assert.equal(f.submits - 1, 1);
+  });
+
+  it("a save that really failed in this tab still asks the storage-full question", async () => {
+    const f = await fixture(false);
+    const a = await f.tab();
+    const original = a.sessionStorage.setItem;
+    a.sessionStorage.setItem = (key, value) => {
+      if (key === "thyreos-abv-stamp-history") throw new Error("QuotaExceededError");
+      return original(key, value);
+    };
+    await a.click();
+    assert.equal(f.submits, 1);
+    const tx = [...f.chain.txs.keys()][0];
+    f.answer = false;
+    await a.click();
+    assert.deepEqual(f.prompts, [
+      "This stamp was already anchored as transaction " + tx + ", but it couldn't be saved in this browser. Anchor it again? This sends a new transaction. Cancel sends nothing.",
+    ]);
+    assert.equal(f.submits - 1, 0);
+    f.answer = true;
+    await a.click();
+    assert.equal(f.submits - 1, 1);
+  });
+});
+
+describe("anchoring without Web Locks", { timeout: 30000 }, () => {
+  it("without navigator.locks the page asks first and Cancel sends nothing", async () => {
+    const f = await fixture(false);
+    const removed = [];
+    try {
+      for (let owner = globalThis.navigator; owner; owner = Object.getPrototypeOf(owner)) {
+        const descriptor = Object.getOwnPropertyDescriptor(owner, "locks");
+        if (descriptor) {
+          assert.equal(delete owner.locks, true);
+          removed.push({ owner, descriptor });
+        }
+      }
+      assert.equal(globalThis.navigator.locks, undefined);
+      const a = await f.tab();
+      f.answer = false;
+      await a.click();
+      assert.deepEqual(f.prompts, [
+        "This browser can't coordinate with other tabs, so it can't be sure another tab isn't sending this stamp. Check your other tabs. Anchor it anyway? This sends a new transaction. Cancel sends nothing.",
+      ]);
+      assert.equal(f.submits, 0);
+      assert.equal(countChainSubmissions(f.chain), 0);
+    } finally {
+      for (const { owner, descriptor } of removed.reverse()) {
+        Object.defineProperty(owner, "locks", descriptor);
+      }
+    }
+  });
 });

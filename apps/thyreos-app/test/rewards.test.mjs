@@ -654,3 +654,69 @@ function hexToBytes(hex) {
   }
   return out;
 }
+
+describe("rewards relay requires the browser's Idempotency-Key", () => {
+  const routes = [
+    ["/api/rewards/challenges", "/v1/challenges", { purpose: "session" }],
+    ["/api/rewards/challenges/ch_000001/complete", "/v1/challenges/ch_000001/complete", { proofs: [] }],
+    ["/api/rewards/actions", "/v1/actions", { sender: "aa".repeat(32), projectId: "project", details: {} }],
+    ["/api/rewards/actions/act_000001/submission", "/v1/actions/act_000001/submission", { tx: "ab".repeat(32) }],
+    ["/api/rewards/actions/act_000001/evidence", "/v1/actions/act_000001/evidence", {}],
+  ];
+  const env = {
+    REWARDS_ENABLED: "true",
+    REWARDS_API_BASE: "https://rewards.agentbv.test",
+    REWARDS_APP_SECRET: SECRET,
+  };
+
+  for (const [path, upstream, body] of routes) {
+    it("POST " + path + " forwards the browser's Idempotency-Key", async () => {
+      const calls = [];
+      const key = "browser-idempotency-key-0001";
+      const res = await handleRewardsRequest(request(path, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "X-Builder-Session": "sess_test",
+          "Idempotency-Key": key,
+        },
+        body: JSON.stringify(body),
+      }), env, async (url, init) => {
+        calls.push({ url: String(url), init });
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+      });
+      assert.equal(res.status, 200);
+      assert.equal(calls.length, 1);
+      assert.equal(new URL(calls[0].url).pathname, upstream);
+      assert.equal(calls[0].init.method, "POST");
+      assert.equal(new Headers(calls[0].init.headers).get("Idempotency-Key"), key);
+    });
+
+    it("POST " + path + " without an Idempotency-Key returns 400 and forwards nothing", async () => {
+      for (const missing of [undefined, "", "   "]) {
+        let calls = 0;
+        const headers = {
+          "content-type": "application/json",
+          "X-Builder-Session": "sess_test",
+        };
+        if (missing !== undefined) headers["Idempotency-Key"] = missing;
+        const res = await handleRewardsRequest(request(path, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+        }), env, async () => {
+          calls += 1;
+          return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+        });
+        assert.equal(res.status, 400);
+        assert.match(res.headers.get("content-type") || "", /application\/json/);
+        assert.deepEqual(await res.json(), {
+          ok: false,
+          code: "idempotency_key_required",
+          error: "Idempotency-Key is required.",
+        });
+        assert.equal(calls, 0);
+      }
+    });
+  }
+});

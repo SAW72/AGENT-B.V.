@@ -63,10 +63,6 @@ function randomNonceHex() {
   return bytesToHex(bytes);
 }
 
-function randomIdempotencyKey() {
-  return `abv-${randomNonceHex()}`;
-}
-
 async function readRequestBody(request) {
   if (!request.body) return "";
   const reader = request.body.getReader();
@@ -355,7 +351,12 @@ async function proxyRewards({
 
 function incomingIdempotencyKey(request) {
   const key = String(request.headers.get("Idempotency-Key") || "").trim();
-  if (!key) return randomIdempotencyKey();
+  if (!key) {
+    const err = new Error("Idempotency-Key is required.");
+    err.status = 400;
+    err.code = "idempotency_key_required";
+    throw err;
+  }
   if (!IDEMPOTENCY_RE.test(key)) {
     const err = new Error("Idempotency-Key is invalid.");
     err.status = 400;
@@ -574,6 +575,9 @@ export async function handleRewardsRequest(
 
     return jsonResponse(404, { ok: false, error: "Not found." });
   } catch (err) {
+    if (err.code === "idempotency_key_required") {
+      return jsonResponse(400, { ok: false, code: err.code, error: err.message });
+    }
     return jsonResponse(err.status || 500, { ok: false, error: err.message || "Rewards relay error." });
   }
 }

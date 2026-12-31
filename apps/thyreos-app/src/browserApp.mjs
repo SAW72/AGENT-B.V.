@@ -947,7 +947,7 @@ function markAnchorUnsaved(tx, botId, fingerprint) {
   unsavedAnchors.push({ tx, botId, fingerprint });
   const marker = readAnchorMarker();
   if (marker && marker.botId === botId && marker.fingerprint === fingerprint) {
-    writeAnchorMarker({ ...marker, tx });
+    writeAnchorMarker({ ...marker, tx, unsaved: true });
   }
 }
 
@@ -1696,10 +1696,13 @@ async function onAnchor() {
     };
     const marker = readAnchorMarker();
     const markerHere = marker && marker.botId === els.botId.value && marker.fingerprint === originalFingerprint;
+    // Only a save that really failed in this tab is a storage-full case.
+    // Every tab writes the marker, and history belongs to each tab, so a marker
+    // without a history entry here does not mean that saving failed.
     const unsaved =
       unsavedAnchors.find(
         (item) => item.botId === els.botId.value && item.fingerprint === originalFingerprint,
-      ) || (markerHere && marker.tx && !historyEntryForTx(marker.tx) ? { tx: marker.tx } : null);
+      ) || (markerHere && marker.unsaved === true && marker.tx && !historyEntryForTx(marker.tx) ? { tx: marker.tx } : null);
     const maybeUnsaved = markerHere && !marker.tx && !unsaved;
     // A current shared record is checked under the cross-tab lock. The old
     // marker only needs its own question when no such record exists.
@@ -2040,6 +2043,15 @@ async function onAnchor() {
         const payloadSender = String(entry?.preimage?.attestor || entry?.preimage?.attestorHex || "").toLowerCase().replace(/^0x/, "");
         if (!payloadSender || payloadSender === sendWallet.toLowerCase()) {
           legacy = { status: "sent", tx: legacyTx, commitment: String(entry?.commitment || commitmentHex) };
+        }
+      }
+      if (!legacy) {
+        const currentMarker = readAnchorMarker();
+        if (
+          currentMarker?.tx && currentMarker.botId === els.botId.value &&
+          currentMarker.fingerprint === originalFingerprint && !historyEntryForTx(currentMarker.tx)
+        ) {
+          legacy = { status: "sent", tx: String(currentMarker.tx), commitment: String(commitmentHex) };
         }
       }
       sendLease = await anchorGuard.begin({

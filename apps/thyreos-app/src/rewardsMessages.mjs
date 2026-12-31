@@ -61,7 +61,7 @@ export const REWARD_MESSAGE_TEXT = Object.freeze({
   ACTION_STATE: "Action state: {status}",
   REWARD_LINE: "{rule}: {status} ({amount})",
   STORAGE_MAYBE_ANCHORED_WARNING:
-    "Browser storage is full, so this browser cannot tell whether this {item} was already {anchored}. Check your earlier transactions before you continue. {Anchor} it anyway?",
+    "Browser storage is full, so this browser cannot tell whether this {item} was already {anchored}. Check your earlier transactions before you continue. {Anchor} it anyway? This sends a new transaction. Cancel sends nothing.",
   STATE_UNCONFIRMED_ANCHORED:
     "{Item} {anchored}. We couldn't confirm the reward. {Anchor} this same {item} again in a minute to check it.",
   ALREADY_ANCHORED_RETRY_WARNING:

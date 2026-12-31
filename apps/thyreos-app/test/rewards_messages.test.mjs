@@ -37,6 +37,7 @@ describe("shared rewards message table", () => {
   });
   it("uses the exact required texts and has no em dash", () => {
     assert.equal(messageFor("REWARD_LOST_EXPIRED"), "This reward was lost because its reservation expired. Wait about 10 minutes, then anchor again to earn a reward. It can sometimes take longer.");
+    assert.equal(messageFor("STORAGE_MAYBE_ANCHORED_WARNING"), "Browser storage is full, so this browser cannot tell whether this stamp was already anchored. Check your earlier transactions before you continue. Anchor it anyway? This sends a new transaction. Cancel sends nothing.");
     assert.equal(messageFor("REPORT_UNCONFIRMED_SESSION_EXPIRED"), "We couldn't confirm the reward because your session expired. Sign in again, then anchor this same stamp to check it.");
     for (const text of Object.values(REWARD_MESSAGE_TEXT)) assert.doesNotMatch(text, /\u2014/);
     assert.equal(messageFor("STORAGE_FULL", undefined, { tx }), `The stamp was anchored, but it couldn't be saved in this browser because browser storage is full. Keep this transaction hash: ${tx}`);
