@@ -4,10 +4,12 @@ import {
   classifyTx,
   checkTxRecovery,
   isStrictNonce,
+  CONFIRMATION_DEPTH,
 } from "../shared/thyreos-client/txRecovery.mjs";
 
-const TX = "86d1215b5b7fedb4b87ff7334d10d8f1624488d9405c6e6ab7ffd52948b03d64";
-const WALLET = "6269a60c8baea3db533a7e76d337041c971c57f63ec692e9211eb557499d725b";
+const TX = "ab".repeat(32);
+const WALLET = "cd".repeat(32);
+const CONSUMER = "ef".repeat(32);
 
 // Exact live-node shape for an unknown or never-landing transaction.
 function livePending(tx = TX, height = 3634597) {
@@ -20,12 +22,12 @@ function livePending(tx = TX, height = 3634597) {
   };
 }
 
-function liveIncluded(tx = TX, height = 3634597) {
+function liveIncluded(tx = TX, height = 3634597, confirmations = 1) {
   return {
-    confirmations: 1,
+    confirmations,
     height,
     included: true,
-    label: "probabilistic pending",
+    label: confirmations >= CONFIRMATION_DEPTH ? "NODE-CLAIMED FINAL" : "probabilistic pending",
     tx,
     sender: WALLET,
   };
@@ -51,12 +53,32 @@ describe("txRecovery classifyTx", () => {
     }), "confirmed");
   });
 
-  it("returns never_lands when the live pending shape has a passed confirmed nonce", () => {
+  it("does not return never_lands from the live pending shape alone", () => {
     assert.equal(classifyTx({
       txRead: { ok: true, body: livePending() },
       nonceRead: nonceOk(1, 1),
       savedNonce: 0,
       waitedEnough: false,
+    }), "settling");
+  });
+
+  it("returns settling while the consuming transaction has fewer than 2 confirmations", () => {
+    assert.equal(classifyTx({
+      txRead: { ok: true, body: livePending() },
+      nonceRead: nonceOk(1, 1),
+      savedNonce: 0,
+      waitedEnough: true,
+      consumerRead: { ok: true, body: liveIncluded(CONSUMER, 3634597, 1) },
+    }), "settling");
+  });
+
+  it("returns never_lands only after the consuming transaction has 2 confirmations", () => {
+    assert.equal(classifyTx({
+      txRead: { ok: true, body: livePending() },
+      nonceRead: nonceOk(1, 1),
+      savedNonce: 0,
+      waitedEnough: false,
+      consumerRead: { ok: true, body: liveIncluded(CONSUMER, 3634596, 2) },
     }), "never_lands");
   });
 
@@ -78,7 +100,7 @@ describe("txRecovery classifyTx", () => {
     }), "unknown");
   });
 
-  it("treats HTTP 404 the same as HTTP 200 included false", () => {
+  it("treats HTTP 404 as a defensive not-found-now branch", () => {
     const nonceRead = nonceOk(0, 0);
     const from404 = classifyTx({
       txRead: { ok: false, status: 404 },
@@ -102,12 +124,13 @@ describe("txRecovery classifyTx", () => {
       nonceRead: passed,
       savedNonce: 0,
       waitedEnough: true,
-    }), "never_lands");
+    }), "settling");
     assert.equal(classifyTx({
       txRead: { ok: true, body: livePending() },
       nonceRead: passed,
       savedNonce: 0,
       waitedEnough: true,
+      consumerRead: { ok: true, body: liveIncluded(CONSUMER, 3634596, 2) },
     }), "never_lands");
   });
 
@@ -181,7 +204,7 @@ describe("txRecovery checkTxRecovery", () => {
       reads,
       async getTransaction(tx) {
         reads.push(tx);
-        const next = txs[Math.min(reads.length - 1, txs.length - 1)];
+        const next = txs[tx] ?? txs[Math.min(reads.length - 1, txs.length - 1)];
         if (next instanceof Error) throw next;
         if (next && next.throwStatus) throw statusError(next.throwStatus);
         return next;
@@ -204,10 +227,29 @@ describe("txRecovery checkTxRecovery", () => {
       savedNonce: 0,
       waitedEnough: true,
     });
-    assert.equal(result.state, "never_lands");
+    assert.equal(result.state, "settling");
     assert.equal(client.reads.length, 2);
     assert.equal(result.transaction.included, false);
     assert.equal(result.transaction.label, "probabilistic pending");
+  });
+
+  it("returns never_lands after the consuming transaction has 2 confirmations", async () => {
+    const client = mockClient({
+      txs: {
+        [TX]: livePending(),
+        [CONSUMER]: liveIncluded(CONSUMER, 3634596, 2),
+      },
+      nonce: { confirmed: 1, pending: 1 },
+    });
+    const result = await checkTxRecovery(client, {
+      wallet: WALLET,
+      tx: TX,
+      savedNonce: 0,
+      waitedEnough: true,
+      consumerTx: CONSUMER,
+    });
+    assert.equal(result.state, "never_lands");
+    assert.equal(client.reads.includes(CONSUMER), true);
   });
 
   it("treats a second live read that is included as confirmed", async () => {

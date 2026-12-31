@@ -97,6 +97,7 @@ export {
 
 export {
   TX_RECOVERY_WAIT_MS,
+  CONFIRMATION_DEPTH,
   classifyTx,
   checkTxRecovery,
   hasWaitedEnough,

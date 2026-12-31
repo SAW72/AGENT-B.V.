@@ -27,7 +27,7 @@ function ageSavedAnchors(f, confirmed = 0) {
   for (const key of walletKeys) {
     const record = JSON.parse(f.localStorage.getItem(key) || "null");
     if (!record) continue;
-    record.sentAt = Date.now() - 91000;
+    record.sentAt = Date.now() - 61000;
     record.updatedAt = record.sentAt;
     f.localStorage.setItem(key, JSON.stringify(record));
   }
@@ -239,7 +239,16 @@ async function fixture(rewardsEnabled) {
                   chain.txs.set(entry.tx, entry);
                   return end();
                 }
-                if (f.drop === "after_unknown") return end();
+                if (f.drop === "after_unknown") {
+                  chain.txs.set(entry.tx, {
+                    confirmations: 0,
+                    height: 7,
+                    included: false,
+                    label: "probabilistic pending",
+                    tx: entry.tx,
+                  });
+                  return end();
+                }
                 chain.txs.set(entry.tx, entry);
                 return reply("OK " + entry.tx);
               }
@@ -1659,8 +1668,51 @@ describe("recovering an earlier transaction from the live node response", { time
     return { f, a, c };
   }
 
+  function installConsumer(f, c, confirmations = 2) {
+    const consumer = "ef".repeat(32);
+    const commitment = "11".repeat(32);
+    const le = Buffer.alloc(24);
+    le.writeBigUInt64LE(0n, 16);
+    f.chain.txs.set(consumer, {
+      tx: consumer,
+      included: true,
+      confirmations,
+      payload: PINNED_CHAIN_ID + c.wallet + commitment + le.toString("hex"),
+      sender: c.wallet,
+      blockHeight: 7,
+      height: 7,
+      commitment,
+    });
+    f.localStorage.setItem(
+      "thyreos-abv-anchor-send:" + c.wallet + ":consumer-stamp:" + commitment,
+      JSON.stringify({
+        status: "sent",
+        wallet: c.wallet,
+        tx: consumer,
+        nonce: 0,
+        commitment,
+      }),
+    );
+    c.consumer = consumer;
+    return consumer;
+  }
+
+  it("settling: a passed nonce without a depth-2 consumer sends nothing", async () => {
+    const { f, a, c } = await stuck(false, { confirmed: 1 });
+    f.answer = true;
+    await a.click();
+    assert.deepEqual(f.prompts, []);
+    assert.equal(f.submits, 1);
+    assert.equal(
+      a.el("status").textContent,
+      "Transaction " + c.old + " is not found on the Thyreos testnet right now. This wallet's transaction number is spent on the current tip and still settling. This attempt sent nothing. Try again after the chain settles.",
+      a.text(),
+    );
+  });
+
   it("never_lands: live response and a passed nonce offer a new send only after asking", async () => {
     const { f, a, c } = await stuck(false, { confirmed: 1 });
+    installConsumer(f, c, 2);
     const before = c.saved();
     f.answer = false;
     c.reads = 0;
@@ -1679,6 +1731,7 @@ describe("recovering an earlier transaction from the live node response", { time
 
   it("never_lands: a transaction included on the second read is treated as confirmed", async () => {
     const { f, a, c } = await stuck(false, { confirmed: 1 });
+    installConsumer(f, c, 2);
     c.reads = 0;
     c.landedOnRead = 2;
     f.answer = false;
@@ -1689,7 +1742,7 @@ describe("recovering an earlier transaction from the live node response", { time
     assert.equal(f.submits, 1);
   });
 
-  it("unknown after 90 seconds: live response offers a new send with the warning that both could land", async () => {
+  it("unknown after 60 seconds: live response offers a new send with the warning that both could land", async () => {
     const { f, a, c } = await stuck(true, { confirmed: 0 });
     ageSavedAnchors(f, 0);
     f.answer = false;
@@ -1711,6 +1764,7 @@ describe("recovering an earlier transaction from the live node response", { time
 
   it("rewards on, rewarded stamp recovers from a transaction that never lands and updates saved records", async () => {
     const { f, a, c } = await stuck(true, { confirmed: 1, reportFails: true });
+    installConsumer(f, c, 2);
     const key = "shared-stamp:" + "ab".repeat(32);
     const reservations = () => JSON.parse(f.localStorage.getItem("thyreos-abv-rewards-reservations") || "{}");
     assert.ok(Object.values(reservations()).some((r) => r.anchorTx === c.old), c.saved());
@@ -1754,6 +1808,7 @@ describe("recovering an earlier transaction from the live node response", { time
   for (const enabled of [false, true]) {
     it("read failure means no resend, including malformed nonces and a failure after confirmation (rewards " + (enabled ? "on" : "off") + ")", async () => {
       const { f, a, c } = await stuck(enabled, { confirmed: 1 });
+      installConsumer(f, c, 2);
       // A rewards-on retry may save a new unused reservation before the chain
       // read. Recovery must still leave the earlier stamp records unchanged.
       const recoveryRecords = () => JSON.stringify(

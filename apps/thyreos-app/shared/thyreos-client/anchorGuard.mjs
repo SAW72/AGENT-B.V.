@@ -1,5 +1,5 @@
 import { THYREOS_NETWORK } from "./network.mjs";
-import { checkTxRecovery, checkNonceForRecovery } from "./txRecovery.mjs";
+import { checkTxRecovery, checkNonceForRecovery, isStrictNonce } from "./txRecovery.mjs";
 /**
  * Cross-tab protection for sending the same anchor once.
  * Reusable by Thyreos browser apps.
@@ -57,7 +57,12 @@ export async function checkAnchorOnChain(client, { wallet, tx, commitment }) {
     const payload = norm(found.payload);
     const sender = payload.length === 240 ? payload.slice(64, 128) : norm(found.sender);
     const foundCommitment = payload.length === 240 ? payload.slice(128, 192) : norm(found.commitment);
-    if (sender !== norm(wallet) || foundCommitment !== norm(commitment)) {
+    const matches = sender === norm(wallet) && foundCommitment === norm(commitment);
+    // Live unknown hashes are HTTP 200 with included false and no sender.
+    // That reply means not found now. A matching pending record can still
+    // carry included false with its sender and commitment.
+    if (found.included === false && !matches) return { state: "not_found", tx: hash, transaction: found };
+    if (!matches) {
       return { state: "unknown", tx: hash };
     }
     if (found.included === true) return { state: "included", tx: hash, transaction: found };
@@ -184,6 +189,45 @@ export function createAnchorGuard({
     else getStorage().removeItem(pendingKey);
   }
 
+  function findConsumerTx(wallet, savedNonce, originalTx) {
+    if (!isStrictNonce(savedNonce)) return "";
+    const owner = norm(wallet);
+    const original = norm(originalTx);
+    const consider = (record) => {
+      if (!record || typeof record !== "object") return "";
+      const hash = norm(record.tx || record.anchorTx);
+      if (!hex64.test(hash) || hash === original) return "";
+      const recordWallet = norm(record.wallet || record.sender || "");
+      if (recordWallet && recordWallet !== owner) return "";
+      const nonce = record.nonce ?? record.anchorNonce;
+      if (nonce !== savedNonce && Number(nonce) !== savedNonce) return "";
+      if (!Number.isSafeInteger(Number(nonce)) || Number(nonce) < 0) return "";
+      return hash;
+    };
+    try {
+      for (const entry of readPending()) {
+        const found = consider(entry);
+        if (found) return found;
+      }
+    } catch {
+      // Other saved records may still name the consuming transaction.
+    }
+    const storage = getStorage();
+    if (storage && typeof storage.key === "function" && Number.isInteger(storage.length)) {
+      for (let i = 0; i < storage.length; i += 1) {
+        const key = storage.key(i);
+        if (!key || !String(key).startsWith(namespace + "-anchor-send:")) continue;
+        try {
+          const found = consider(JSON.parse(storage.getItem(key) || "null"));
+          if (found) return found;
+        } catch {
+          // A damaged record cannot name the consuming transaction.
+        }
+      }
+    }
+    return "";
+  }
+
   function read(wallet, stamp) {
     try {
       const raw = getStorage().getItem(keyFor(wallet, stamp));
@@ -251,10 +295,21 @@ export function createAnchorGuard({
           commitment: previous.commitment,
           savedNonce: previous.nonce,
           sentAt: previous.sentAt ?? previous.updatedAt,
+          consumerTx: findConsumerTx(owner, previous.nonce, previous.tx),
         });
         if (recovery.state === "read_failed") {
           end();
           return { proceed: false, reason: "read_failed", previous, presence: { state: "unknown", tx: previous.tx }, release: end };
+        }
+        if (recovery.state === "settling") {
+          end();
+          return {
+            proceed: false,
+            reason: "settling",
+            previous,
+            presence: { state: "settling", tx: previous.tx, recovery: "settling", waitedEnough: recovery.waitedEnough, savedNonce: recovery.savedNonce },
+            release: end,
+          };
         }
         presence = {
           state: recovery.state === "confirmed" ? "included" : recovery.state === "never_lands" ? "never_lands" : "pending",
@@ -436,7 +491,7 @@ export function createAnchorGuard({
     }
   }
 
-  /** Classify a failed send by checking the chain. A 404 never proves it was not sent. */
+  /** Classify a failed send by checking the chain. A missing hash never proves it was not sent. */
   async function resolveDrop(err, { wallet, tx, commitment }) {
     const hash = norm(tx || err?.tx || "");
     if (hex64.test(hash)) {
@@ -536,5 +591,6 @@ export function createAnchorGuard({
     },
     read,
     keyFor,
+    findConsumerTx,
   };
 }

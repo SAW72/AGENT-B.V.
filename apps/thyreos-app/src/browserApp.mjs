@@ -1947,6 +1947,7 @@ function recoveryStop(state, tx = "") {
     read_failed: "RECOVERY_READ_FAILED",
     confirmed: "ALREADY_ANCHORED_NOT_REPEATED",
     never_lands: "RECOVERY_NEVER_LANDS_STOPPED",
+    settling: "RECOVERY_SETTLING",
     changed: "RECOVERY_CHANGED",
   }[state] || "RECOVERY_CHANGED";
   return stopForRecovery(messageFor(key, AGENT_BV_NOUNS, { tx }), state);
@@ -1976,12 +1977,18 @@ function savedAnchorDetails(wallet, botId, fingerprint, tx) {
   if (shared.ok && shared.record && recoveryNorm(shared.record.tx) === hash) {
     use(wallet, shared.record);
     // An old shared record without a nonce stays an old record.
+    if (isStrictNonce(details.savedNonce)) {
+      details.consumerTx = anchorGuard.findConsumerTx(details.wallet, details.savedNonce, details.tx);
+    }
     return details;
   }
   try {
     for (const entry of anchorGuard.pending()) {
       if (recoveryNorm(entry.tx) === hash) {
         use(entry.wallet || wallet, entry);
+        if (isStrictNonce(details.savedNonce)) {
+          details.consumerTx = anchorGuard.findConsumerTx(details.wallet, details.savedNonce, details.tx);
+        }
         return details;
       }
     }
@@ -2015,7 +2022,19 @@ function savedAnchorDetails(wallet, botId, fingerprint, tx) {
     if (owner) details.wallet = owner;
     details.commitment = details.commitment || history.commitment || "";
   }
+  if (isStrictNonce(details.savedNonce)) {
+    details.consumerTx = anchorGuard.findConsumerTx(details.wallet, details.savedNonce, details.tx);
+  }
   return details;
+}
+
+async function recoverTx(details) {
+  const consumerTx = details?.consumerTx || (
+    isStrictNonce(details?.savedNonce)
+      ? anchorGuard.findConsumerTx(details.wallet, details.savedNonce, details.tx)
+      : ""
+  );
+  return checkTxRecovery(client, { ...details, consumerTx });
 }
 
 function readStoredMap(key) {
@@ -2206,8 +2225,9 @@ async function onAnchor() {
     if ((maybeUnsaved && !deferToGuard) || unsaved) {
       const earlyTx = unsaved?.tx || (sharedRecord.ok && sharedRecord.record?.tx) || "";
       if (earlyTx) {
-        const early = await checkTxRecovery(client, savedAnchorDetails(sendWallet, els.botId.value, originalFingerprint, earlyTx));
+        const early = await recoverTx(savedAnchorDetails(sendWallet, els.botId.value, originalFingerprint, earlyTx));
         if (early.state === "read_failed") throw recoveryStop("read_failed");
+        if (early.state === "settling") throw recoveryStop("settling", earlyTx);
       }
     }
     if (
@@ -2222,8 +2242,9 @@ async function onAnchor() {
     }
     const earlyRecovery = await (async () => {
       if (!unsaved?.tx) return false;
-      const early = await checkTxRecovery(client, savedAnchorDetails(sendWallet, els.botId.value, originalFingerprint, unsaved.tx));
+      const early = await recoverTx(savedAnchorDetails(sendWallet, els.botId.value, originalFingerprint, unsaved.tx));
       if (early.state === "read_failed") throw recoveryStop("read_failed");
+      if (early.state === "settling") throw recoveryStop("settling", unsaved.tx);
       return early.state === "never_lands" || (early.state === "unknown" && (early.waitedEnough || early.savedNonce === null));
     })();
     if (unsaved && !earlyRecovery && await askAnchorQuestion(messageFor("STORAGE_FULL_RETRY_WARNING", AGENT_BV_NOUNS, { tx: unsaved.tx })) !== true) {
@@ -2491,8 +2512,9 @@ async function onAnchor() {
             // The classifier below reads again and reports any read failure.
           }
         }
-        const result = await checkTxRecovery(client, details);
+        const result = await recoverTx(details);
         if (result.state === "read_failed") throw recoveryStop("read_failed");
+        if (result.state === "settling") throw recoveryStop("settling", details.tx);
         checked.push({ details, result });
       }
 
@@ -2755,10 +2777,10 @@ async function onAnchor() {
         sendLease = null;
         throw saveFailedBeforeSend();
       }
-      if (!sendLease.proceed && (sendLease.reason === "read_failed" || sendLease.reason === "changed")) {
+      if (!sendLease.proceed && (sendLease.reason === "read_failed" || sendLease.reason === "changed" || sendLease.reason === "settling")) {
         const reason = sendLease.reason;
         sendLease = null;
-        throw recoveryStop(reason, recoveryDetails?.tx || "");
+        throw recoveryStop(reason, recoveryDetails?.tx || sendLease.presence?.tx || "");
       }
       if (sendLease.presence?.recovery) {
         approvedRecovery = approvalSnapshot({
@@ -2815,8 +2837,9 @@ async function onAnchor() {
             };
           } else if (recoveryDetails) earlier = recoveryDetails;
           if (earlier) {
-            const current = await checkTxRecovery(client, earlier);
+            const current = await recoverTx(earlier);
             if (current.state === "read_failed") throw recoveryStop("read_failed");
+            if (current.state === "settling") throw recoveryStop("settling", earlier.tx);
             const approvedNow = recovery ? recovery.approved : approvedRecovery;
             if (approvedNow && !recoveryApprovalCovers(approvedNow, current)) {
               throw recoveryStop(current.state === "confirmed" ? "confirmed" : "changed", earlier.tx);
@@ -2983,7 +3006,7 @@ async function onAnchor() {
       }
     }
     const included = await client.waitForInclusion(receipt.tx, {
-      timeoutMs: 90000,
+      timeoutMs: 60000,
       intervalMs: 1500,
     });
     const tx = included.transaction;

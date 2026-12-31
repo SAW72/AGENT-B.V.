@@ -1,9 +1,12 @@
 /**
  * Shared classification of an earlier transaction.
  * Read envelopes: { ok: true, body } or { ok: false, status }.
- * Raw response bodies are also accepted. A transaction 404 means not included.
+ * Raw response bodies are also accepted.
+ * The live node answers an unknown hash with HTTP 200 and included false.
+ * That reply means not found now. HTTP 404 is only a defensive branch.
  */
-export const TX_RECOVERY_WAIT_MS = 90000;
+export const TX_RECOVERY_WAIT_MS = 60000;
+export const CONFIRMATION_DEPTH = 2;
 
 const TX_HEX = /^[0-9a-f]{64}$/;
 const norm = (value) => String(value ?? "").trim().toLowerCase().replace(/^0x/, "");
@@ -34,30 +37,53 @@ function confirmedNonce(read) {
   return body.confirmed;
 }
 
+function txIncluded(txRead) {
+  const r = unwrap(txRead);
+  if (!r.ok) {
+    if (r.status !== 404) return { failed: true, included: false };
+    return { failed: false, included: false };
+  }
+  if (!isObject(r.body) || typeof r.body.included !== "boolean") return { failed: true, included: false };
+  if (r.body.error) return { failed: true, included: false };
+  return { failed: false, included: r.body.included, body: r.body };
+}
+
+function consumerConfirmations(consumerRead) {
+  if (consumerRead == null) return null;
+  const seen = txIncluded(consumerRead);
+  if (seen.failed) return "read_failed";
+  if (!seen.included) return null;
+  const confirmations = seen.body?.confirmations;
+  if (!isStrictNonce(confirmations)) return "read_failed";
+  return confirmations;
+}
+
 export function hasWaitedEnough(sentAt, now = Date.now()) {
   if (typeof sentAt !== "number" || !Number.isFinite(sentAt)) return true;
   return now - sentAt >= TX_RECOVERY_WAIT_MS;
 }
 
 /**
- * @returns {"confirmed"|"never_lands"|"unknown"|"read_failed"}
+ * @returns {"confirmed"|"never_lands"|"settling"|"unknown"|"read_failed"}
  */
-export function classifyTx({ txRead, nonceRead, savedNonce, waitedEnough } = {}) {
+export function classifyTx({ txRead, nonceRead, savedNonce, waitedEnough, consumerRead } = {}) {
   const confirmed = confirmedNonce(nonceRead);
   if (confirmed === null) return "read_failed";
-  const r = unwrap(txRead);
-  let included = false;
-  if (!r.ok) {
-    if (r.status !== 404) return "read_failed";
-  } else {
-    if (!isObject(r.body) || typeof r.body.included !== "boolean") return "read_failed";
-    if (r.body.error) return "read_failed";
-    included = r.body.included;
-  }
-  if (included) return "confirmed";
+  const seen = txIncluded(txRead);
+  if (seen.failed) return "read_failed";
+  if (seen.included) return "confirmed";
+  // included false, or a defensive 404, means not found now.
   if (!isStrictNonce(savedNonce)) return "unknown";
-  if (confirmed > savedNonce) return "never_lands";
-  // The four result values keep an unfinished wait as unknown. Callers use
+  if (confirmed > savedNonce) {
+    // A passed tip nonce is not enough. never_lands needs the consuming
+    // transaction at CONFIRMATION_DEPTH. Until then the nonce is spent on
+    // this tip and still settling.
+    const depth = consumerConfirmations(consumerRead);
+    if (depth === "read_failed") return "read_failed";
+    if (depth !== null && depth >= CONFIRMATION_DEPTH) return "never_lands";
+    return "settling";
+  }
+  // The result values keep an unfinished wait as unknown. Callers use
   // waitedEnough to decide whether to offer the warned replacement.
   return "unknown";
 }
@@ -104,10 +130,11 @@ export async function checkNonceForRecovery(client, wallet) {
 /**
  * Reads the chain and classifies one earlier transaction.
  * When the confirmed nonce has passed the saved nonce, the final result uses a
- * second transaction read.
+ * second transaction read. never_lands also reads the consuming transaction.
  */
 export async function checkTxRecovery(client, {
-  wallet, tx, commitment = "", savedNonce = null, sentAt = undefined, waitedEnough = undefined, now = Date.now(),
+  wallet, tx, commitment = "", savedNonce = null, sentAt = undefined, waitedEnough = undefined,
+  now = Date.now(), consumerTx = "",
 } = {}) {
   const hash = norm(tx);
   const waited = typeof waitedEnough === "boolean" ? waitedEnough : hasWaitedEnough(sentAt, now);
@@ -129,12 +156,21 @@ export async function checkTxRecovery(client, {
       txRead = checkIdentity(await readTx(client, hash), { wallet, tx: hash, commitment });
     }
   }
-  const state = classifyTx({ txRead, nonceRead, savedNonce, waitedEnough: waited });
+  let consumerRead;
+  const consumerHash = norm(consumerTx);
+  if (
+    confirmed !== null && isStrictNonce(savedNonce) && confirmed > savedNonce &&
+    TX_HEX.test(consumerHash) && consumerHash !== hash
+  ) {
+    consumerRead = checkIdentity(await readTx(client, consumerHash), { wallet, tx: consumerHash });
+  }
+  const state = classifyTx({ txRead, nonceRead, savedNonce, waitedEnough: waited, consumerRead });
   return {
     state,
     tx: hash,
     savedNonce: isStrictNonce(savedNonce) ? savedNonce : null,
     waitedEnough: waited,
     transaction: txRead.ok && isObject(txRead.body) ? txRead.body : null,
+    consumerTx: TX_HEX.test(consumerHash) ? consumerHash : null,
   };
 }

@@ -60,12 +60,12 @@ function serviceChain(PINNED_CHAIN_ID, PINNED_NETWORK_ID) {
     async getNonce(a) { const n = nonces.get(a) ?? 0; return { address: a, confirmed: n, pending: n, next: n }; },
     async getTransaction(tx) {
       const f = txs.get(tx);
-      if (!f) return { tx, reportedTx: tx, included: false, includedExplicit: true, finality: "pending", confirmations: 0 };
+      if (!f) return { tx, reportedTx: tx, confirmations: 0, height: 3200060, included: false, label: "probabilistic pending" };
       return { tx, reportedTx: tx, includedExplicit: true, blockHeight: 3200050, height: 3200060, ...f };
     },
     async getFinality(tx) {
       const f = txs.get(tx);
-      if (!f || !f.included) return { tx, reportedTx: tx, included: false, includedExplicit: true, confirmations: 0, height: 3200060, label: "pending" };
+      if (!f || !f.included) return { tx, reportedTx: tx, confirmations: 0, height: 3200060, included: false, label: "probabilistic pending" };
       return { tx, reportedTx: tx, included: true, includedExplicit: true, confirmations: 4, height: 3200060, label: "NODE-CLAIMED FINAL", failed: false };
     },
   };

@@ -78,6 +78,12 @@ function createMemoryStorage() {
     clear() {
       map.clear();
     },
+    key(index) {
+      return [...map.keys()][index] ?? null;
+    },
+    get length() {
+      return map.size;
+    },
   };
 }
 
@@ -435,7 +441,15 @@ function createChainMock({ rewardsEnabled = false } = {}) {
     const tx = href.match(/^\/api\/thyreos\/tx\/([0-9a-fA-F]+)$/);
     if (tx) {
       const record = txs.get(tx[1].toLowerCase());
-      if (!record) return jsonResponse({ error: "not found" }, 404);
+      if (!record) {
+        return jsonResponse({
+          confirmations: 0,
+          height: 7,
+          included: false,
+          label: "probabilistic pending",
+          tx: tx[1].toLowerCase(),
+        });
+      }
       return jsonResponse(record);
     }
     const finality = href.match(/^\/api\/thyreos\/finality\/([0-9a-fA-F]+)$/);

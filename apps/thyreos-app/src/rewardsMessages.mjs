@@ -43,6 +43,8 @@ export const REWARD_MESSAGE_TEXT = Object.freeze({
     "Transaction {tx} can never land on the " + THYREOS_NETWORK.name + ", because another transaction from this wallet used its transaction number. This {item} was not {anchored} by that transaction. {Anchor} it again? This sends a new transaction. Cancel sends nothing.",
   RECOVERY_NEVER_LANDS_STOPPED:
     "Transaction {tx} can never land on the " + THYREOS_NETWORK.name + ", because another transaction from this wallet used its transaction number. This {item} was not {anchored} again.",
+  RECOVERY_SETTLING:
+    "Transaction {tx} is not found on the " + THYREOS_NETWORK.name + " right now. This wallet's transaction number is spent on the current tip and still settling. This attempt sent nothing. Try again after the chain settles.",
   RECOVERY_UNKNOWN_WARNING:
     "We couldn't confirm whether transaction {tx} for this {item} landed on the " + THYREOS_NETWORK.name + ". It can still land. If you {anchor} it again, both transactions could land. {Anchor} it again? This sends a new transaction. Cancel sends nothing.",
   RECOVERY_READ_FAILED:

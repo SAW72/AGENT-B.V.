@@ -14,8 +14,8 @@ import {
   loadBrowserApp,
 } from "./browser_app_harness.mjs";
 
-const TX = "86d1215b5b7fedb4b87ff7334d10d8f1624488d9405c6e6ab7ffd52948b03d64";
-const WALLET = "6269a60c8baea3db533a7e76d337041c971c57f63ec692e9211eb557499d725b";
+const TX = "ab".repeat(32);
+const WALLET = "cd".repeat(32);
 const READ_FAILED = "This browser couldn't read a valid answer from the Thyreos testnet, so it can't tell whether this stamp was already anchored. This attempt sent nothing. Try again when the connection works.";
 
 function jsonResponse(body, status = 200) {
