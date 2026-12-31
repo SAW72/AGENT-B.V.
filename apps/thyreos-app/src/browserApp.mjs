@@ -2125,7 +2125,8 @@ async function onAnchor() {
         );
         const unreadableData =
           reservationStoreUncertain() || notesUnreadable() || notesHaveDamagedEntry() ||
-          sentStampsUnreadable() || markerUnreadable();
+          sentStampsUnreadable() || markerUnreadable() ||
+          stampRecordMaybeAnchored(els.botId.value, originalFingerprint) === true;
         // Only a save that really failed here is a storage-full case.
         const uncertainWarning = unreadableData
           ? "UNREADABLE_DATA_RETRY_WARNING"
