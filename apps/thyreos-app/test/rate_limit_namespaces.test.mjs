@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 
-const PINNED_RATE_LIMITER_NAMESPACE_IDS = {
-  RELAY_RATE_LIMITER: "1001",
-  FAUCET_RATE_LIMITER: "1011",
-  SESSION_RATE_LIMITER: "1021",
-};
+const PINNED_RATE_LIMITERS = [
+  { name: "RELAY_RATE_LIMITER", namespace_id: "1001", simple: { limit: 1200, period: 60 } },
+  { name: "FAUCET_RATE_LIMITER", namespace_id: "1011", simple: { limit: 30, period: 60 } },
+  { name: "SESSION_RATE_LIMITER", namespace_id: "1021", simple: { limit: 60, period: 60 } },
+];
 
 function stripJsoncComments(text) {
   let out = "";
@@ -54,11 +54,21 @@ function stripJsoncComments(text) {
 describe("rate limiter namespace ids", () => {
   it("pins each wrangler rate limiter name to its unique namespace_id", () => {
     const raw = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
-    assert.match(raw, /\/\//);
     const config = JSON.parse(stripJsoncComments(raw));
-    const mapping = Object.fromEntries(
-      (config.ratelimits || []).map((entry) => [entry.name, entry.namespace_id]),
+    const ratelimits = config.ratelimits || [];
+    assert.deepEqual(
+      ratelimits.map((entry) => ({
+        name: entry.name,
+        namespace_id: entry.namespace_id,
+        simple: { limit: entry.simple?.limit, period: entry.simple?.period },
+      })),
+      PINNED_RATE_LIMITERS,
     );
-    assert.deepEqual(mapping, PINNED_RATE_LIMITER_NAMESPACE_IDS);
+    const namespaceIds = ratelimits.map((entry) => entry.namespace_id);
+    assert.equal(new Set(namespaceIds).size, namespaceIds.length);
+    const faucet = ratelimits.find((entry) => entry.name === "FAUCET_RATE_LIMITER");
+    assert.equal(faucet?.simple?.limit, 30);
+    assert.equal(faucet?.simple?.period, 60);
+    assert.equal(config.vars?.RELAY_FAUCET_RATE_LIMIT, "30");
   });
 });

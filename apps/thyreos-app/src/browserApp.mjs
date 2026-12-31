@@ -702,6 +702,13 @@ async function onCreateWallet() {
   await showWallet(createThrowawayWallet(), "Wallet created in memory. Next: get free test tokens.");
 }
 
+function faucetRetryStatus(message, fallback) {
+  if (/already received a drip/i.test(String(message || ""))) {
+    return "This address already received a drip. One drip is allowed every 24 hours.";
+  }
+  return fallback;
+}
+
 async function onFaucet() {
   if (!state.wallet) return;
   setError("");
@@ -725,8 +732,9 @@ async function onFaucet() {
       setStatus("Faucet accepted the request. Wait a moment, then check the balance again.");
     }
   } catch (err) {
-    setError(friendlyError(err));
-    failStatus("The faucet request did not finish. Retry after reading the error.");
+    const message = friendlyError(err);
+    setError(message);
+    failStatus(faucetRetryStatus(message, "The faucet request did not finish. Retry after reading the error."));
   } finally {
     els.faucet.disabled = false;
   }
