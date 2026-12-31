@@ -1151,3 +1151,110 @@ describe("mobile layout, recovered pending rewards and unreadable saved data", {
   }
 
 });
+
+describe("two tabs writing the shared anchor marker", { timeout: 30000 }, () => {
+  it("a late reply does not put its transaction on another tab's marker", async () => {
+    const f = await fixture(false);
+    const a = await f.tab();
+    await f.save(a);
+    const b = await f.tab("unlock");
+    b.el("bot-id").value = "other-stamp";
+    const marker = () => JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker") || "null");
+    const firstHold = deferred();
+    const secondHold = deferred();
+    let first = null;
+    let second = null;
+    try {
+      f.holdReply = firstHold;
+      first = a.click();
+      await waitFor(() => f.submits === 1);
+      const firstTx = [...f.chain.txs.keys()][0];
+      f.holdReply = secondHold;
+      second = b.click();
+      await waitFor(() => f.submits === 2);
+      const both = marker();
+      const secondTx = [...f.chain.txs.keys()].find((tx) => tx !== firstTx);
+      firstHold.resolve();
+      await first;
+      assert.equal(a.progress(), "Anchor included.", a.text());
+      const remaining = marker();
+      assert.equal(remaining?.botId, "other-stamp");
+      assert.equal(remaining?.fingerprint, "ab".repeat(32));
+      assert.equal(remaining?.tx, null);
+      assert.equal(both?.otherMarkers?.[0]?.botId, "shared-stamp");
+      secondHold.resolve();
+      await second;
+      assert.equal(b.progress(), "Anchor included.", b.text());
+      assert.equal(f.submits, 2);
+      const shared = (stamp) => JSON.parse(f.localStorage.getItem(
+        "thyreos-abv-anchor-send:" + a.el("wallet-address").textContent.trim().toLowerCase().replace(/^0x/, "") +
+        ":" + stamp + ":" + "ab".repeat(32),
+      ) || "null");
+      assert.equal(shared("shared-stamp")?.tx, firstTx);
+      assert.equal(shared("other-stamp")?.tx, secondTx);
+      f.answer = false;
+      await a.click();
+      await b.click();
+      assert.equal(f.submits, 2);
+      assert.equal(f.prompts.length, 2);
+    } finally {
+      firstHold.resolve();
+      secondHold.resolve();
+      f.holdReply = null;
+      await Promise.allSettled([first, second].filter(Boolean));
+    }
+  });
+});
+
+describe("two tabs cleaning up reward reservations", { timeout: 30000 }, () => {
+  it("cleanup keeps a reservation that another tab anchored while the check waited", async () => {
+    const f = await fixture(true);
+    const key = "thyreos-abv-rewards-reservations";
+    const saved = () => Object.values(JSON.parse(f.localStorage.getItem(key) || "{}"));
+    let mode = "";
+    let held = false;
+    const hold = deferred();
+    let first = null;
+    try {
+      f.intercept = async (href, init) => {
+        const method = String(init.method || "GET").toUpperCase();
+        if (mode === "reserve fails" && method === "POST" && href === "/api/rewards/actions") {
+          return response({ error: "unavailable" }, 503);
+        }
+        if (method === "POST" && href.endsWith("/submission")) {
+          return response({ error: "unavailable" }, 503);
+        }
+        if (mode === "hold cleanup" && method === "GET" && href === "/api/rewards/actions/act_000001" && !held) {
+          held = true;
+          await hold.promise;
+          return response({ actionId: "act_000001", status: "expired", rewards: [] });
+        }
+        return null;
+      };
+      const a = await f.tab();
+      await f.save(a);
+      const b = await f.tab("unlock");
+      mode = "reserve fails";
+      await b.click();
+      assert.equal(saved().length, 1, b.text());
+      mode = "hold cleanup";
+      a.el("bot-id").value = "other-stamp";
+      f.answer = false;
+      first = a.click();
+      await waitFor(() => held);
+      await b.click();
+      assert.equal(f.submits, 1, b.text());
+      const before = saved().find((r) => r.anchorTx);
+      assert.ok(before, JSON.stringify(saved()) + b.text());
+
+      // Stop the first tab before it sends anything unrelated.
+      mode = "reserve fails";
+      hold.resolve();
+      await first;
+      assert.deepEqual(saved().find((r) => r.key === before.key), before);
+    } finally {
+      hold.resolve();
+      if (first) await Promise.allSettled([first]);
+    }
+  });
+});

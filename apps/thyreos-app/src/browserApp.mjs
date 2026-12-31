@@ -925,7 +925,7 @@ const unsavedAnchors = [];
 // Small marker written before each anchor. If the anchor lands but cannot be
 // saved, the marker survives a reload, so a retry of the same stamp still warns.
 const ANCHOR_MARKER_KEY = "thyreos-abv-anchor-marker";
-function readAnchorMarker() {
+function readStoredAnchorMarker() {
   try {
     const parsed = JSON.parse(localStorage.getItem(ANCHOR_MARKER_KEY) || "null");
     return parsed && typeof parsed === "object" ? parsed : null;
@@ -933,26 +933,71 @@ function readAnchorMarker() {
     return null;
   }
 }
+// The newest marker stays at the top level for compatibility. Other unfinished
+// markers, possibly from other tabs, are kept beside it in the same storage value.
+function anchorMarkerEntries() {
+  const stored = readStoredAnchorMarker();
+  if (!stored) return [];
+  if (Array.isArray(stored)) return [stored];
+  const { otherMarkers, ...top } = stored;
+  return [top, ...(Array.isArray(otherMarkers) ? otherMarkers : [])];
+}
+function matchesMarkerStamp(marker, botId, fingerprint) {
+  return Boolean(marker && marker.botId === botId && marker.fingerprint === fingerprint);
+}
+function readAnchorMarker(botId, fingerprint) {
+  const entries = anchorMarkerEntries();
+  if (arguments.length === 0) return entries[0] || null;
+  return entries.find((marker) => matchesMarkerStamp(marker, botId, fingerprint)) || null;
+}
+function storeAnchorMarkerEntries(entries) {
+  if (!entries.length) {
+    localStorage.removeItem(ANCHOR_MARKER_KEY);
+    return;
+  }
+  const [top, ...rest] = entries;
+  localStorage.setItem(ANCHOR_MARKER_KEY, JSON.stringify(rest.length ? { ...top, otherMarkers: rest } : top));
+}
 function writeAnchorMarker(marker) {
   try {
-    localStorage.setItem(ANCHOR_MARKER_KEY, JSON.stringify(marker));
+    const rest = anchorMarkerEntries().filter((entry) => !matchesMarkerStamp(entry, marker.botId, marker.fingerprint));
+    storeAnchorMarkerEntries([marker, ...rest]);
     return true;
   } catch {
     return false;
   }
 }
-function clearAnchorMarker() {
+function sameAnchorMarker(entry, marker) {
+  if (!entry || !marker) return false;
+  if (marker.attempt) return entry.attempt === marker.attempt;
+  return matchesMarkerStamp(entry, marker.botId, marker.fingerprint) && entry.tx === marker.tx;
+}
+function updateAnchorMarker(marker, patch) {
   try {
-    localStorage.removeItem(ANCHOR_MARKER_KEY);
+    const entries = anchorMarkerEntries();
+    const index = entries.findIndex((entry) => sameAnchorMarker(entry, marker));
+    if (index < 0) return false;
+    entries[index] = { ...entries[index], ...patch };
+    storeAnchorMarkerEntries(entries);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function clearAnchorMarker(marker) {
+  try {
+    const entries = anchorMarkerEntries();
+    const rest = entries.filter((entry) => !sameAnchorMarker(entry, marker));
+    if (rest.length !== entries.length) storeAnchorMarkerEntries(rest);
   } catch {
     // Ignore.
   }
 }
 function markAnchorUnsaved(tx, botId, fingerprint) {
   unsavedAnchors.push({ tx, botId, fingerprint });
-  const marker = readAnchorMarker();
-  if (marker && marker.botId === botId && marker.fingerprint === fingerprint) {
-    writeAnchorMarker({ ...marker, tx, unsaved: true });
+  const marker = readAnchorMarker(botId, fingerprint);
+  if (marker && (!marker.tx || marker.tx === tx)) {
+    updateAnchorMarker(marker, { tx, unsaved: true });
   }
 }
 
@@ -985,11 +1030,13 @@ function saveUnconfirmedAnchor(key, tx) {
   localStorage.setItem(UNCONFIRMED_ANCHORS_KEY, JSON.stringify(list));
 }
 
-function clearUnconfirmedAnchor(key) {
-  unconfirmedAnchors.delete(key);
+function clearUnconfirmedAnchor(key, previousTx) {
+  const matches = (tx) => !previousTx ||
+    String(tx || "").toLowerCase().replace(/^0x/, "") === String(previousTx).toLowerCase().replace(/^0x/, "");
+  if (matches(unconfirmedAnchors.get(key))) unconfirmedAnchors.delete(key);
   try {
     const list = readUnconfirmedAnchors();
-    const rest = list.filter((e) => e.key !== key);
+    const rest = list.filter((e) => !(e.key === key && matches(e.tx)));
     if (rest.length !== list.length) {
       if (rest.length) localStorage.setItem(UNCONFIRMED_ANCHORS_KEY, JSON.stringify(rest));
       else localStorage.removeItem(UNCONFIRMED_ANCHORS_KEY);
@@ -1143,6 +1190,7 @@ async function reserveWithSavedKey(body) {
   }
   activeReservation = {
     body,
+    key: record.key,
     refusedByHold: false,
     anchorTx: record.anchorTx || null,
     anchorCommitment: record.anchorCommitment || null,
@@ -1153,11 +1201,15 @@ async function reserveWithSavedKey(body) {
   for (let attempt = 1; attempt <= RESERVATION_RETRY_ATTEMPTS; attempt += 1) {
     try {
       const reserved = await rewards.reserveAction(body, { idempotencyKey: record.key });
-      if (loadReservationRecord(body)) {
-        updateReservationRecord(body, {
-          expiresAt: typeof reserved?.expiresAt === "string" ? reserved.expiresAt : null,
-          actionId: typeof reserved?.actionId === "string" ? reserved.actionId : null,
-        });
+      const currentReservation = loadReservationRecord(body);
+      if (currentReservation && currentReservation.key === record.key) {
+        const hasNewerAnchor = Boolean(currentReservation.anchorTx && currentReservation.anchorTx !== record.anchorTx);
+        if (!hasNewerAnchor) {
+          updateReservationRecord(body, {
+            expiresAt: typeof reserved?.expiresAt === "string" ? reserved.expiresAt : null,
+            actionId: typeof reserved?.actionId === "string" ? reserved.actionId : null,
+          });
+        }
       }
       return reserved;
     } catch (err) {
@@ -1177,7 +1229,9 @@ async function reserveWithSavedKey(body) {
         // A session that expired does not settle an anchored stamp whose report is
         // unconfirmed. Keep its saved retry so signing in and anchoring again checks it.
         const sessionEnded = isRewardsSessionExpired(err) && err?.status !== 410;
-        if (!(sessionEnded && record.anchorTx)) dropReservationRecord(body);
+        if (!(sessionEnded && record.anchorTx)) {
+          dropEarlierReservation(reservationActionId(body), record);
+        }
         throw err;
       }
       if (!reservationUncertain(err) || attempt === RESERVATION_RETRY_ATTEMPTS) break;
@@ -1319,10 +1373,27 @@ function rememberSentStamp(body, tx) {
   const hash = String(tx || "").toLowerCase().replace(/^0x/, "");
   if (!/^[0-9a-f]{64}$/.test(hash)) return;
   try {
-    saveSentStamp(stampKeyFromBody(body), hash);
+    // Replaying an old reservation must not replace a transaction saved by another tab.
+    const key = stampKeyFromBody(body);
+    if (!readSentStamps()[key]) saveSentStamp(key, hash);
   } catch {
     // The reservation record may still hold the transaction.
   }
+}
+
+function sameReservationAnchor(current, expected) {
+  if (!current || !expected) return false;
+  return current.key === expected.key &&
+    (current.anchorTx || null) === (expected.anchorTx || null) &&
+    (current.anchorCommitment || null) === (expected.anchorCommitment || null) &&
+    (current.previousUnrewardedTx || null) === (expected.previousUnrewardedTx || null) &&
+    Boolean(current.maybeAnchored) === Boolean(expected.maybeAnchored);
+}
+function currentReservationById(id) {
+  return listReservationRecords().find((entry) => entry.id === id)?.record || null;
+}
+function dropEarlierReservation(id, expected) {
+  if (sameReservationAnchor(currentReservationById(id), expected)) dropReservationRecordById(id);
 }
 
 async function settleEarlierAnchoredReservations(currentIds) {
@@ -1337,12 +1408,12 @@ async function settleEarlierAnchoredReservations(currentIds) {
         // The replay can be past expiresAt even if the submission was recorded.
         const checked = await checkExpiredReplay(reserved.actionId);
         if (checked.kind === "recorded") {
-          dropReservationRecordById(id);
+          dropEarlierReservation(id, record);
           continue;
         }
         if (checked.kind !== "expired") continue;
         lost.push(earlierLabel(body));
-        dropReservationRecordById(id);
+        dropEarlierReservation(id, record);
         continue;
       }
       const reported = await rewards.reportSubmission(reserved.actionId, record.anchorTx);
@@ -1350,20 +1421,20 @@ async function settleEarlierAnchoredReservations(currentIds) {
       const after = list.length ? reported : await readActionState(reserved.actionId);
       const rewardsAfter = Array.isArray(after?.rewards) ? after.rewards : [];
       if (rewardsAfter.some((r) => r?.status === "rejected")) lost.push(earlierLabel(body));
-      dropReservationRecordById(id);
+      dropEarlierReservation(id, record);
     } catch (err) {
       if (isSubmissionExpired(err)) {
         const checked = await checkExpiredReplay(record.actionId);
-        if (checked.kind === "recorded") dropReservationRecordById(id);
+        if (checked.kind === "recorded") dropEarlierReservation(id, record);
         else if (checked.kind === "expired") {
           lost.push(earlierLabel(body));
-          dropReservationRecordById(id);
+          dropEarlierReservation(id, record);
         }
       } else if (err?.code === "commitment_mismatch") {
         lost.push(earlierLabel(body));
-        dropReservationRecordById(id);
+        dropEarlierReservation(id, record);
       } else if (reservationFailureIsDefinite(err) && err.code !== "submission_conflict") {
-        dropReservationRecordById(id);
+        dropEarlierReservation(id, record);
       }
       // Otherwise leave the record for a later retry.
     }
@@ -1380,7 +1451,7 @@ async function hasUnresolvedUnanchoredEarlier(currentIds) {
     if (record.anchorTx) continue;
     if (record.refusedByHold) {
       // This key was refused and never held a reservation. Replaying it could create one.
-      dropReservationRecordById(id);
+      dropEarlierReservation(id, record);
       continue;
     }
     let reserved;
@@ -1398,11 +1469,11 @@ async function hasUnresolvedUnanchoredEarlier(currentIds) {
     const status = String(action.status || "");
     const recorded = typeof action.tx === "string" && action.tx.length > 0;
     if (recorded || ["pending", "review", "approved", "paying", "paid", "rejected", "held"].includes(status)) {
-      dropReservationRecordById(id);
+      dropEarlierReservation(id, record);
       continue;
     }
     if (status === "expired" || reservationExpired(action) || reservationExpired(reserved)) {
-      dropReservationRecordById(id);
+      dropEarlierReservation(id, record);
       continue;
     }
     unresolved = true;
@@ -1411,7 +1482,15 @@ async function hasUnresolvedUnanchoredEarlier(currentIds) {
 }
 
 function settleActiveReservation() {
-  if (activeReservation) dropReservationRecord(activeReservation.body);
+  if (activeReservation) {
+    const current = loadReservationRecord(activeReservation.body);
+    const normalize = (tx) => String(tx || "").toLowerCase().replace(/^0x/, "");
+    const changed = current && (
+      (activeReservation.key && current.key !== activeReservation.key) ||
+      (current.anchorTx && normalize(current.anchorTx) !== normalize(activeReservation.anchorTx))
+    );
+    if (!changed) dropReservationRecord(activeReservation.body);
+  }
   activeReservation = null;
 }
 
@@ -1551,7 +1630,12 @@ function markerUnreadable() {
     const raw = localStorage.getItem(ANCHOR_MARKER_KEY);
     if (raw == null || raw === "") return false;
     const parsed = JSON.parse(raw);
-    return !parsed || typeof parsed !== "object";
+    if (!parsed || typeof parsed !== "object") return true;
+    if (parsed.otherMarkers !== undefined) {
+      return !Array.isArray(parsed.otherMarkers) ||
+        parsed.otherMarkers.some((entry) => !entry || typeof entry !== "object" || Array.isArray(entry));
+    }
+    return false;
   } catch {
     return true;
   }
@@ -1569,7 +1653,7 @@ function anchorSendKnowledge(botId, fingerprint) {
   if (reservationStoreUncertain() || notesUnreadable() || notesHaveDamagedEntry() || sentStampsUnreadable() || markerUnreadable()) {
     return { kind: "uncertain", tx: "" };
   }
-  const marker = readAnchorMarker();
+  const marker = readAnchorMarker(botId, fingerprint);
   if (marker && marker.botId === botId && marker.fingerprint === fingerprint) {
     if (marker.tx && /^[0-9a-f]{64}$/.test(marker.tx)) return { kind: "known", tx: marker.tx, noted: false };
     return { kind: "uncertain", tx: "" };
@@ -1760,6 +1844,9 @@ async function onAnchor() {
 
     const originalFingerprint = els.fingerprint.value.trim().toLowerCase().replace(/^0x/, "");
     state.originalFingerprint = originalFingerprint;
+    const markerAttempt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+    const markerBotId = els.botId.value;
+    const ownMarker = () => anchorMarkerEntries().find((entry) => entry?.attempt === markerAttempt) || null;
     sendWallet = String(sendingWallet.addressHex || "");
     sendStamp = els.botId.value + ":" + originalFingerprint;
     let repeatApproved = false;
@@ -1768,7 +1855,7 @@ async function onAnchor() {
       repeatApproved = true;
       approvedSnapshot = anchorGuard.snapshot(sendWallet, sendStamp);
     };
-    const marker = readAnchorMarker();
+    const marker = readAnchorMarker(els.botId.value, originalFingerprint);
     const markerHere = marker && marker.botId === els.botId.value && marker.fingerprint === originalFingerprint;
     // Only a save that really failed in this tab is a storage-full case.
     // Every tab writes the marker, and history belongs to each tab, so a marker
@@ -2108,7 +2195,7 @@ async function onAnchor() {
         }
         approveCurrent();
       } else if (repeatDecision === "ask_maybe") {
-        const currentMarker = readAnchorMarker();
+        const currentMarker = readAnchorMarker(els.botId.value, originalFingerprint);
         const shared = anchorGuard.read(sendWallet, sendStamp);
         // Another tab may still be sending. Let the lock finish and then ask
         // with the chain result. Other uncertain cases keep the existing warning.
@@ -2162,7 +2249,7 @@ async function onAnchor() {
         }
       }
       if (!legacy) {
-        const currentMarker = readAnchorMarker();
+        const currentMarker = readAnchorMarker(els.botId.value, originalFingerprint);
         if (
           currentMarker?.tx && currentMarker.botId === els.botId.value &&
           currentMarker.fingerprint === originalFingerprint && !historyEntryForTx(currentMarker.tx)
@@ -2196,7 +2283,7 @@ async function onAnchor() {
         sendLease = null;
         return;
       }
-      const markerSaved = writeAnchorMarker({ botId: els.botId.value, fingerprint: originalFingerprint, tx: null });
+      const markerSaved = writeAnchorMarker({ botId: markerBotId, fingerprint: originalFingerprint, tx: null, attempt: markerAttempt });
       if (!markerSaved && !repeatApproved && globalThis.confirm(messageFor("STORAGE_MAYBE_ANCHORED_WARNING")) !== true) {
         setStatus("");
         els.anchorProgress.textContent = "Anchor not repeated.";
@@ -2228,14 +2315,14 @@ async function onAnchor() {
         sendLease = null;
         await lease.failed(err);
         if (err?.sendState === "not_sent") {
-          const markerNow = readAnchorMarker();
-          if (markerNow && !markerNow.tx && markerNow.botId === els.botId.value) {
-            if (lease.previous?.tx) writeAnchorMarker({ ...markerNow, tx: lease.previous.tx });
-            else clearAnchorMarker();
+          const markerNow = ownMarker();
+          if (markerNow && !markerNow.tx) {
+            if (lease.previous?.tx) updateAnchorMarker(markerNow, { tx: lease.previous.tx });
+            else clearAnchorMarker(markerNow);
           }
         } else if (err?.tx) {
-          const markerNow = readAnchorMarker();
-          if (markerNow && !markerNow.tx) writeAnchorMarker({ ...markerNow, tx: err.tx });
+          const markerNow = ownMarker();
+          if (markerNow && !markerNow.tx) updateAnchorMarker(markerNow, { tx: err.tx });
         }
         throw err;
       }
@@ -2244,13 +2331,18 @@ async function onAnchor() {
       acceptedTx = receipt.tx;
     }
     if (!recoveredAnchorTx) {
-      const marker = readAnchorMarker();
-      if (marker && !marker.tx) writeAnchorMarker({ ...marker, tx: receipt.tx });
+      const marker = ownMarker();
+      if (marker && !marker.tx) updateAnchorMarker(marker, { tx: receipt.tx });
       if (previousUnrewarded) {
         // The user agreed to anchor again, and the new transaction was sent.
-        clearUnconfirmedAnchor(unconfirmedKey);
+        clearUnconfirmedAnchor(unconfirmedKey, previousUnrewarded);
         try {
-          if (activeReservation && loadReservationRecord(activeReservation.body)) {
+          const currentReservation = activeReservation && loadReservationRecord(activeReservation.body);
+          if (
+            currentReservation &&
+            String(currentReservation.previousUnrewardedTx || "").toLowerCase().replace(/^0x/, "") ===
+              String(previousUnrewarded).toLowerCase().replace(/^0x/, "")
+          ) {
             updateReservationRecord(activeReservation.body, { previousUnrewardedTx: null });
           }
         } catch {
@@ -2385,8 +2477,12 @@ async function onAnchor() {
       }
     }
     {
-      const marker = readAnchorMarker();
-      if (marker && marker.tx === receipt.tx && historyEntryForTx(receipt.tx)) clearAnchorMarker();
+      const marker = anchorMarkerEntries().find((entry) =>
+        entry && entry.tx === receipt.tx && (
+          (!recoveredAnchorTx && entry.attempt === markerAttempt) ||
+          (recoveredAnchorTx && matchesMarkerStamp(entry, markerBotId, originalFingerprint))
+        ));
+      if (marker && historyEntryForTx(receipt.tx)) clearAnchorMarker(marker);
     }
     showUnconfirmedRewardChainState("included");
     if (previousUnrewarded && recoveredAnchorTx === previousUnrewarded) {
