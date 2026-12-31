@@ -7,6 +7,9 @@ import {
   createThyreosClient,
   createAnchorGuard,
   checkAnchorOnChain,
+  checkTxRecovery,
+  isStrictNonce,
+  recoveryApprovalCovers,
   TESTNET_UNREACHABLE_TEXT,
   bytesToHex,
   wipeWallet,
@@ -183,6 +186,12 @@ const client = createThyreosClient({
 
 const rewards = createRewardsClient({ fetchImpl: appFetch, getWaitScope: () => state.wallet?.addressHex || "" });
 const submitGate = createAgentBvSubmitGate();
+let cancelActiveAnchorQuestion = null;
+
+function removeShownAnchorQuestion() {
+  if (cancelActiveAnchorQuestion) cancelActiveAnchorQuestion();
+}
+
 function askAnchorQuestion(text) {
   const dialog = document.getElementById("anchor-question");
   const label = document.getElementById("anchor-question-text");
@@ -205,6 +214,7 @@ function askAnchorQuestion(text) {
     const finish = (answer) => {
       if (done) return;
       done = true;
+      if (cancelActiveAnchorQuestion === cancelThis) cancelActiveAnchorQuestion = null;
       for (const [target, type, handler] of listeners) target.removeEventListener(type, handler);
       try {
         if (typeof dialog.close === "function") dialog.close();
@@ -219,6 +229,8 @@ function askAnchorQuestion(text) {
         finish(false);
       }
     };
+    const cancelThis = () => finish(false);
+    cancelActiveAnchorQuestion = cancelThis;
     listen(yes, "click", () => finish(true));
     listen(cancel, "click", () => finish(false));
     listen(dialog, "cancel", (event) => {
@@ -247,6 +259,7 @@ const anchorGuard = createAnchorGuard({
   confirm: (message) => askAnchorQuestion(message),
   strictPersistence: true,
   asyncConfirmation: true,
+  txRecovery: true,
   saveFailedText: messageFor("SAVE_FAILED_BEFORE_SEND"),
 });
 
@@ -1911,6 +1924,211 @@ function showUnconfirmedRewardChainState(chainState) {
   else if (chainState === "included") els.rewardsState.textContent = anchored;
 }
 
+const recoveryNorm = (value) => String(value ?? "").trim().toLowerCase().replace(/^0x/, "");
+
+function stopForRecovery(text, key = "stop") {
+  if (key === "read_failed") removeShownAnchorQuestion();
+  return Object.assign(new Error(text), {
+    friendly: text,
+    recoveryText: text,
+    recoveryStop: true,
+    sendState: "not_sent",
+  });
+}
+
+function recoveryStop(state, tx = "") {
+  const key = {
+    read_failed: "RECOVERY_READ_FAILED",
+    confirmed: "ALREADY_ANCHORED_NOT_REPEATED",
+    never_lands: "RECOVERY_NEVER_LANDS_STOPPED",
+    changed: "RECOVERY_CHANGED",
+  }[state] || "RECOVERY_CHANGED";
+  return stopForRecovery(messageFor(key, AGENT_BV_NOUNS, { tx }), state);
+}
+
+function approvalSnapshot(result) {
+  return {
+    tx: result.tx,
+    state: result.state,
+    warned: result.state !== "unknown" || result.waitedEnough || result.savedNonce === null,
+  };
+}
+
+function savedAnchorDetails(wallet, botId, fingerprint, tx) {
+  const hash = recoveryNorm(tx);
+  const stamp = String(botId || "") + ":" + fingerprint;
+  const details = { wallet, tx: hash, commitment: "", savedNonce: null, sentAt: undefined };
+  const use = (owner, record) => {
+    if (!record || recoveryNorm(record.tx) !== hash) return;
+    if (owner) details.wallet = owner;
+    if (record.commitment) details.commitment = record.commitment;
+    if (isStrictNonce(record.nonce)) details.savedNonce = record.nonce;
+    const time = record.sentAt ?? record.updatedAt;
+    if (typeof time === "number") details.sentAt = time;
+  };
+  const shared = anchorGuard.read(wallet, stamp);
+  if (shared.ok && shared.record && recoveryNorm(shared.record.tx) === hash) {
+    use(wallet, shared.record);
+    // An old shared record without a nonce stays an old record.
+    return details;
+  }
+  try {
+    for (const entry of anchorGuard.pending()) {
+      if (recoveryNorm(entry.tx) === hash) {
+        use(entry.wallet || wallet, entry);
+        return details;
+      }
+    }
+  } catch {
+    // Other saved records may still identify the transaction.
+  }
+  try {
+    for (const { id, record } of listReservationRecords()) {
+      if (recoveryNorm(record?.anchorTx) !== hash && recoveryNorm(record?.previousUnrewardedTx) !== hash) continue;
+      let body = null;
+      try { body = JSON.parse(id); } catch { /* Use the current wallet. */ }
+      if (body?.sender) details.wallet = body.sender;
+      if (recoveryNorm(record.anchorTx) === hash) {
+        details.commitment = record.anchorCommitment || details.commitment;
+        if (isStrictNonce(record.anchorNonce)) details.savedNonce = record.anchorNonce;
+        if (typeof record.anchorSentAt === "number") details.sentAt = record.anchorSentAt;
+      }
+    }
+  } catch {
+    // Other saved records may still identify the transaction.
+  }
+  const marker = anchorMarkerEntries().find((entry) => entry && recoveryNorm(entry.tx) === hash);
+  if (marker) {
+    if (marker.wallet) details.wallet = marker.wallet;
+    if (!isStrictNonce(details.savedNonce) && isStrictNonce(marker.nonce)) details.savedNonce = marker.nonce;
+    if (details.sentAt === undefined && typeof marker.sentAt === "number") details.sentAt = marker.sentAt;
+  }
+  const history = historyEntryForTx(hash);
+  if (history) {
+    const owner = history.preimage?.attestor || history.preimage?.attestorHex;
+    if (owner) details.wallet = owner;
+    details.commitment = details.commitment || history.commitment || "";
+  }
+  return details;
+}
+
+function readStoredMap(key) {
+  const raw = localStorage.getItem(key);
+  if (raw == null || raw === "") return {};
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Unreadable saved data.");
+  return parsed;
+}
+
+// Replace every local reference to a transaction the user agreed to abandon.
+function replaceAbandonedAnchor(recovery, replacement, commitment, markerAttempt) {
+  const old = recoveryNorm(recovery.tx);
+  const next = recoveryNorm(replacement);
+  const key = recovery.botId + ":" + recovery.fingerprint;
+  const rollback = [];
+  const storageKeys = [SENT_STAMPS_KEY, REWARDS_RESERVATION_STORE_KEY, ANCHOR_MARKER_KEY, UNCONFIRMED_ANCHORS_KEY, UNREWARDED_STAMPS_KEY];
+  for (const k of storageKeys) {
+    const before = localStorage.getItem(k);
+    rollback.push({ k, before, after: before });
+  }
+  const restore = () => {
+    for (const item of rollback) {
+      try {
+        if (item.after !== item.before && localStorage.getItem(item.k) === item.after) {
+          if (item.before == null) localStorage.removeItem(item.k);
+          else localStorage.setItem(item.k, item.before);
+        }
+      } catch {
+        // Keep the remaining saved state.
+      }
+    }
+  };
+  const track = () => {
+    for (const item of rollback) item.after = localStorage.getItem(item.k);
+  };
+  const change = (fn) => {
+    try {
+      fn();
+    } finally {
+      track();
+    }
+  };
+  try {
+    change(() => {
+      const map = readStoredMap(SENT_STAMPS_KEY);
+      if (recoveryNorm(map[key]) === old) {
+        map[key] = next;
+        localStorage.setItem(SENT_STAMPS_KEY, JSON.stringify(map));
+      }
+    });
+    change(() => {
+      const store = readStoredMap(REWARDS_RESERVATION_STORE_KEY);
+      let changed = false;
+      for (const [id, record] of Object.entries(store)) {
+        if (!record || typeof record !== "object") continue;
+        let body = null;
+        try { body = JSON.parse(id); } catch { /* Match by transaction below. */ }
+        if (body && stampKeyFromBody(body) !== key) continue;
+        if (recoveryNorm(record.anchorTx) === old) {
+          record.anchorTx = next;
+          record.anchorCommitment = recoveryNorm(commitment);
+          delete record.anchorNonce;
+          delete record.anchorSentAt;
+          changed = true;
+        }
+        if (recoveryNorm(record.previousUnrewardedTx) === old) {
+          record.previousUnrewardedTx = null;
+          changed = true;
+        }
+      }
+      if (changed) localStorage.setItem(REWARDS_RESERVATION_STORE_KEY, JSON.stringify(store));
+    });
+    change(() => {
+      const entries = anchorMarkerEntries();
+      let changed = false;
+      const nextEntries = entries.map((entry) => {
+        if (!entry || !matchesMarkerStamp(entry, recovery.botId, recovery.fingerprint)) return entry;
+        if (recoveryNorm(entry.tx) === old) {
+          changed = true;
+          return { ...entry, tx: next };
+        }
+        return entry;
+      });
+      if (changed) storeAnchorMarkerEntries(nextEntries);
+    });
+    change(() => {
+      const raw = localStorage.getItem(UNCONFIRMED_ANCHORS_KEY);
+      if (!raw) return;
+      const list = JSON.parse(raw);
+      if (!Array.isArray(list)) throw new Error("Unreadable saved data.");
+      let changed = false;
+      const rest = list.map((entry) => {
+        if (entry && entry.key === key && recoveryNorm(entry.tx) === old) {
+          changed = true;
+          return { ...entry, tx: next };
+        }
+        return entry;
+      });
+      if (changed) localStorage.setItem(UNCONFIRMED_ANCHORS_KEY, JSON.stringify(rest));
+    });
+    change(() => {
+      const map = readStoredMap(UNREWARDED_STAMPS_KEY);
+      if (recoveryNorm(map[key]) === old) {
+        delete map[key];
+        localStorage.setItem(UNREWARDED_STAMPS_KEY, JSON.stringify(map));
+      }
+    });
+    if (recoveryNorm(unconfirmedAnchors.get(key)) === old) unconfirmedAnchors.delete(key);
+    for (let i = unsavedAnchors.length - 1; i >= 0; i--) {
+      if (recoveryNorm(unsavedAnchors[i].tx) === old) unsavedAnchors.splice(i, 1);
+    }
+  } catch {
+    restore();
+    throw saveFailedBeforeSend();
+  }
+  return restore;
+}
+
 function saveFailedBeforeSend() {
   const text = messageFor("SAVE_FAILED_BEFORE_SEND");
   return Object.assign(new Error(text), { friendly: text, sendState: "not_sent", storageFailure: true });
@@ -1957,6 +2175,10 @@ async function onAnchor() {
     sendStamp = els.botId.value + ":" + originalFingerprint;
     let repeatApproved = false;
     let approvedSnapshot = undefined;
+    let approvedRecovery = null;
+    let recovery = null;
+    let recoveryDetails = null;
+    let initialRecoveryCheck = null;
     const approveCurrent = () => {
       repeatApproved = true;
       approvedSnapshot = anchorGuard.snapshot(sendWallet, sendStamp);
@@ -1975,6 +2197,13 @@ async function onAnchor() {
     // marker only needs its own question when no such record exists.
     const sharedRecord = anchorGuard.read(sendWallet, sendStamp);
     const deferToGuard = Boolean(maybeUnsaved && sharedRecord.ok && sharedRecord.record);
+    if ((maybeUnsaved && !deferToGuard) || unsaved) {
+      const earlyTx = unsaved?.tx || (sharedRecord.ok && sharedRecord.record?.tx) || "";
+      if (earlyTx) {
+        const early = await checkTxRecovery(client, savedAnchorDetails(sendWallet, els.botId.value, originalFingerprint, earlyTx));
+        if (early.state === "read_failed") throw recoveryStop("read_failed");
+      }
+    }
     if (
       maybeUnsaved && !deferToGuard &&
       await askAnchorQuestion(messageFor(marker.unsaved === true
@@ -1985,12 +2214,18 @@ async function onAnchor() {
       els.anchorProgress.textContent = "Anchor not repeated.";
       return;
     }
-    if (unsaved && await askAnchorQuestion(messageFor("STORAGE_FULL_RETRY_WARNING", AGENT_BV_NOUNS, { tx: unsaved.tx })) !== true) {
+    const earlyRecovery = await (async () => {
+      if (!unsaved?.tx) return false;
+      const early = await checkTxRecovery(client, savedAnchorDetails(sendWallet, els.botId.value, originalFingerprint, unsaved.tx));
+      if (early.state === "read_failed") throw recoveryStop("read_failed");
+      return early.state === "never_lands" || (early.state === "unknown" && (early.waitedEnough || early.savedNonce === null));
+    })();
+    if (unsaved && !earlyRecovery && await askAnchorQuestion(messageFor("STORAGE_FULL_RETRY_WARNING", AGENT_BV_NOUNS, { tx: unsaved.tx })) !== true) {
       setStatus(messageFor("STORAGE_FULL", AGENT_BV_NOUNS, { tx: unsaved.tx }));
       els.anchorProgress.textContent = "Anchor not repeated.";
       return;
     }
-    if ((maybeUnsaved && !deferToGuard) || unsaved) approveCurrent();
+    if ((maybeUnsaved && !deferToGuard) || (unsaved && !earlyRecovery)) approveCurrent();
     els.anchorProgress.textContent = "Building the off-chain stamp and 32-byte commitment...";
     const built = buildAgentBvStamp(currentStampInput());
     let commitmentHex = built.commitmentHex;
@@ -2198,7 +2433,125 @@ async function onAnchor() {
     }
 
     const unconfirmedKey = els.botId.value + ":" + originalFingerprint;
-    if (!recoveredAnchorTx && previousUnrewarded) {
+
+    // Classify the earlier transaction before reusing it or offering another send.
+    {
+      const shared = anchorGuard.read(sendWallet, sendStamp);
+      const sharedTx = shared.ok && shared.record?.tx ? shared.record.tx : "";
+      let earlierTx = recoveredAnchorTx || sharedTx;
+      if (!earlierTx && state.rewardsEnabled) {
+        const known = anchorSendKnowledge(els.botId.value, originalFingerprint);
+        if (known.kind === "known") earlierTx = known.tx;
+      }
+      if (!earlierTx) {
+        earlierTx = historyTxForStamp(els.botId.value, originalFingerprint);
+        if (earlierTx) {
+          const entry = historyEntryForTx(earlierTx);
+          const owner = recoveryNorm(entry?.preimage?.attestor || entry?.preimage?.attestorHex);
+          if (owner && owner !== recoveryNorm(sendWallet)) earlierTx = "";
+        }
+      }
+      if (!earlierTx) {
+        const currentMarker = readAnchorMarker(els.botId.value, originalFingerprint);
+        if (currentMarker?.tx) earlierTx = currentMarker.tx;
+      }
+
+      // Another tab may have replaced the transaction remembered by this reward record.
+      // Check the current shared transaction too.
+      const candidates = [];
+      if (earlierTx) candidates.push(earlierTx);
+      if (sharedTx && recoveryNorm(sharedTx) !== recoveryNorm(earlierTx)) candidates.push(sharedTx);
+
+      const checked = [];
+      for (const candidate of candidates) {
+        const details = savedAnchorDetails(sendWallet, els.botId.value, originalFingerprint, candidate);
+        // Some older reward notes do not save which wallet sent the transaction.
+        if (!details.commitment && !isStrictNonce(details.savedNonce)) {
+          try {
+            const found = await client.getTransaction(details.tx);
+            const payload = recoveryNorm(found?.payload);
+            const sender = payload.length === 240 ? payload.slice(64, 128) : recoveryNorm(found?.sender);
+            const commitment = payload.length === 240 ? payload.slice(128, 192) : recoveryNorm(found?.commitment);
+            if (sender && sender !== recoveryNorm(details.wallet)) {
+              const other = anchorGuard.read(sender, sendStamp);
+              if (other.ok && other.record && recoveryNorm(other.record.tx) === details.tx) {
+                Object.assign(details, savedAnchorDetails(sender, els.botId.value, originalFingerprint, details.tx), { wallet: sender });
+              } else {
+                details.wallet = sender;
+                details.commitment = commitment;
+              }
+            }
+          } catch {
+            // The classifier below reads again and reports any read failure.
+          }
+        }
+        const result = await checkTxRecovery(client, details);
+        if (result.state === "read_failed") throw recoveryStop("read_failed");
+        checked.push({ details, result });
+      }
+
+      let chosen = checked[0] || null;
+      if (checked.length > 1) {
+        const first = checked[0];
+        const latest = checked[1];
+        // The shared guard holds the latest send for this wallet and stamp.
+        if (first.result.state !== "confirmed") {
+          chosen = latest;
+          if (recoveredAnchorTx && latest.result.state !== "never_lands" &&
+              !(latest.result.state === "unknown" && latest.result.waitedEnough)) {
+            recoveredAnchorTx = latest.details.tx;
+            if (latest.details.commitment) commitmentHex = latest.details.commitment;
+          }
+        }
+      }
+      recoveryDetails = chosen ? chosen.details : null;
+      if (chosen) initialRecoveryCheck = chosen.result;
+      const result = chosen?.result;
+      const needsRecovery = Boolean(result && (
+        result.state === "never_lands" ||
+        (result.state === "unknown" && (result.waitedEnough || !isStrictNonce(chosen.details.savedNonce)))
+      ));
+      if (needsRecovery) {
+        const oldTx = chosen.details.tx;
+        const question = result.state === "never_lands" ? "RECOVERY_NEVER_LANDS_WARNING" : "RECOVERY_UNKNOWN_WARNING";
+        const beforeQuestion = anchorGuard.snapshot(sendWallet, sendStamp);
+        const yes = await askAnchorQuestion(messageFor(question, AGENT_BV_NOUNS, { tx: oldTx }));
+        if (yes !== true) {
+          const text = messageFor(
+            result.state === "never_lands" ? "RECOVERY_NEVER_LANDS_STOPPED" : "UNKNOWN_CHAIN_NOT_REPEATED",
+            AGENT_BV_NOUNS,
+            { tx: oldTx },
+          );
+          setStatus(text);
+          if (state.rewardsEnabled && els.rewardsState) els.rewardsState.textContent = text;
+          els.anchorProgress.textContent = "Anchor not repeated.";
+          return;
+        }
+        recovery = {
+          tx: oldTx,
+          botId: els.botId.value,
+          fingerprint: originalFingerprint,
+          details: chosen.details,
+          approved: approvalSnapshot(result),
+          restore: null,
+        };
+        recoveredAnchorTx = "";
+        previousUnrewarded = null;
+        if (state.rewardsEnabled && state.rewardsAction?.commitment) {
+          commitmentHex = recoveryNorm(state.rewardsAction.commitment);
+          if (state.rewardsAction.stamp) lookupStamp = state.rewardsAction.stamp;
+        } else if (recoveryNorm(chosen.details.wallet) !== recoveryNorm(sendWallet)) {
+          commitmentHex = built.commitmentHex;
+        } else {
+          commitmentHex = chosen.details.commitment || commitmentHex;
+        }
+        if (anchorGuard.snapshot(sendWallet, sendStamp) !== beforeQuestion) throw recoveryStop("changed", oldTx);
+        approveCurrent();
+        approvedRecovery = recovery.approved;
+      }
+    }
+
+    if (!recovery && !recoveredAnchorTx && previousUnrewarded) {
       if (state.rewardsAction?.actionId) {
         // A new reservation is available. Anchor again only with the user's agreement.
         const again = await askAnchorQuestion(
@@ -2234,7 +2587,7 @@ async function onAnchor() {
         }
       }
     }
-    if (state.rewardsEnabled && !recoveredAnchorTx) {
+    if (state.rewardsEnabled && !recoveredAnchorTx && !recovery) {
       // One step: what this browser knows about this stamp.
       const knowledge = anchorSendKnowledge(els.botId.value, originalFingerprint);
       const earlierReward = knowledge.kind === "known"
@@ -2334,6 +2687,9 @@ async function onAnchor() {
         if (!inFlight) approveCurrent();
       }
     }
+    if (repeatApproved && !approvedRecovery && initialRecoveryCheck) {
+      approvedRecovery = approvalSnapshot(initialRecoveryCheck);
+    }
     if (!recoveredAnchorTx) {
       if (refusalAttempt?.anchoredMessage && els.rewardsState?.textContent === messageFor("STATE_UNCONFIRMED_ANCHORED")) {
         const known = anchorSendKnowledge(els.botId.value, originalFingerprint);
@@ -2369,6 +2725,15 @@ async function onAnchor() {
         unreadableMarker = true;
         legacy = { status: "unknown", tx: null, commitment: String(commitmentHex) };
       }
+      if (recovery && recoveryNorm(recovery.details.wallet) === recoveryNorm(sendWallet)) {
+        legacy = {
+          status: "sent",
+          tx: recovery.tx,
+          commitment: recovery.details.commitment || commitmentHex,
+          nonce: recovery.details.savedNonce,
+          ...(typeof recovery.details.sentAt === "number" ? { sentAt: recovery.details.sentAt } : {}),
+        };
+      }
       sendLease = await anchorGuard.begin({
         ...(unreadableMarker ? { legacyPrompt: messageFor("UNREADABLE_DATA_RETRY_WARNING") } : {}),
         wallet: sendWallet,
@@ -2376,12 +2741,26 @@ async function onAnchor() {
         commitment: commitmentHex,
         approved: repeatApproved,
         approvedSnapshot,
+        approvedRecovery,
         legacy,
         label: els.botId.value,
       });
       if (!sendLease.proceed && sendLease.reason === "save") {
         sendLease = null;
         throw saveFailedBeforeSend();
+      }
+      if (!sendLease.proceed && (sendLease.reason === "read_failed" || sendLease.reason === "changed")) {
+        const reason = sendLease.reason;
+        sendLease = null;
+        throw recoveryStop(reason, recoveryDetails?.tx || "");
+      }
+      if (sendLease.presence?.recovery) {
+        approvedRecovery = approvalSnapshot({
+          tx: sendLease.presence.tx,
+          state: sendLease.presence.recovery,
+          waitedEnough: sendLease.presence.waitedEnough,
+          savedNonce: sendLease.presence.savedNonce,
+        });
       }
       if (!sendLease.proceed) {
         const previousTx = sendLease.presence?.tx || sendLease.previous?.tx || "";
@@ -2416,6 +2795,34 @@ async function onAnchor() {
           if (!state.wallet || state.wallet.addressHex !== signingWallet.addressHex) {
             throw Object.assign(new Error("The wallet changed before sending. Nothing was sent."), { sendState: "not_sent" });
           }
+          // Recheck the earlier transaction after waiting for the wallet lock.
+          const previousSent = sendLease?.previous;
+          let earlier = null;
+          if (recovery) earlier = recovery.details;
+          else if (previousSent?.tx) {
+            earlier = {
+              wallet: sendWallet,
+              tx: previousSent.tx,
+              commitment: previousSent.commitment,
+              savedNonce: previousSent.nonce,
+              sentAt: previousSent.sentAt ?? previousSent.updatedAt,
+            };
+          } else if (recoveryDetails) earlier = recoveryDetails;
+          if (earlier) {
+            const current = await checkTxRecovery(client, earlier);
+            if (current.state === "read_failed") throw recoveryStop("read_failed");
+            const approvedNow = recovery ? recovery.approved : approvedRecovery;
+            if (approvedNow && !recoveryApprovalCovers(approvedNow, current)) {
+              throw recoveryStop(current.state === "confirmed" ? "confirmed" : "changed", earlier.tx);
+            }
+            if (!approvedNow && current.state !== "confirmed") {
+              // A previous transaction appeared or was not approved under its current state.
+              throw recoveryStop("changed", earlier.tx);
+            }
+          }
+          if (!state.wallet || state.wallet.addressHex !== signingWallet.addressHex) {
+            throw Object.assign(new Error("The wallet changed before sending. Nothing was sent."), { sendState: "not_sent" });
+          }
           // No nonce is passed: the client reads a fresh nonce inside this lock
           // before signing and submitting.
           const result = await client.submitZeroAmountAnchor({
@@ -2425,7 +2832,14 @@ async function onAnchor() {
               sendLease.beforeSubmit(info);
               // Check storage again just before sending, after any wait for the wallet lock.
               const savedMarker = ownMarker();
-              if (!savedMarker || !updateAnchorMarker(savedMarker, {})) throw saveFailedBeforeSend();
+              if (!savedMarker || !updateAnchorMarker(savedMarker, {
+                wallet: signingWallet.addressHex,
+                nonce: info.nonce,
+                sentAt: Date.now(),
+              })) throw saveFailedBeforeSend();
+              if (recovery) {
+                recovery.restore = replaceAbandonedAnchor(recovery, info.tx, submitted.receipt.commitmentHex, markerAttempt);
+              }
             },
           });
           sendLease.sent(result.tx);
@@ -2437,6 +2851,10 @@ async function onAnchor() {
         const lease = sendLease;
         sendLease = null;
         if (lease) await lease.failed(err);
+        if (recovery?.restore && err?.sendState === "not_sent") {
+          recovery.restore();
+          recovery.restore = null;
+        }
         if (isNonceRejection(err)) {
           const earlier = Boolean(lease?.previous);
           const text = messageFor(earlier ? "NONCE_REJECTED_REPEAT" : "NONCE_REJECTED");
@@ -2639,6 +3057,15 @@ async function onAnchor() {
       setError("");
       setStatus("Transaction " + acceptedTx + " was sent. We couldn't confirm yet whether it landed in a block. Look it up before anchoring this stamp again.");
       els.anchorProgress.textContent = "Waiting for the transaction to land in a block...";
+      return;
+    }
+    if (err?.recoveryStop) {
+      removeShownAnchorQuestion();
+      setError(err.recoveryText);
+      failStatus(err.recoveryText);
+      anchorDidNotFinish = true;
+      els.anchorProgress.textContent = err.recoveryText;
+      if (state.rewardsEnabled && els.rewardsState) els.rewardsState.textContent = err.recoveryText;
       return;
     }
     if (err?.storageFailure && err?.sendState === "not_sent") {

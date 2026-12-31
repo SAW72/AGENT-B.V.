@@ -39,6 +39,16 @@ export const REWARD_MESSAGE_TEXT = Object.freeze({
     "We couldn't confirm the reward state with the rewards service. Try again in a minute.",
   STORAGE_FULL:
     "The {item} was {anchored}, but it couldn't be saved in this browser because browser storage is full. Keep this transaction hash: {tx}",
+  RECOVERY_NEVER_LANDS_WARNING:
+    "Transaction {tx} can never land on the " + THYREOS_NETWORK.name + ", because another transaction from this wallet used its transaction number. This {item} was not {anchored} by that transaction. {Anchor} it again? This sends a new transaction. Cancel sends nothing.",
+  RECOVERY_NEVER_LANDS_STOPPED:
+    "Transaction {tx} can never land on the " + THYREOS_NETWORK.name + ", because another transaction from this wallet used its transaction number. This {item} was not {anchored} again.",
+  RECOVERY_UNKNOWN_WARNING:
+    "We couldn't confirm whether transaction {tx} for this {item} landed on the " + THYREOS_NETWORK.name + ". It can still land. If you {anchor} it again, both transactions could land. {Anchor} it again? This sends a new transaction. Cancel sends nothing.",
+  RECOVERY_READ_FAILED:
+    "This browser couldn't read a valid answer from the " + THYREOS_NETWORK.name + ", so it can't tell whether this {item} was already {anchored}. This attempt sent nothing. Try again when the connection works.",
+  RECOVERY_CHANGED:
+    "The state of this {item}'s earlier transaction changed before sending. This attempt sent nothing. Check the earlier transaction and try again.",
   SAVE_FAILED_BEFORE_SEND:
     "This browser couldn't save a record of this {item}. This attempt sent nothing.",
   STORAGE_FULL_RETRY_WARNING:

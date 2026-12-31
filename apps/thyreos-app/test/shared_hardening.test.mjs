@@ -112,7 +112,7 @@ function createMockWs() {
 }
 
 describe("shared layer 1.4.1 hardening", () => {
-  it("keeps exactly eight app-agnostic shared files and version 1.4.1", () => {
+  it("keeps exactly nine app-agnostic shared files and version 1.4.1", () => {
     const files = readdirSync(new URL("../shared/thyreos-client/", import.meta.url)).sort();
     assert.deepEqual(files, [
       "README.md",
@@ -121,6 +121,7 @@ describe("shared layer 1.4.1 hardening", () => {
       "index.mjs",
       "network.mjs",
       "relay.mjs",
+      "txRecovery.mjs",
       "version.mjs",
       "wallet.mjs",
     ]);

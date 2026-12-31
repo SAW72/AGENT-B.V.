@@ -1,4 +1,5 @@
 import { THYREOS_NETWORK } from "./network.mjs";
+import { checkTxRecovery, checkNonceForRecovery } from "./txRecovery.mjs";
 /**
  * Cross-tab protection for sending the same anchor once.
  * Reusable by Thyreos browser apps.
@@ -136,6 +137,21 @@ async function acquire(name, locks) {
   return { crossTab: false, release };
 }
 
+export function recoveryApprovalCovers(approved, current) {
+  if (!current || current.state === "read_failed") return false;
+  if (!approved) return false;
+  if (norm(approved.tx) !== norm(current.tx)) return false;
+  const before = approved.state;
+  const after = current.state;
+  if (before === after) {
+    if (after === "unknown" && approved.warned === false && (current.waitedEnough || current.savedNonce === null)) return false;
+    return true;
+  }
+  // A warning that both could land also covers a transaction that can no longer land.
+  if (before === "unknown" && after === "never_lands") return true;
+  return false;
+}
+
 export function createAnchorGuard({
   namespace = "thyreos",
   storage,
@@ -146,6 +162,7 @@ export function createAnchorGuard({
   strictPersistence = false,
   asyncConfirmation = false,
   saveFailedText = "",
+  txRecovery = false,
 } = {}) {
   const getStorage = () => (storage !== undefined ? storage : globalThis.localStorage);
   const getLocks = () => (locks !== undefined ? locks : globalThis.navigator?.locks);
@@ -198,6 +215,7 @@ export function createAnchorGuard({
     legacy = null,
     legacyPrompt = "",
     label = "",
+    approvedRecovery = null,
   }) {
     const owner = norm(wallet);
     const key = keyFor(owner, stamp);
@@ -224,7 +242,31 @@ export function createAnchorGuard({
       const approvalCovers =
         approved && (approvedSnapshot === undefined || approvedSnapshot === previousRaw);
 
-      const presence = await checkAnchorPresence(client, { wallet: owner, record: previous });
+      let recovery = null;
+      let presence;
+      if (txRecovery && previous?.tx) {
+        recovery = await checkTxRecovery(client, {
+          wallet: owner,
+          tx: previous.tx,
+          commitment: previous.commitment,
+          savedNonce: previous.nonce,
+          sentAt: previous.sentAt ?? previous.updatedAt,
+        });
+        if (recovery.state === "read_failed") {
+          end();
+          return { proceed: false, reason: "read_failed", previous, presence: { state: "unknown", tx: previous.tx }, release: end };
+        }
+        presence = {
+          state: recovery.state === "confirmed" ? "included" : recovery.state === "never_lands" ? "never_lands" : "pending",
+          tx: recovery.tx,
+          transaction: recovery.transaction,
+          recovery: recovery.state,
+          waitedEnough: recovery.waitedEnough,
+          savedNonce: recovery.savedNonce,
+        };
+      } else {
+        presence = await checkAnchorPresence(client, { wallet: owner, record: previous });
+      }
 
       let prompt = "";
       if (!saved.ok) {
@@ -232,6 +274,8 @@ export function createAnchorGuard({
       } else if (previous) {
         if (presence.state === "included") {
           prompt = "This {item} was already {anchored} as transaction {tx}. {Anchor} it again? This sends a new transaction. Cancel sends nothing.";
+        } else if (presence.state === "never_lands") {
+          prompt = "Transaction {tx} can never land on the " + THYREOS_NETWORK.name + ", because another transaction from this wallet used its transaction number. This {item} was not {anchored} by that transaction. {Anchor} it again? This sends a new transaction. Cancel sends nothing.";
         } else if (presence.state === "pending") {
           prompt = "Transaction {tx} for this {item} is still pending. {Anchor} it again? This sends a new transaction. Cancel sends nothing.";
         } else {
@@ -239,8 +283,16 @@ export function createAnchorGuard({
         }
       }
 
-      if (saved.ok && !saved.record && legacy && legacyPrompt) prompt = legacyPrompt;
-      const wantsPrompt = Boolean(prompt) && !approvalCovers;
+      if (recovery && recovery.state === "unknown" && (recovery.waitedEnough || recovery.savedNonce === null)) {
+        prompt = "We couldn't confirm whether transaction {tx} for this {item} landed on the " + THYREOS_NETWORK.name + ". It can still land. If you {anchor} it again, both transactions could land. {Anchor} it again? This sends a new transaction. Cancel sends nothing.";
+      }
+      if (saved.ok && !saved.record && legacy && legacyPrompt && (!recovery || recovery.state === "unknown")) prompt = legacyPrompt;
+
+      let covered = approvalCovers;
+      if (recovery && txRecovery && approvedRecovery) {
+        covered = approvalCovers && recoveryApprovalCovers(approvedRecovery, recovery);
+      }
+      const wantsPrompt = Boolean(prompt) && !covered;
       if (wantsPrompt) {
         const text = fill(prompt, nouns, { tx: presence.tx || previous?.tx || "" });
         const answer = asyncConfirmation ? await confirm(text) : confirm(text);
@@ -268,6 +320,13 @@ export function createAnchorGuard({
         if (asyncConfirmation && read(owner, stamp).raw !== previousRaw) {
           end();
           return { proceed: false, reason: "changed", previous, presence, release: end };
+        }
+      }
+
+      if (txRecovery && previous && !previous.tx) {
+        if (await checkNonceForRecovery(client, owner) === "read_failed") {
+          end();
+          return { proceed: false, reason: "read_failed", previous, presence, release: end };
         }
       }
 
@@ -330,6 +389,7 @@ export function createAnchorGuard({
             status: "sending",
             tx: norm(tx),
             nonce: nonce ?? null,
+            ...(txRecovery ? { sentAt: Date.now() } : {}),
             commitment: norm(sentCommitment || record.commitment),
             updatedAt: Date.now(),
           };

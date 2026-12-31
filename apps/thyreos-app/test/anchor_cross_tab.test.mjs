@@ -18,6 +18,22 @@ import {
 import { PINNED_CHAIN_ID } from "../shared/thyreos-client/version.mjs";
 import { attachThyreosSessionWebSocket } from "../shared/thyreos-client/relay.mjs";
 
+function ageSavedAnchors(f, confirmed = 0) {
+  // The original transaction is still absent and has not consumed the confirmed nonce.
+  const walletKeys = new Set();
+  for (const record of JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-pending") || "[]")) {
+    walletKeys.add(record.key);
+  }
+  for (const key of walletKeys) {
+    const record = JSON.parse(f.localStorage.getItem(key) || "null");
+    if (!record) continue;
+    record.sentAt = Date.now() - 91000;
+    record.updatedAt = record.sentAt;
+    f.localStorage.setItem(key, JSON.stringify(record));
+  }
+  f.confirmedNonce = confirmed;
+}
+
 const apps = [];
 let restoreEnv = null;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -92,7 +108,27 @@ async function fixture(rewardsEnabled) {
       if (intercepted) return intercepted;
     }
     if (href.includes("/api/thyreos/nonce/")) {
-      return response({ confirmed: f.submits, pending: f.submits });
+      // A transaction that the test has not included has not consumed its confirmed nonce.
+      let confirmed = f.submits;
+      const address = href.split("/api/thyreos/nonce/")[1].toLowerCase();
+      for (const [index, record] of [...chain.txs.values()].entries()) {
+        if (record.included !== false) continue;
+        const payload = String(record.payload || "");
+        if (payload.length === 240) {
+          const nonce = Number(Buffer.from(payload.slice(224), "hex").readBigUInt64LE());
+          const sender = payload.slice(64, 128);
+          if (sender === address) confirmed = Math.min(confirmed, nonce);
+          else if (![...chain.txs.values()].some((r) => String(r.payload || "").slice(64, 128) === address)) {
+            confirmed = Math.min(confirmed, nonce);
+          }
+        } else {
+          confirmed = Math.min(confirmed, index);
+        }
+      }
+      if (typeof f.confirmedNonce === "number") {
+        return response({ confirmed: f.confirmedNonce, pending: f.submits });
+      }
+      return response({ confirmed, pending: f.submits });
     }
     const tx = href.match(/^\/api\/thyreos\/tx\/([0-9a-f]+)$/i);
     if (tx && f.blockTxReads) {
@@ -618,15 +654,18 @@ describe("repeat anchor questions match the earlier transaction", { timeout: 300
     assert.match(a.el("error").textContent, /couldn't confirm whether the transaction was sent/);
     f.drop = "none";
 
+    ageSavedAnchors(f);
+    const tx = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker")).tx;
+    const warned = "We couldn't confirm whether transaction " + tx + " for this stamp landed on the Thyreos testnet. It can still land. If you anchor it again, both transactions could land. Anchor it again? This sends a new transaction. Cancel sends nothing.";
     f.answer = false;
     await a.click();
-    assert.deepEqual(f.prompts, [unknownQuestion]);
+    assert.deepEqual(f.prompts, [warned]);
     assert.equal(f.submits - 1, 0);
 
     f.prompts.length = 0;
     f.answer = true;
     await a.click();
-    assert.deepEqual(f.prompts, [unknownQuestion]);
+    assert.deepEqual(f.prompts, [warned]);
     assert.equal(f.submits - 1, 1);
   });
 
@@ -714,7 +753,7 @@ describe("anchoring without Web Locks", { timeout: 30000 }, () => {
 
 describe("rewards-on wording follows the earlier transaction on chain", { timeout: 30000 }, () => {
   const unknownQuestion = (tx) =>
-    "This stamp may already have been sent as transaction " + tx + ", and we couldn't confirm its state on the Thyreos testnet. Check your earlier transactions before you continue. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+    "We couldn't confirm whether transaction " + tx + " for this stamp landed on the Thyreos testnet. It can still land. If you anchor it again, both transactions could land. Anchor it again? This sends a new transaction. Cancel sends nothing.";
   const unknownCancel = (tx) =>
     "This stamp may already have been sent as transaction " + tx + ", and we couldn't confirm its state. This stamp was not anchored again.";
   const pendingQuestion = (tx) =>
@@ -748,13 +787,19 @@ describe("rewards-on wording follows the earlier transaction on chain", { timeou
   }
 
   for (const variant of ["not stored", "stored but unreadable"]) {
-    it("rewards on, retry after a dropped connection with an unknown result asks the unconfirmed question (" + variant + ")", async () => {
+    it("rewards on, retry after a dropped connection with an unknown result checks the earlier transaction (" + variant + ")", async () => {
       const { f, a, tx } = await dropped(variant === "not stored" ? "after_unknown" : "after_included");
       f.blockTxReads = variant !== "not stored";
       unknownRewards(f);
+      ageSavedAnchors(f);
       f.answer = false;
       await a.click();
-      assert.deepEqual(f.prompts, [unknownQuestion(tx)]);
+      if (variant === "stored but unreadable") {
+        assert.deepEqual(f.prompts, []);
+        assert.match(a.el("status").textContent, /couldn't read a valid answer/);
+      } else {
+        assert.deepEqual(f.prompts, [unknownQuestion(tx)]);
+      }
       assert.equal(f.submits, 1);
     });
   }
@@ -762,6 +807,7 @@ describe("rewards-on wording follows the earlier transaction on chain", { timeou
   it("rewards on, Cancel after a dropped connection with an unknown result shows the unknown state and sends nothing", async () => {
     const { f, a, tx } = await dropped();
     unknownRewards(f);
+    ageSavedAnchors(f);
     f.answer = false;
     await a.click();
     assert.equal(a.el("status").textContent, unknownCancel(tx));
@@ -1565,5 +1611,220 @@ describe("anchor questions use the app dialog", { timeout: 30000 }, () => {
     assert.equal(f.submits, 1, a.text());
     assert.deepEqual(f.prompts, []);
     assert.equal(a.progress(), "Anchor not repeated.", a.text());
+  });
+});
+
+describe("recovering an earlier transaction from the live node response", { timeout: 30000 }, () => {
+  const READ_FAILED = "This browser couldn't read a valid answer from the Thyreos testnet, so it can't tell whether this stamp was already anchored. This attempt sent nothing. Try again when the connection works.";
+  const neverQuestion = (tx) => "Transaction " + tx + " can never land on the Thyreos testnet, because another transaction from this wallet used its transaction number. This stamp was not anchored by that transaction. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+  const unknownQuestion = (tx) => "We couldn't confirm whether transaction " + tx + " for this stamp landed on the Thyreos testnet. It can still land. If you anchor it again, both transactions could land. Anchor it again? This sends a new transaction. Cancel sends nothing.";
+
+  async function stuck(enabled, { confirmed = 1, reportFails = false } = {}) {
+    const f = await fixture(enabled);
+    const a = await f.tab();
+    const c = { old: "", reads: 0, initial: true, txFailure: null, nonceBody: undefined, landedOnRead: 0, original: null };
+    f.intercept = (href) => {
+      if (reportFails && href.includes("/submission")) return response({ error: "unavailable" }, 503);
+      const match = href.match(/^\/api\/thyreos\/tx\/([0-9a-f]+)$/i);
+      if (c.initial && f.submits === 1 && match) {
+        c.old = match[1];
+        return response({ error: "unavailable" }, 503);
+      }
+      if (/^\/api\/thyreos\/nonce\//.test(href) && c.nonceBody !== undefined) {
+        if (c.nonceBody === "fail") return response({ error: "unavailable" }, 503);
+        return response(c.nonceBody);
+      }
+      if (c.old && match && match[1] === c.old) {
+        c.reads += 1;
+        if (c.txFailure === "fail") return response({ error: "unavailable" }, 503);
+        if (c.txFailure === "malformed") return response({ tx: c.old, included: "false" });
+        if (c.txFailure === "404") return response({ error: "not found" }, 404);
+        if (c.landedOnRead && c.reads >= c.landedOnRead) return response(c.original);
+        return response({ confirmations: 0, height: 3634597, included: false, label: "probabilistic pending", tx: c.old });
+      }
+      return null;
+    };
+    await a.click();
+    assert.equal(f.submits, 1, a.text());
+    assert.ok(c.old, a.text());
+    c.initial = false;
+    f.confirmedNonce = confirmed;
+    c.original = { ...f.chain.txs.get(c.old), included: true };
+    c.wallet = a.el("wallet-address").textContent.trim().toLowerCase().replace(/^0x/, "");
+    c.key = "thyreos-abv-anchor-send:" + c.wallet + ":shared-stamp:" + "ab".repeat(32);
+    c.saved = () => JSON.stringify(
+      ["thyreos-abv-anchor-marker", "thyreos-abv-sent-stamps", "thyreos-abv-rewards-reservations", c.key]
+        .map((key) => f.localStorage.getItem(key)),
+    );
+    return { f, a, c };
+  }
+
+  it("never_lands: live response and a passed nonce offer a new send only after asking", async () => {
+    const { f, a, c } = await stuck(false, { confirmed: 1 });
+    const before = c.saved();
+    f.answer = false;
+    c.reads = 0;
+    await a.click();
+    assert.deepEqual(f.prompts, [neverQuestion(c.old)]);
+    assert.ok(c.reads >= 2, "the transaction is read again after the nonce passed");
+    assert.equal(f.submits, 1);
+    assert.equal(c.saved(), before);
+    assert.equal(a.progress(), "Anchor not repeated.", a.text());
+
+    f.answer = true;
+    await a.click();
+    assert.equal(f.submits, 2, a.text());
+    assert.equal(a.progress(), "Anchor included.", a.text());
+  });
+
+  it("never_lands: a transaction included on the second read is treated as confirmed", async () => {
+    const { f, a, c } = await stuck(false, { confirmed: 1 });
+    c.reads = 0;
+    c.landedOnRead = 2;
+    f.answer = false;
+    await a.click();
+    assert.deepEqual(f.prompts, [
+      "This stamp was already anchored as transaction " + c.old + ". Anchor it again? This sends a new transaction. Cancel sends nothing.",
+    ]);
+    assert.equal(f.submits, 1);
+  });
+
+  it("unknown after 90 seconds: live response offers a new send with the warning that both could land", async () => {
+    const { f, a, c } = await stuck(true, { confirmed: 0 });
+    ageSavedAnchors(f, 0);
+    f.answer = false;
+    await a.click();
+    assert.deepEqual(f.prompts, [unknownQuestion(c.old)]);
+    assert.equal(f.submits, 1);
+
+    c.txFailure = "404";
+    f.prompts.length = 0;
+    await a.click();
+    assert.deepEqual(f.prompts, [unknownQuestion(c.old)]);
+    assert.equal(f.submits, 1);
+
+    f.answer = true;
+    await a.click();
+    assert.equal(f.submits, 2, a.text());
+    assert.equal(a.progress(), "Anchor included.", a.text());
+  });
+
+  it("rewards on, rewarded stamp recovers from a transaction that never lands and updates saved records", async () => {
+    const { f, a, c } = await stuck(true, { confirmed: 1, reportFails: true });
+    const key = "shared-stamp:" + "ab".repeat(32);
+    const reservations = () => JSON.parse(f.localStorage.getItem("thyreos-abv-rewards-reservations") || "{}");
+    assert.ok(Object.values(reservations()).some((r) => r.anchorTx === c.old), c.saved());
+
+    f.answer = false;
+    await a.click();
+    assert.deepEqual(f.prompts, [neverQuestion(c.old)]);
+    assert.equal(f.submits, 1);
+    assert.equal(JSON.parse(f.localStorage.getItem("thyreos-abv-sent-stamps"))[key], c.old);
+
+    let atSend = null;
+    a.tab.confirm = (message) => {
+      f.prompts.push(String(message));
+      return true;
+    };
+    const previousIntercept = f.intercept;
+    f.intercept = (href, init) => previousIntercept(href, init);
+    const set = f.chain.txs.set.bind(f.chain.txs);
+    f.chain.txs.set = (tx, record) => {
+      atSend = {
+        sent: JSON.parse(f.localStorage.getItem("thyreos-abv-sent-stamps") || "{}")[key],
+        reservations: Object.values(reservations()).map((r) => r.anchorTx),
+        marker: f.localStorage.getItem("thyreos-abv-anchor-marker"),
+      };
+      return set(tx, record);
+    };
+    await a.click();
+    assert.equal(f.submits, 2, a.text());
+    assert.equal(a.progress(), "Anchor included.", a.text());
+    const next = a.el("receipt-tx").textContent;
+    assert.notEqual(next, c.old);
+    assert.ok(atSend);
+    assert.equal(atSend.sent, next);
+    assert.equal(atSend.reservations.includes(c.old), false);
+    assert.equal(String(atSend.marker || "").includes(c.old), false);
+    assert.equal(JSON.parse(f.localStorage.getItem("thyreos-abv-sent-stamps"))[key], next);
+    assert.equal(JSON.parse(f.localStorage.getItem(c.key)).tx, next);
+    assert.equal(c.saved().includes(c.old), false, c.saved());
+  });
+
+  for (const enabled of [false, true]) {
+    it("read failure means no resend, including malformed nonces and a failure after confirmation (rewards " + (enabled ? "on" : "off") + ")", async () => {
+      const { f, a, c } = await stuck(enabled, { confirmed: 1 });
+      // A rewards-on retry may save a new unused reservation before the chain
+      // read. Recovery must still leave the earlier stamp records unchanged.
+      const recoveryRecords = () => JSON.stringify(
+        ["thyreos-abv-anchor-marker", "thyreos-abv-sent-stamps", c.key]
+          .map((key) => f.localStorage.getItem(key)),
+      );
+      const before = recoveryRecords();
+      f.answer = true;
+      for (const failure of ["fail", "malformed"]) {
+        c.txFailure = failure;
+        await a.click();
+        assert.deepEqual(f.prompts, [], failure);
+        assert.equal(f.submits, 1);
+        assert.equal(a.el("status").textContent, READ_FAILED, a.text());
+      }
+      c.txFailure = null;
+      for (const bad of ["fail", { confirmed: "1", pending: 1 }, { confirmed: null, pending: 1 }, { pending: 1 }, { confirmed: -1, pending: 1 }]) {
+        c.nonceBody = bad;
+        await a.click();
+        assert.deepEqual(f.prompts, [], JSON.stringify(bad));
+        assert.equal(f.submits, 1);
+        assert.equal(a.el("status").textContent, READ_FAILED, a.text());
+      }
+      c.nonceBody = undefined;
+
+      // The user agrees, then the recheck inside the wallet lock fails.
+      a.tab.confirm = (message) => {
+        f.prompts.push(String(message));
+        c.nonceBody = "fail";
+        return true;
+      };
+      await a.click();
+      assert.deepEqual(f.prompts, [neverQuestion(c.old)]);
+      assert.equal(f.submits, 1);
+      assert.equal(a.el("status").textContent, READ_FAILED, a.text());
+      assert.equal(a.el("anchor-question").open, false);
+      assert.equal(recoveryRecords(), before);
+      if (enabled) {
+        const store = JSON.parse(f.localStorage.getItem("thyreos-abv-rewards-reservations") || "{}");
+        for (const record of Object.values(store)) {
+          assert.ok(record.anchorTx == null || record.anchorTx === c.old, JSON.stringify(record));
+        }
+      }
+    });
+  }
+
+  it("rewards off: old records without a saved nonce get the unknown warning, and a transaction that lands while confirming is not repeated", async () => {
+    const { f, a, c } = await stuck(false, { confirmed: 0 });
+    const record = JSON.parse(f.localStorage.getItem(c.key));
+    delete record.nonce;
+    f.localStorage.setItem(c.key, JSON.stringify(record));
+    const pending = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-pending") || "[]");
+    for (const entry of pending) delete entry.nonce;
+    f.localStorage.setItem("thyreos-abv-anchor-pending", JSON.stringify(pending));
+    const marker = JSON.parse(f.localStorage.getItem("thyreos-abv-anchor-marker") || "null");
+    if (marker) {
+      delete marker.nonce;
+      f.localStorage.setItem("thyreos-abv-anchor-marker", JSON.stringify(marker));
+    }
+
+    f.answer = false;
+    await a.click();
+    assert.deepEqual(f.prompts, [unknownQuestion(c.old)]);
+    assert.equal(f.submits, 1);
+
+    a.tab.confirm = () => {
+      c.landedOnRead = 1;
+      return true;
+    };
+    await a.click();
+    assert.equal(f.submits, 1, a.text());
+    assert.match(a.el("status").textContent, /already anchored/);
   });
 });

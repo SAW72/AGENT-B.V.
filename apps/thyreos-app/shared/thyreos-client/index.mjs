@@ -85,6 +85,7 @@ export {
 
 export {
   createAnchorGuard,
+  recoveryApprovalCovers,
   checkAnchorOnChain,
   checkAnchorPresence,
   AnchorGuardStopped,
@@ -92,3 +93,11 @@ export {
   DROP_TEXT,
   dropSentText,
 } from "./anchorGuard.mjs";
+
+export {
+  TX_RECOVERY_WAIT_MS,
+  classifyTx,
+  checkTxRecovery,
+  hasWaitedEnough,
+  isStrictNonce,
+} from "./txRecovery.mjs";
