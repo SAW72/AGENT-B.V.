@@ -2345,20 +2345,16 @@ async function onAnchor() {
       receipt = { tx: recoveredAnchorTx };
     } else {
       try {
-        const signingWallet = sendingWallet;
+        const signingWallet = state.wallet;
         receipt = await withWalletSendLock(signingWallet.addressHex, async () => {
-          // Read the nonce only after every earlier send for this wallet has finished.
-          let freshNonce;
-          try {
-            freshNonce = (await client.getNonce(signingWallet.addressHex)).nonce;
-          } catch (err) {
-            if (err && typeof err === "object") err.sendState = "not_sent";
-            throw err;
+          if (!state.wallet || state.wallet.addressHex !== signingWallet.addressHex) {
+            throw Object.assign(new Error("The wallet changed before sending. Nothing was sent."), { sendState: "not_sent" });
           }
+          // No nonce is passed: the client reads a fresh nonce inside this lock
+          // before signing and submitting.
           const result = await client.submitZeroAmountAnchor({
-            wallet: signingWallet,
+            wallet: state.wallet,
             commitmentHex: submitted.receipt.commitmentHex,
-            nonce: freshNonce,
             beforeSubmit: (info) => sendLease.beforeSubmit(info),
           });
           sendLease.sent(result.tx);
