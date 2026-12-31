@@ -63,6 +63,7 @@ export {
   NetworkError,
   TxMismatchError,
   createThyreosClient,
+  DEFAULT_CHAIN_REQUEST_TIMEOUT_MS,
 } from "./client.mjs";
 
 export {

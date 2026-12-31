@@ -172,6 +172,11 @@ function rewriteUrl(url) {
   return text;
 }
 
+const CHAIN_REQUEST_TIMEOUT_MS = (() => {
+  const override = Number(globalThis.THYREOS_CHAIN_REQUEST_TIMEOUT_MS);
+  return Number.isFinite(override) && override > 0 ? override : 15000;
+})();
+
 function appFetch(input, init) {
   const url = typeof input === "string" ? input : input.url;
   return fetch(rewriteUrl(url), init);
@@ -182,6 +187,7 @@ const client = createThyreosClient({
   relayBase: "",
   faucetUrl: FAUCET_DRIP_URL,
   fetchImpl: appFetch,
+  requestTimeoutMs: CHAIN_REQUEST_TIMEOUT_MS,
 });
 
 const rewards = createRewardsClient({ fetchImpl: appFetch, getWaitScope: () => state.wallet?.addressHex || "" });

@@ -58,6 +58,13 @@ export class NetworkError extends Error {
   }
 }
 
+export const DEFAULT_CHAIN_REQUEST_TIMEOUT_MS = 15000;
+
+function normalizeTimeoutMs(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 export class TxMismatchError extends Error {
   constructor(message, details = {}) {
     super(message);
@@ -238,6 +245,7 @@ export function createThyreosClient({
   fetchImpl = globalThis.fetch,
   webSocketImpl = globalThis.WebSocket,
   sessionTimeoutMs = 30000,
+  requestTimeoutMs = DEFAULT_CHAIN_REQUEST_TIMEOUT_MS,
 } = {}) {
   if (typeof fetchImpl !== "function") {
     throw new NetworkError("A fetch implementation is required.");
@@ -245,18 +253,7 @@ export function createThyreosClient({
 
   const api = trimBase(apiBase);
   const relay = trimBase(relayBase);
-
-  async function request(url, init) {
-    let response;
-    try {
-      response = await fetchImpl(url, init);
-    } catch (cause) {
-      const err = new NetworkError(`Network request failed for ${url}.`, cause);
-      if (isNodeReadUrl(url)) err.nodeConnectionFailed = true;
-      throw err;
-    }
-    return response;
-  }
+  const defaultTimeoutMs = normalizeTimeoutMs(requestTimeoutMs, DEFAULT_CHAIN_REQUEST_TIMEOUT_MS);
 
   function isNodeReadUrl(url) {
     const text = String(url);
@@ -264,22 +261,78 @@ export function createThyreosClient({
     return /^\/api\/thyreos\/(height|balance\/|nonce\/|tx\/|finality\/|block\/)/.test(text);
   }
 
-  async function getJson(url) {
-    const response = await request(url, { method: "GET", headers: { accept: "application/json" } });
-    const body = await readJson(response);
-    if (!response.ok) {
-      if (isNodeReadUrl(url) && body?.code === "node_unreachable") {
-        const err = new NetworkError(TESTNET_UNREACHABLE_TEXT);
-        err.nodeConnectionFailed = true;
-        err.connectionFailed = true;
+  function timeoutError(url, cause) {
+    const err = new NetworkError(`Network request timed out for ${url}.`, cause);
+    err.timedOut = true;
+    if (isNodeReadUrl(url)) err.nodeConnectionFailed = true;
+    return err;
+  }
+
+  async function timedRequest(url, init, consume) {
+    const timeoutMs = normalizeTimeoutMs(init?.timeoutMs, defaultTimeoutMs);
+    const controller = new AbortController();
+    const callerSignal = init?.signal;
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+      if (callerSignal.aborted) controller.abort();
+      else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+    let timer = null;
+    let expired = false;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        expired = true;
+        controller.abort();
+        reject(timeoutError(url));
+      }, timeoutMs);
+    });
+    const fetchInit = { ...(init || {}), signal: controller.signal };
+    delete fetchInit.timeoutMs;
+    try {
+      let response;
+      try {
+        response = await Promise.race([
+          Promise.resolve().then(() => fetchImpl(url, fetchInit)),
+          timeoutPromise,
+        ]);
+      } catch (cause) {
+        if (expired || cause?.timedOut) throw cause?.timedOut ? cause : timeoutError(url, cause);
+        const err = new NetworkError(`Network request failed for ${url}.`, cause);
+        if (isNodeReadUrl(url)) err.nodeConnectionFailed = true;
         throw err;
       }
-      throw new BadResponseError(body.error || `Request failed with HTTP ${response.status}.`, {
-        status: response.status,
-        body,
-      });
+      try {
+        return await Promise.race([
+          Promise.resolve().then(() => consume(response)),
+          timeoutPromise,
+        ]);
+      } catch (cause) {
+        if (expired || cause?.timedOut) throw cause?.timedOut ? cause : timeoutError(url, cause);
+        throw cause;
+      }
+    } finally {
+      clearTimeout(timer);
+      if (callerSignal) callerSignal.removeEventListener("abort", onCallerAbort);
     }
-    return body;
+  }
+
+  async function getJson(url) {
+    return timedRequest(url, { method: "GET", headers: { accept: "application/json" } }, async (response) => {
+      const body = await readJson(response);
+      if (!response.ok) {
+        if (isNodeReadUrl(url) && body?.code === "node_unreachable") {
+          const err = new NetworkError(TESTNET_UNREACHABLE_TEXT);
+          err.nodeConnectionFailed = true;
+          err.connectionFailed = true;
+          throw err;
+        }
+        throw new BadResponseError(body.error || `Request failed with HTTP ${response.status}.`, {
+          status: response.status,
+          body,
+        });
+      }
+      return body;
+    });
   }
 
   async function getHeight() {
@@ -336,20 +389,21 @@ export function createThyreosClient({
 
   async function requestFaucetDrip(address) {
     const addr = normalizeAddress(address);
-    const response = await request(faucetUrl, {
+    return timedRequest(faucetUrl, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify({ address: addr }),
+    }, async (response) => {
+      const body = await readJson(response);
+      if (!response.ok || body.ok === false) {
+        throw new SubmitRejectedError(faucetFriendlyMessage(body), {
+          status: response.status,
+          body,
+          code: body.error || "",
+        });
+      }
+      return body;
     });
-    const body = await readJson(response);
-    if (!response.ok || body.ok === false) {
-      throw new SubmitRejectedError(faucetFriendlyMessage(body), {
-        status: response.status,
-        body,
-        code: body.error || "",
-      });
-    }
-    return body;
   }
 
   async function fetchChallenge() {
