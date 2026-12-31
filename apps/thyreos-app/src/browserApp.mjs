@@ -183,10 +183,71 @@ const client = createThyreosClient({
 
 const rewards = createRewardsClient({ fetchImpl: appFetch, getWaitScope: () => state.wallet?.addressHex || "" });
 const submitGate = createAgentBvSubmitGate();
+function askAnchorQuestion(text) {
+  const dialog = document.getElementById("anchor-question");
+  const label = document.getElementById("anchor-question-text");
+  const yes = document.getElementById("anchor-question-yes");
+  const cancel = document.getElementById("anchor-question-cancel");
+  // Without the app's own dialog, cancel. Never fall back to a native question.
+  if (!dialog || typeof dialog.showModal !== "function" || !label || !yes || !cancel) {
+    return Promise.resolve(false);
+  }
+  label.textContent = text;
+  return new Promise((resolve) => {
+    let done = false;
+    const listeners = [];
+    const listen = (target, type, handler) => {
+      if (target && typeof target.addEventListener === "function") {
+        target.addEventListener(type, handler);
+        listeners.push([target, type, handler]);
+      }
+    };
+    const finish = (answer) => {
+      if (done) return;
+      done = true;
+      for (const [target, type, handler] of listeners) target.removeEventListener(type, handler);
+      try {
+        if (typeof dialog.close === "function") dialog.close();
+      } catch {
+        // The answer still resolves and the caller releases its lock.
+      }
+      resolve(answer);
+    };
+    const onEscape = (event) => {
+      if (event?.key === "Escape" || event?.key === "Esc") {
+        event.preventDefault?.();
+        finish(false);
+      }
+    };
+    listen(yes, "click", () => finish(true));
+    listen(cancel, "click", () => finish(false));
+    listen(dialog, "cancel", (event) => {
+      event?.preventDefault?.();
+      finish(false);
+    });
+    listen(dialog, "close", () => {
+      // A queued close event from an earlier question must not cancel a new one.
+      if (dialog.open === true) return;
+      finish(false);
+    });
+    listen(dialog, "keydown", onEscape);
+    listen(document, "keydown", onEscape);
+    listen(globalThis, "pagehide", () => finish(false));
+    try {
+      dialog.showModal();
+    } catch {
+      finish(false);
+    }
+  });
+}
+
 const anchorGuard = createAnchorGuard({
   namespace: "thyreos-abv",
   client,
-  confirm: (message) => globalThis.confirm(message),
+  confirm: (message) => askAnchorQuestion(message),
+  strictPersistence: true,
+  asyncConfirmation: true,
+  saveFailedText: messageFor("SAVE_FAILED_BEFORE_SEND"),
 });
 
 const rewardWatcher = createRewardStatusWatcher({
@@ -1193,9 +1254,9 @@ function showRateLimit(err) {
 }
 
 // Ask whether to anchor without a reward during the wait. Keep the saved key.
-function chooseUnrewardedDuringWait(err) {
+async function chooseUnrewardedDuringWait(err) {
   const text = rateLimitText(err);
-  if (globalThis.confirm(rateLimitText(err, "RESERVATION_RATE_LIMITED_CONFIRM")) !== true) {
+  if (await askAnchorQuestion(rateLimitText(err, "RESERVATION_RATE_LIMITED_CONFIRM")) !== true) {
     showRateLimit(err);
     throw Object.assign(new Error(text), { friendly: text, stopAnchor: true, rateLimitMessage: text });
   }
@@ -1850,6 +1911,11 @@ function showUnconfirmedRewardChainState(chainState) {
   else if (chainState === "included") els.rewardsState.textContent = anchored;
 }
 
+function saveFailedBeforeSend() {
+  const text = messageFor("SAVE_FAILED_BEFORE_SEND");
+  return Object.assign(new Error(text), { friendly: text, sendState: "not_sent", storageFailure: true });
+}
+
 async function onAnchor() {
   if (state.busy) return;
   if (!state.wallet) {
@@ -1911,7 +1977,7 @@ async function onAnchor() {
     const deferToGuard = Boolean(maybeUnsaved && sharedRecord.ok && sharedRecord.record);
     if (
       maybeUnsaved && !deferToGuard &&
-      globalThis.confirm(messageFor(marker.unsaved === true
+      await askAnchorQuestion(messageFor(marker.unsaved === true
         ? "STORAGE_MAYBE_ANCHORED_WARNING"
         : "UNKNOWN_MARKER_RETRY_WARNING")) !== true
     ) {
@@ -1919,7 +1985,7 @@ async function onAnchor() {
       els.anchorProgress.textContent = "Anchor not repeated.";
       return;
     }
-    if (unsaved && globalThis.confirm(messageFor("STORAGE_FULL_RETRY_WARNING", AGENT_BV_NOUNS, { tx: unsaved.tx })) !== true) {
+    if (unsaved && await askAnchorQuestion(messageFor("STORAGE_FULL_RETRY_WARNING", AGENT_BV_NOUNS, { tx: unsaved.tx })) !== true) {
       setStatus(messageFor("STORAGE_FULL", AGENT_BV_NOUNS, { tx: unsaved.tx }));
       els.anchorProgress.textContent = "Anchor not repeated.";
       return;
@@ -2028,7 +2094,7 @@ async function onAnchor() {
                   if (previousUnrewarded) {
                     showRateLimit(err);
                   } else {
-                    chooseUnrewardedDuringWait(err);
+                    await chooseUnrewardedDuringWait(err);
                     savedWithoutReward = true;
                     if (els.rewardsState) els.rewardsState.textContent = messageFor("SAVED_WITHOUT_REWARD_NEW");
                   }
@@ -2037,7 +2103,7 @@ async function onAnchor() {
                     (err?.code === "cap_reached" && err?.skipped) ||
                     (reservationFailureIsDefinite(err) && ![404, 410].includes(Number(err.status)));
                   if (!definite && err?.code !== "first_action_in_progress") {
-                    const goOn = globalThis.confirm(messageFor("RESERVATION_UNCONFIRMED"));
+                    const goOn = await askAnchorQuestion(messageFor("RESERVATION_UNCONFIRMED"));
                     if (!goOn) {
                       if (els.rewardsState) els.rewardsState.textContent = messageFor("STATE_UNCONFIRMED");
                       throw stopWithoutAnchor();
@@ -2083,13 +2149,13 @@ async function onAnchor() {
           if (activeReservation.anchorCommitment) commitmentHex = activeReservation.anchorCommitment;
         } else if (err?.registrationRateLimited) {
           if (!previousUnrewarded) {
-            chooseUnrewardedDuringWait(err);
+            await chooseUnrewardedDuringWait(err);
             savedWithoutReward = true;
           }
         } else if (reservationUncertain(err)) {
           // No reservation was confirmed and nothing was anchored yet. Ask before
           // saving the stamp without a reward.
-          const goOn = globalThis.confirm(messageFor("RESERVATION_UNCONFIRMED"));
+          const goOn = await askAnchorQuestion(messageFor("RESERVATION_UNCONFIRMED"));
           if (!goOn) throw stopWithoutAnchor();
           savedWithoutReward = true;
           if (activeReservation && loadReservationRecord(activeReservation.body)) {
@@ -2135,7 +2201,7 @@ async function onAnchor() {
     if (!recoveredAnchorTx && previousUnrewarded) {
       if (state.rewardsAction?.actionId) {
         // A new reservation is available. Anchor again only with the user's agreement.
-        const again = globalThis.confirm(
+        const again = await askAnchorQuestion(
           messageFor("ALREADY_ANCHORED_RETRY_WARNING", AGENT_BV_NOUNS, { tx: previousUnrewarded }),
         );
         if (again !== true) {
@@ -2223,7 +2289,7 @@ async function onAnchor() {
             cancelled = "UNKNOWN_CHAIN_NOT_REPEATED";
           }
         }
-        const again = globalThis.confirm(
+        const again = await askAnchorQuestion(
           messageFor(warning, AGENT_BV_NOUNS, { tx: knowledge.tx }),
         );
         if (again !== true) {
@@ -2260,7 +2326,7 @@ async function onAnchor() {
           : markerWithoutHash && currentMarker.unsaved === true
             ? "STORAGE_MAYBE_ANCHORED_WARNING"
             : "UNKNOWN_MARKER_RETRY_WARNING";
-        if (!inFlight && globalThis.confirm(messageFor(uncertainWarning)) !== true) {
+        if (!inFlight && await askAnchorQuestion(messageFor(uncertainWarning)) !== true) {
           setStatus("");
           els.anchorProgress.textContent = "Anchor not repeated.";
           return;
@@ -2313,6 +2379,10 @@ async function onAnchor() {
         legacy,
         label: els.botId.value,
       });
+      if (!sendLease.proceed && sendLease.reason === "save") {
+        sendLease = null;
+        throw saveFailedBeforeSend();
+      }
       if (!sendLease.proceed) {
         const previousTx = sendLease.presence?.tx || sendLease.previous?.tx || "";
         const text = previousTx && sendLease.presence?.state === "included"
@@ -2324,11 +2394,7 @@ async function onAnchor() {
         return;
       }
       const markerSaved = writeAnchorMarker({ botId: markerBotId, fingerprint: originalFingerprint, tx: null, attempt: markerAttempt });
-      if (!markerSaved && !repeatApproved && globalThis.confirm(messageFor("STORAGE_MAYBE_ANCHORED_WARNING")) !== true) {
-        setStatus("");
-        els.anchorProgress.textContent = "Anchor not repeated.";
-        return;
-      }
+      if (!markerSaved) throw saveFailedBeforeSend();
     }
     let submitted = { receipt: { commitmentHex } };
     if (!recoveredAnchorTx) {
@@ -2355,7 +2421,12 @@ async function onAnchor() {
           const result = await client.submitZeroAmountAnchor({
             wallet: state.wallet,
             commitmentHex: submitted.receipt.commitmentHex,
-            beforeSubmit: (info) => sendLease.beforeSubmit(info),
+            beforeSubmit: (info) => {
+              sendLease.beforeSubmit(info);
+              // Check storage again just before sending, after any wait for the wallet lock.
+              const savedMarker = ownMarker();
+              if (!savedMarker || !updateAnchorMarker(savedMarker, {})) throw saveFailedBeforeSend();
+            },
           });
           sendLease.sent(result.tx);
           sendLease = null;
@@ -2568,6 +2639,15 @@ async function onAnchor() {
       setError("");
       setStatus("Transaction " + acceptedTx + " was sent. We couldn't confirm yet whether it landed in a block. Look it up before anchoring this stamp again.");
       els.anchorProgress.textContent = "Waiting for the transaction to land in a block...";
+      return;
+    }
+    if (err?.storageFailure && err?.sendState === "not_sent") {
+      const text = messageFor("SAVE_FAILED_BEFORE_SEND");
+      setError(text);
+      failStatus(text);
+      anchorDidNotFinish = true;
+      els.anchorProgress.textContent = text;
+      if (state.rewardsEnabled && els.rewardsState) els.rewardsState.textContent = text;
       return;
     }
     setError(friendlyError(err));

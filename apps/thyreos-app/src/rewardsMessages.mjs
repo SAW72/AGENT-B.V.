@@ -39,6 +39,8 @@ export const REWARD_MESSAGE_TEXT = Object.freeze({
     "We couldn't confirm the reward state with the rewards service. Try again in a minute.",
   STORAGE_FULL:
     "The {item} was {anchored}, but it couldn't be saved in this browser because browser storage is full. Keep this transaction hash: {tx}",
+  SAVE_FAILED_BEFORE_SEND:
+    "This browser couldn't save a record of this {item}. This attempt sent nothing.",
   STORAGE_FULL_RETRY_WARNING:
     "This {item} was already {anchored} as transaction {tx}, but it couldn't be saved in this browser. {Anchor} it again? This sends a new transaction. Cancel sends nothing.",
   FIRST_REWARD_PENDING_WARNING:

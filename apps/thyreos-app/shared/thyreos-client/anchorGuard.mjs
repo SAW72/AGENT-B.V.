@@ -143,6 +143,9 @@ export function createAnchorGuard({
   client,
   confirm = (message) => globalThis.confirm(message),
   nouns = {},
+  strictPersistence = false,
+  asyncConfirmation = false,
+  saveFailedText = "",
 } = {}) {
   const getStorage = () => (storage !== undefined ? storage : globalThis.localStorage);
   const getLocks = () => (locks !== undefined ? locks : globalThis.navigator?.locks);
@@ -240,9 +243,14 @@ export function createAnchorGuard({
       const wantsPrompt = Boolean(prompt) && !approvalCovers;
       if (wantsPrompt) {
         const text = fill(prompt, nouns, { tx: presence.tx || previous?.tx || "" });
-        if (confirm(text) !== true) {
+        const answer = asyncConfirmation ? await confirm(text) : confirm(text);
+        if (answer !== true) {
           end();
           return { proceed: false, previous, presence, release: end };
+        }
+        if (asyncConfirmation && read(owner, stamp).raw !== previousRaw) {
+          end();
+          return { proceed: false, reason: "changed", previous, presence, release: end };
         }
       }
 
@@ -252,9 +260,14 @@ export function createAnchorGuard({
           "This browser can't coordinate with other tabs, so it can't be sure another tab isn't sending this {item}. Check your other tabs. {Anchor} it anyway? This sends a new transaction. Cancel sends nothing.",
           nouns,
         );
-        if (confirm(text) !== true) {
+        const answer = asyncConfirmation ? await confirm(text) : confirm(text);
+        if (answer !== true) {
           end();
           return { proceed: false, previous, presence, release: end };
+        }
+        if (asyncConfirmation && read(owner, stamp).raw !== previousRaw) {
+          end();
+          return { proceed: false, reason: "changed", previous, presence, release: end };
         }
       }
 
@@ -288,6 +301,11 @@ export function createAnchorGuard({
       try {
         write();
       } catch {
+        if (strictPersistence) {
+          restore();
+          end();
+          return { proceed: false, reason: "save", previous, presence, release: end };
+        }
         if (!approved) {
           const text = fill(
             "This browser couldn't save that this {item} is being sent. If you continue and the page closes, it may not remember this transaction. {Anchor} it anyway? This sends a new transaction. Cancel sends nothing.",
@@ -319,7 +337,9 @@ export function createAnchorGuard({
             write();
           } catch (err) {
             if (!storageApproved) {
-              throw Object.assign(new Error("This browser couldn't save the transaction before sending it. Nothing was sent."), {
+              throw Object.assign(new Error(strictPersistence && saveFailedText
+                ? saveFailedText
+                : "This browser couldn't save the transaction before sending it. Nothing was sent."), {
                 sendState: "not_sent",
                 storageFailure: true,
               });

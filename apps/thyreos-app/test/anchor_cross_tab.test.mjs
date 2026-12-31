@@ -922,7 +922,7 @@ describe("rewards-on wording follows the earlier transaction on chain", { timeou
     assert.equal(f.submits, 1);
   });
 
-  it("failing to save that the stamp is being sent warns that continuing sends a new transaction", async () => {
+  it("failing to save that the stamp is being sent stops and sends nothing", async () => {
     const f = await fixture(false);
     const original = f.localStorage.setItem.bind(f.localStorage);
     f.localStorage.setItem = (key, value) => {
@@ -932,9 +932,8 @@ describe("rewards-on wording follows the earlier transaction on chain", { timeou
     const a = await f.tab();
     f.answer = false;
     await a.click();
-    assert.deepEqual(f.prompts, [
-      "This browser couldn't save that this stamp is being sent. If you continue and the page closes, it may not remember this transaction. Anchor it anyway? This sends a new transaction. Cancel sends nothing.",
-    ]);
+    assert.deepEqual(f.prompts, []);
+    assert.equal(a.el("status").textContent, "This browser couldn't save a record of this stamp. This attempt sent nothing.");
     assert.equal(f.submits, 0);
   });
 
@@ -955,7 +954,7 @@ describe("rewards-on wording follows the earlier transaction on chain", { timeou
 
 describe("Cancel when browser storage is full", { timeout: 30000 }, () => {
   for (const enabled of [false, true]) {
-    it("Cancel after the anchor marker cannot be saved clears the checking status (" + (enabled ? "rewards on" : "rewards off") + ")", async () => {
+    it("an anchor marker that cannot be saved replaces the checking status and sends nothing (" + (enabled ? "rewards on" : "rewards off") + ")", async () => {
       const f = await fixture(enabled);
       const a = await f.tab();
       const original = f.localStorage.setItem.bind(f.localStorage);
@@ -963,19 +962,14 @@ describe("Cancel when browser storage is full", { timeout: 30000 }, () => {
         if (key === "thyreos-abv-anchor-marker") throw new Error("QuotaExceededError");
         return original(key, value);
       };
-      const statusAtPrompt = [];
       a.tab.confirm = (message) => {
         f.prompts.push(String(message));
-        statusAtPrompt.push(a.el("status").textContent);
-        return false;
+        return true;
       };
       await a.click();
-      assert.deepEqual(f.prompts, [
-        "Browser storage is full, so this browser cannot tell whether this stamp was already anchored. Check your earlier transactions before you continue. Anchor it anyway? This sends a new transaction. Cancel sends nothing.",
-      ]);
-      assert.deepEqual(statusAtPrompt, ["Checking the Thyreos testnet..."]);
-      assert.equal(a.el("status").textContent, "");
-      assert.equal(a.progress(), "Anchor not repeated.");
+      assert.deepEqual(f.prompts, []);
+      assert.equal(a.el("status").textContent, "This browser couldn't save a record of this stamp. This attempt sent nothing.");
+      assert.equal(a.progress(), "This browser couldn't save a record of this stamp. This attempt sent nothing.");
       assert.equal(f.submits, 0);
       assert.equal(countChainSubmissions(f.chain), 0);
     });
@@ -1365,5 +1359,211 @@ describe("wallet-level ordering of sends across tabs", { timeout: 30000 }, () =>
     assert.equal(b.el("error").textContent, "");
     assert.equal(f.accepted.length, 2);
     assert.deepEqual(f.prompts, []);
+  });
+});
+
+const SAVE_FAILED = "This browser couldn't save a record of this stamp. This attempt sent nothing.";
+
+function failAnchorSave(f, kind) {
+  const original = f.localStorage.setItem.bind(f.localStorage);
+  const state = { failed: 0, markerWrites: 0, restore() { f.localStorage.setItem = original; } };
+  f.localStorage.setItem = (key, value) => {
+    const k = String(key);
+    let fail = false;
+    if (k === "thyreos-abv-anchor-marker") state.markerWrites += 1;
+    if (kind === "guard") fail = k.startsWith("thyreos-abv-anchor-send:");
+    if (kind === "pending") fail = k === "thyreos-abv-anchor-pending";
+    if (kind === "marker") fail = k === "thyreos-abv-anchor-marker";
+    if (kind === "guard before submit") fail = k.startsWith("thyreos-abv-anchor-send:") && Boolean(JSON.parse(value).tx);
+    if (kind === "pending before submit") fail = k === "thyreos-abv-anchor-pending" && JSON.parse(value).some((e) => e.tx && e.status === "sending");
+    if (kind === "marker before submit") fail = k === "thyreos-abv-anchor-marker" && state.markerWrites > 1;
+    if (fail) {
+      state.failed += 1;
+      throw Object.assign(new Error("quota"), { name: "QuotaExceededError" });
+    }
+    return original(key, value);
+  };
+  return state;
+}
+
+const saveKinds = ["guard", "pending", "marker", "guard before submit", "pending before submit", "marker before submit"];
+
+describe("failed anchor saves stop before sending", { timeout: 30000 }, () => {
+  for (const enabled of [false, true]) {
+    it("a failed first save sends nothing even when continuing is accepted (rewards " + (enabled ? "on" : "off") + ")", async () => {
+      for (const kind of saveKinds) {
+        // Each subcase uses its own fixture and restores storage afterward.
+        const f = await fixture(enabled);
+        const a = await f.tab();
+        f.answer = true;
+        const failure = failAnchorSave(f, kind);
+        await a.click();
+        assert.ok(failure.failed > 0, kind);
+        assert.equal(f.submits, 0, kind + ": " + a.text());
+        assert.equal(countChainSubmissions(f.chain), 0, kind);
+        assert.equal(a.el("status").textContent, SAVE_FAILED, kind + ": " + a.text());
+        assert.equal(a.el("error").textContent, SAVE_FAILED, kind);
+        assert.deepEqual(f.prompts, [], kind);
+        failure.restore();
+        await a.click();
+        assert.equal(f.submits, 1, kind + " retry: " + a.text());
+        const app = apps.pop();
+        app.document.hidden = true;
+        if (restoreEnv) restoreEnv();
+        restoreEnv = null;
+      }
+    });
+
+    it("an already-approved extra anchor sends nothing if saving fails (rewards " + (enabled ? "on" : "off") + ")", async () => {
+      for (const kind of saveKinds) {
+        const f = await fixture(enabled);
+        const a = await f.tab();
+        await a.click();
+        assert.equal(f.submits, 1, a.text());
+        const wallet = a.el("wallet-address").textContent.trim().toLowerCase().replace(/^0x/, "");
+        const key = "thyreos-abv-anchor-send:" + wallet + ":shared-stamp:" + "ab".repeat(32);
+        const previous = f.localStorage.getItem(key);
+        assert.ok(previous, kind);
+        let failure = null;
+        const questions = [];
+        const approve = (message) => {
+          questions.push(String(message));
+          if (!failure) failure = failAnchorSave(f, kind);
+          return true;
+        };
+        a.tab.confirm = approve;
+        await a.click();
+        assert.equal(questions.length, 1, kind + ": " + JSON.stringify(questions) + "\n" + a.text());
+        assert.ok(failure && failure.failed > 0, kind);
+        assert.equal(f.submits, 1, kind + ": " + a.text());
+        assert.equal(countChainSubmissions(f.chain), 1, kind);
+        assert.equal(a.el("status").textContent, SAVE_FAILED, kind + ": " + a.text());
+        const retained = f.localStorage.getItem(key);
+        assert.ok(retained, kind + ": the next attempt must still ask");
+        if (kind !== "guard before submit") assert.equal(retained, previous, kind);
+        failure.restore();
+        const app = apps.pop();
+        app.document.hidden = true;
+        if (restoreEnv) restoreEnv();
+        restoreEnv = null;
+      }
+    });
+  }
+});
+
+describe("anchor questions use the app dialog", { timeout: 30000 }, () => {
+  async function openQuestion(a, f) {
+    let finished = false;
+    const running = a.click().then(() => { finished = true; }, (err) => { finished = true; throw err; });
+    running.catch(() => {});
+    await waitFor(() => finished || a.el("anchor-question")?.open === true);
+    assert.equal(a.el("anchor-question")?.open, true, "app dialog should open: " + a.text() + " native: " + JSON.stringify(f.prompts));
+    return { running };
+  }
+  function dispatch(target, type, event = {}) {
+    for (const handler of [...(target?.listeners?.[type] || [])]) {
+      handler({ type, preventDefault() {}, ...event });
+    }
+  }
+  function manual(a, f) {
+    const native = [];
+    a.document.manualAnchorDialog = true;
+    a.tab.confirm = (message) => {
+      native.push(String(message));
+      f.prompts.push(String(message));
+      return false;
+    };
+    return native;
+  }
+
+  for (const enabled of [false, true]) {
+    it("repeat anchor asks in the app dialog, Escape cancels, and Yes sends (rewards " + (enabled ? "on" : "off") + ")", async () => {
+      const f = await fixture(enabled);
+      const a = await f.tab();
+      await a.click();
+      await f.save(a);
+      const b = await f.tab("unlock");
+      const native = manual(a, f);
+      const nativeB = manual(b, f);
+
+      const first = await openQuestion(a, f);
+      assert.match(a.el("anchor-question-text").textContent, /Anchor it again\?/);
+      assert.equal(f.submits, 1);
+      dispatch(a.el("anchor-question"), "cancel");
+      await first.running;
+      assert.equal(a.el("anchor-question").open, false);
+      assert.equal(f.submits, 1);
+      assert.equal(a.progress(), "Anchor not repeated.", a.text());
+
+      const second = await openQuestion(a, f);
+      dispatch(a.document, "keydown", { key: "Escape" });
+      await second.running;
+      assert.equal(a.el("anchor-question").open, false);
+      assert.equal(f.submits, 1);
+
+      const third = await openQuestion(a, f);
+      await a.el("anchor-question-cancel").click();
+      await third.running;
+      assert.equal(f.submits, 1);
+
+      // Another tab can acquire the released per-stamp lock.
+      const other = await openQuestion(b, f);
+      await b.el("anchor-question-yes").click();
+      await other.running;
+      assert.equal(f.submits, 2, b.text());
+      assert.equal(b.progress(), "Anchor included.", b.text());
+      assert.deepEqual(native, []);
+      assert.deepEqual(nativeB, []);
+    });
+  }
+
+  it("without navigator.locks the app dialog asks first and Escape sends nothing", async () => {
+    const f = await fixture(false);
+    Object.defineProperty(globalThis.navigator, "locks", { configurable: true, value: undefined });
+    const a = await f.tab();
+    const native = manual(a, f);
+    const first = await openQuestion(a, f);
+    assert.match(a.el("anchor-question-text").textContent, /can't coordinate with other tabs/);
+    dispatch(a.el("anchor-question"), "keydown", { key: "Escape" });
+    await first.running;
+    assert.equal(f.submits, 0);
+
+    const second = await openQuestion(a, f);
+    await a.el("anchor-question-yes").click();
+    await second.running;
+    assert.equal(f.submits, 1, a.text());
+    assert.deepEqual(native, []);
+  });
+
+  it("rewards reservation questions use the app dialog and closing cancels", async () => {
+    const f = await fixture(true);
+    const a = await f.tab();
+    const native = manual(a, f);
+    f.intercept = async (href, init) => {
+      if (href.includes("/api/rewards/actions") && String(init.method || "GET").toUpperCase() === "POST" && /\/api\/rewards\/actions$/.test(href)) {
+        return response({ error: "unavailable" }, 503);
+      }
+      return null;
+    };
+    const first = await openQuestion(a, f);
+    assert.equal(a.el("anchor-question-text").textContent,
+      "The rewards service did not confirm a reservation for this stamp. Anchor it without a reward?");
+    a.el("anchor-question").close();
+    await first.running;
+    assert.equal(f.submits, 0);
+    assert.deepEqual(native, []);
+  });
+
+  it("anchor questions cancel without a native dialog when the app dialog is unavailable", async () => {
+    const f = await fixture(false);
+    const a = await f.tab();
+    await a.click();
+    f.answer = true;
+    const dialog = a.el("anchor-question");
+    if (dialog) delete dialog.showModal;
+    await a.click();
+    assert.equal(f.submits, 1, a.text());
+    assert.deepEqual(f.prompts, []);
+    assert.equal(a.progress(), "Anchor not repeated.", a.text());
   });
 });

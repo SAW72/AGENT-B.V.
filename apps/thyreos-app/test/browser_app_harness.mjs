@@ -210,6 +210,39 @@ function createDocument() {
     if (textMatch) node.textContent = textMatch[1].trim();
     elements.set(id, node);
   }
+  const anchorDialog = elements.get("anchor-question");
+  if (anchorDialog) {
+    anchorDialog.tagName = "DIALOG";
+    anchorDialog.open = false;
+    anchorDialog.showModal = () => {
+      anchorDialog.open = true;
+      if (document.manualAnchorDialog) return;
+      queueMicrotask(async () => {
+        if (!anchorDialog.open) return;
+        const text = elements.get("anchor-question-text").textContent;
+        let answer = false;
+        try {
+          answer = typeof document.answerAnchorDialog === "function"
+            ? await document.answerAnchorDialog(text) === true
+            : (document.testTab ? document.testTab.confirm : globalThis.confirm)(text) === true;
+        } catch {
+          answer = false;
+        }
+        if (!anchorDialog.open) return;
+        await elements.get(answer ? "anchor-question-yes" : "anchor-question-cancel").click();
+      });
+    };
+    anchorDialog.close = () => {
+      if (!anchorDialog.open) return;
+      anchorDialog.open = false;
+      queueMicrotask(() => {
+        for (const handler of [...(anchorDialog.listeners.close || [])]) {
+          handler({ type: "close", target: anchorDialog });
+        }
+      });
+    };
+  }
+
   const progress = elements.get("progress");
   for (const step of [1, 2, 3, 4]) {
     const item = new FakeElement("li", document);
@@ -461,6 +494,7 @@ async function loadBrowserApp({ rewardsEnabled = false, sessionStorage, chain = 
       location: globalThis.location,
       confirm: () => true,
     };
+    document.testTab = tab;
     tabGlobal = "__abvTestTab" + (++isolatedTabCount) + "_" + Math.random().toString(36).slice(2);
     globalThis[tabGlobal] = new Proxy({}, {
       get(_, key) {

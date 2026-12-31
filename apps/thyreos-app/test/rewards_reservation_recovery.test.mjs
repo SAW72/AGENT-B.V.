@@ -1475,7 +1475,7 @@ describe("storage full across reload and expiry boundary", () => {
     }
   });
 
-  it("Q8-marker: when even the marker cannot be written, anchoring asks first", async () => {
+  it("Q8-marker: when even the marker cannot be written, anchoring stops and sends nothing", async () => {
     const svc = await startRealService();
     const chain = createChainMock({ rewardsEnabled: true });
     wireAppToService(chain, svc);
@@ -1491,10 +1491,14 @@ describe("storage full across reload and expiry boundary", () => {
       const seen = [];
       globalThis.confirm = (m) => { seen.push(m); return false; };
       await anchor(app, "q8m-bot", "96".repeat(32));
-      assert.equal(seen.length, 1, JSON.stringify(seen));
-      assert.match(seen[0], /cannot tell whether this stamp was already anchored/);
-      assert.equal(chain.txs.size, 0, "declining anchors nothing");
+      assert.deepEqual(seen, []);
+      assert.equal(chain.txs.size, 0);
+      assert.equal(app.document.getElementById("status").textContent, "This browser couldn't save a record of this stamp. This attempt sent nothing.");
       globalThis.confirm = (m) => { seen.push(m); return true; };
+      await anchor(app, "q8m-bot", "96".repeat(32));
+      assert.deepEqual(seen, []);
+      assert.equal(chain.txs.size, 0);
+      localStorage.setItem = orig;
       await anchor(app, "q8m-bot", "96".repeat(32));
       assert.equal(chain.txs.size, 1);
     } finally {
