@@ -84,6 +84,8 @@ export const REWARD_MESSAGE_TEXT = Object.freeze({
     "Transaction {tx} for this {item} is still pending. This {item} was not {anchored} again.",
   UNKNOWN_MARKER_RETRY_WARNING:
     "This {item} may already have been sent, and we couldn't confirm its state on the " + THYREOS_NETWORK.name + ". Check your earlier transactions before you continue. {Anchor} it again? This sends a new transaction. Cancel sends nothing.",
+  UNREADABLE_DATA_RETRY_WARNING:
+    "This browser couldn't read the saved data for this {item}. This {item} may already have been sent, and we couldn't confirm its state on the " + THYREOS_NETWORK.name + ". Check your earlier transactions before you continue. {Anchor} it again? This sends a new transaction. Cancel sends nothing.",
   UNKNOWN_CHAIN_RETRY_WARNING:
     "This {item} may already have been sent as transaction {tx}, and we couldn't confirm its state on the " + THYREOS_NETWORK.name + ". Check your earlier transactions before you continue. {Anchor} it again? This sends a new transaction. Cancel sends nothing.",
   UNKNOWN_CHAIN_NOT_REPEATED:

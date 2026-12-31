@@ -1176,7 +1176,7 @@ describe("security items on Agent BV", () => {
       await anchor(app, "s2-lost", "51".repeat(32));
       svc.faults.dropAllRepliesFor = null;
       await anchor(app, "s2-next", "52".repeat(32));
-            assert.match(rewardsText(app), /An earlier stamp lost its reward: stamp s2-lost/);
+            assert.match(rewardsText(app), /An earlier stamp lost its reward: stamp with Bot ID s2-lost\./);
     } finally {
       await app.cleanup();
     }
@@ -2483,7 +2483,7 @@ describe("Agent BV follow-up on 9b71e00", () => {
     };
   }
 
-  const MAYBE = /cannot tell whether this stamp was already anchored/;
+  const MAYBE = /^This browser couldn't read the saved data for this stamp\. This stamp may already have been sent, and we couldn't confirm its state on the Thyreos testnet\./;
 
   for (const reload of [false, true]) {
     it("ITEM5: lost submission reply, other stamp, then original sends nothing" + (reload ? " after reload" : ""), async () => {
@@ -2584,7 +2584,7 @@ describe("Agent BV follow-up on 9b71e00", () => {
       }
       t.localStorage.setItem(REWARDS_RESERVATION_STORE_KEY, JSON.stringify(store));
       await anchor(t.app, "item8-b", "b8".repeat(32));
-      assert.match(rewardsText(t.app), /An earlier stamp lost its reward: stamp item8-a/, rewardsText(t.app));
+      assert.match(rewardsText(t.app), /An earlier stamp lost its reward: stamp with Bot ID item8-a\./, rewardsText(t.app));
     } finally { Date.now = realNow; await t.app.cleanup(); }
   });
 
@@ -2676,7 +2676,7 @@ describe("anchor send rule paths", () => {
       },
     };
   }
-  const MAYBE = /cannot tell whether this stamp was already anchored/;
+  const MAYBE = /^This browser couldn't read the saved data for this stamp\. This stamp may already have been sent, and we couldn't confirm its state on the Thyreos testnet\./;
 
   for (const reload of [false, true]) {
     it("RULE-set-aside: set-aside reservation data asks before sending" + (reload ? " after reload" : ""), async () => {

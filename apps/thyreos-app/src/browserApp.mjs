@@ -1249,7 +1249,7 @@ async function checkExpiredReplay(actionId) {
 
 function earlierLabel(body) {
   const botId = body?.details?.botId;
-  return botId ? AGENT_BV_NOUNS.item + " " + botId : "an earlier " + AGENT_BV_NOUNS.item;
+  return botId ? "stamp with Bot ID " + botId : "an earlier " + AGENT_BV_NOUNS.item;
 }
 
 function earlierRecordsForWallet(currentIds) {
@@ -1981,6 +1981,7 @@ async function onAnchor() {
             els.rewardsState.textContent = messageFor("SAVED_WITHOUT_REWARD_NEW");
           } else if (recoveredAnchorTx && reservationUncertain(err)) {
             els.rewardsState.textContent = messageFor("REPORT_UNCONFIRMED");
+            if (refusalAttempt) refusalAttempt.anchoredMessage = true;
           } else if (err?.code === "first_action_in_progress") {
             els.rewardsState.textContent = await firstActionBlockedMessage();
           } else if (isRewardsSessionExpired(err) && err?.status !== 410 && recoveredAnchorTx) {
@@ -2122,9 +2123,15 @@ async function onAnchor() {
           currentMarker.botId === els.botId.value &&
           currentMarker.fingerprint === originalFingerprint
         );
-        const uncertainWarning = markerWithoutHash && currentMarker.unsaved !== true
-          ? "UNKNOWN_MARKER_RETRY_WARNING"
-          : "STORAGE_MAYBE_ANCHORED_WARNING";
+        const unreadableData =
+          reservationStoreUncertain() || notesUnreadable() || notesHaveDamagedEntry() ||
+          sentStampsUnreadable() || markerUnreadable();
+        // Only a save that really failed here is a storage-full case.
+        const uncertainWarning = unreadableData
+          ? "UNREADABLE_DATA_RETRY_WARNING"
+          : markerWithoutHash && currentMarker.unsaved === true
+            ? "STORAGE_MAYBE_ANCHORED_WARNING"
+            : "UNKNOWN_MARKER_RETRY_WARNING";
         if (!inFlight && globalThis.confirm(messageFor(uncertainWarning)) !== true) {
           setStatus("");
           els.anchorProgress.textContent = "Anchor not repeated.";
@@ -2162,7 +2169,14 @@ async function onAnchor() {
           legacy = { status: "sent", tx: String(currentMarker.tx), commitment: String(commitmentHex) };
         }
       }
+      let unreadableMarker = false;
+      if (!legacy && !state.rewardsEnabled && markerUnreadable()) {
+        // The damaged marker may have recorded an earlier send of this stamp.
+        unreadableMarker = true;
+        legacy = { status: "unknown", tx: null, commitment: String(commitmentHex) };
+      }
       sendLease = await anchorGuard.begin({
+        ...(unreadableMarker ? { legacyPrompt: messageFor("UNREADABLE_DATA_RETRY_WARNING") } : {}),
         wallet: sendWallet,
         stamp: sendStamp,
         commitment: commitmentHex,
@@ -2303,6 +2317,9 @@ async function onAnchor() {
             els.rewardsState.textContent = !reservationFailureIsDefinite(err) || Number(err.status) === 404
               ? messageFor("REPORT_UNCONFIRMED")
               : messageFor("SUBMISSION_NOT_RECORDED", AGENT_BV_NOUNS, { detail: rewardErrorDetail(err) });
+            if (refusalAttempt && els.rewardsState.textContent === messageFor("REPORT_UNCONFIRMED")) {
+              refusalAttempt.anchoredMessage = true;
+            }
           }
         }
       }

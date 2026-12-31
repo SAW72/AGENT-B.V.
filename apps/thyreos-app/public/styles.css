@@ -291,3 +291,4 @@ footer {
 }
 
 #pending-anchors { white-space: pre-line; overflow-wrap: anywhere; }
+#status, #rewards-state { overflow-wrap: anywhere; }

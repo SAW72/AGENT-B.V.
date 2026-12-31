@@ -193,6 +193,7 @@ export function createAnchorGuard({
     approved = false,
     approvedSnapshot = undefined,
     legacy = null,
+    legacyPrompt = "",
     label = "",
   }) {
     const owner = norm(wallet);
@@ -235,6 +236,7 @@ export function createAnchorGuard({
         }
       }
 
+      if (saved.ok && !saved.record && legacy && legacyPrompt) prompt = legacyPrompt;
       const wantsPrompt = Boolean(prompt) && !approvalCovers;
       if (wantsPrompt) {
         const text = fill(prompt, nouns, { tx: presence.tx || previous?.tx || "" });
