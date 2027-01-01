@@ -6,7 +6,8 @@ import {
   waitFor,
   loadBrowserApp,
 } from "./browser_app_harness.mjs";
-import { REWARDS_WALLET_STORE_KEY } from "../src/rewardsClient.mjs";
+import { REWARDS_WALLET_STORE_KEY, unlockEncryptedWallet } from "../src/rewardsClient.mjs";
+import { wipeWallet } from "../shared/thyreos-client/wallet.mjs";
 
 function deferred() {
   let resolve;
@@ -127,6 +128,90 @@ describe("wallet replacement blocked while faucet or anchor is in flight", () =>
       assert.equal(d.getElementById("save-wallet").disabled, false);
     } finally {
       gate.resolve();
+      await app.cleanup();
+    }
+  });
+
+  it("blocks create, unlock, import, and replace while onSaveWallet is in flight", async () => {
+    const chain = createChainMock();
+    const gate = { promise: null, resolve: null };
+    gate.promise = new Promise((resolve) => {
+      gate.resolve = resolve;
+    });
+    const originalDeriveKey = crypto.subtle.deriveKey.bind(crypto.subtle);
+    const localStorage = createMemoryStorage();
+    const app = await loadBrowserApp({
+      rewardsEnabled: false,
+      sessionStorage: createMemoryStorage(),
+      localStorage,
+      chain,
+    });
+    bindFetch(app);
+    const d = app.document;
+    try {
+      await d.getElementById("create-wallet").click();
+      await waitFor(() => d.getElementById("wallet-address").textContent);
+      d.getElementById("wallet-password").value = "sixteen-char-pw!";
+      await d.getElementById("save-wallet").click();
+      await waitFor(() => /Wallet saved encrypted/.test(d.getElementById("status").textContent));
+      const savedAddress = d.getElementById("wallet-address").textContent;
+      const savedRecord = localStorage.getItem(REWARDS_WALLET_STORE_KEY);
+
+      await d.getElementById("create-wallet").click();
+      await waitFor(() => d.getElementById("wallet-address").textContent !== savedAddress);
+      const liveAddress = d.getElementById("wallet-address").textContent;
+      assert.equal(d.getElementById("wallet-unsaved-status").hidden, false);
+
+      crypto.subtle.deriveKey = async (...args) => {
+        await gate.promise;
+        return originalDeriveKey(...args);
+      };
+      d.getElementById("wallet-password").value = "sixteen-char-pw2";
+      globalThis.confirm = () => true;
+      const pending = d.getElementById("save-wallet").click();
+      await waitFor(() => d.getElementById("create-wallet").disabled === true);
+      assert.equal(d.getElementById("unlock-wallet").disabled, true);
+      assert.equal(d.getElementById("import-wallet").disabled, true);
+      assert.equal(d.getElementById("save-wallet").disabled, true);
+      assert.equal(d.getElementById("faucet").disabled, true);
+
+      await d.getElementById("create-wallet").click();
+      await waitFor(() => /Wait for the current wallet, faucet, or anchor operation/.test(d.getElementById("status").textContent));
+      assert.equal(d.getElementById("wallet-address").textContent, liveAddress);
+
+      d.getElementById("wallet-password").value = "sixteen-char-pw!";
+      await d.getElementById("unlock-wallet").click();
+      await waitFor(() => /Wait for the current wallet, faucet, or anchor operation/.test(d.getElementById("status").textContent));
+      assert.equal(d.getElementById("wallet-address").textContent, liveAddress);
+
+      d.getElementById("import-wallet-file").files = [
+        {
+          async text() {
+            return "{}";
+          },
+        },
+      ];
+      d.getElementById("wallet-password").value = "sixteen-char-pw!";
+      await d.getElementById("import-wallet").click();
+      await waitFor(() => /Wait for the current wallet, faucet, or anchor operation/.test(d.getElementById("status").textContent));
+      assert.equal(d.getElementById("wallet-address").textContent, liveAddress);
+      assert.equal(localStorage.getItem(REWARDS_WALLET_STORE_KEY), savedRecord);
+
+      gate.resolve();
+      await pending;
+      await waitFor(() => /Wallet saved encrypted/.test(d.getElementById("status").textContent));
+      crypto.subtle.deriveKey = originalDeriveKey;
+      assert.equal(d.getElementById("wallet-address").textContent, liveAddress);
+      assert.equal(d.getElementById("wallet-unsaved-status").hidden, true);
+      const unlocked = await unlockEncryptedWallet("sixteen-char-pw2", localStorage);
+      assert.equal(unlocked.addressHex, liveAddress);
+      wipeWallet(unlocked);
+      assert.equal(d.getElementById("create-wallet").disabled, false);
+      assert.equal(d.getElementById("unlock-wallet").disabled, false);
+      assert.equal(d.getElementById("import-wallet").disabled, false);
+    } finally {
+      gate.resolve();
+      crypto.subtle.deriveKey = originalDeriveKey;
       await app.cleanup();
     }
   });

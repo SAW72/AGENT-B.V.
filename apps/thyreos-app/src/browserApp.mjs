@@ -80,6 +80,7 @@ const state = {
   faucetBusy: false,
   createBusy: false,
   unlockBusy: false,
+  walletSaveBusy: false,
   lastReceipt: null,
   funded: false,
   backedUpAddress: "",
@@ -638,11 +639,13 @@ async function refreshBalance() {
 }
 
 function isWalletOpInFlight() {
-  return Boolean(state.busy || state.faucetBusy || state.createBusy || state.unlockBusy);
+  return Boolean(
+    state.busy || state.faucetBusy || state.createBusy || state.unlockBusy || state.walletSaveBusy,
+  );
 }
 
 function walletReplaceBlocked() {
-  return Boolean(state.busy || state.faucetBusy);
+  return Boolean(state.busy || state.faucetBusy || state.walletSaveBusy);
 }
 
 function updateWalletControls() {
@@ -1083,6 +1086,9 @@ async function onSaveWallet() {
     clearWalletPassword();
     return;
   }
+  const targetWallet = state.wallet;
+  state.walletSaveBusy = true;
+  updateWalletControls();
   try {
     let overwrite = false;
     if (hasSavedEncryptedWallet()) {
@@ -1105,17 +1111,18 @@ async function onSaveWallet() {
       overwrite = true;
     }
     await saveEncryptedWallet(
-      state.wallet,
+      targetWallet,
       els.walletPassword.value,
       globalThis.localStorage,
       overwrite ? { overwrite: true } : {},
     );
-    markWalletBackedUp(state.wallet);
+    markWalletBackedUp(targetWallet);
     setError("");
     setStatus("Wallet saved encrypted for rewards sessions. The password is not stored.");
   } catch (err) {
     setError(friendlyError(err));
   } finally {
+    state.walletSaveBusy = false;
     clearWalletPassword();
     updateWalletControls();
   }

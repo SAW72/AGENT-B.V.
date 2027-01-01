@@ -4,7 +4,12 @@
  */
 
 import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
-import { PINNED_CHAIN_ID, PINNED_NETWORK_ID } from "../shared/thyreos-client/version.mjs";
+import {
+  ML_DSA_87_PUBLIC_KEY_LEN,
+  ML_DSA_87_SECRET_KEY_LEN,
+  PINNED_CHAIN_ID,
+  PINNED_NETWORK_ID,
+} from "../shared/thyreos-client/version.mjs";
 import {
   bytesToHex,
   deriveThyreosAddress,
@@ -687,6 +692,42 @@ function walletStoreError(message, code) {
   return Object.assign(new Error(message), { code, friendly: message });
 }
 
+function bytesEqual(left, right) {
+  if (!(left instanceof Uint8Array) || !(right instanceof Uint8Array) || left.length !== right.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < left.length; i += 1) diff |= left[i] ^ right[i];
+  return diff === 0;
+}
+
+function assertSavableWalletKey(secretKey, publicKey, wallet) {
+  if (!(secretKey instanceof Uint8Array) || secretKey.length !== ML_DSA_87_SECRET_KEY_LEN) {
+    throw walletStoreError("The wallet secret key is missing or the wrong length.", "bad_wallet_key");
+  }
+  let nonzero = 0;
+  for (let i = 0; i < secretKey.length; i += 1) nonzero |= secretKey[i];
+  if (nonzero === 0) {
+    throw walletStoreError("The wallet secret key is wiped and cannot be saved.", "bad_wallet_key");
+  }
+  if (!(publicKey instanceof Uint8Array) || publicKey.length !== ML_DSA_87_PUBLIC_KEY_LEN) {
+    throw walletStoreError("The wallet public key is missing or the wrong length.", "bad_wallet_key");
+  }
+  let derivedPublic;
+  try {
+    derivedPublic = ml_dsa87.getPublicKey(secretKey);
+  } catch {
+    throw walletStoreError("The wallet secret key does not match the public key.", "bad_wallet_key");
+  }
+  if (!bytesEqual(derivedPublic, publicKey)) {
+    throw walletStoreError("The wallet secret key does not match the public key.", "bad_wallet_key");
+  }
+  const derivedAddress = deriveThyreosAddress(derivedPublic);
+  if (wallet?.address instanceof Uint8Array && !bytesEqual(derivedAddress, wallet.address)) {
+    throw walletStoreError("The wallet secret key does not match the address.", "bad_wallet_key");
+  }
+}
+
 function savedWalletIterations(saved) {
   if (!saved || typeof saved !== "object") {
     throw walletStoreError("The saved wallet record is incomplete.", "bad_record");
@@ -847,45 +888,60 @@ export async function saveEncryptedWallet(
   if (!password) throw new Error("A password is required to save the wallet.");
   const passwordError = newWalletPasswordError(password);
   if (passwordError) throw passwordError;
-  const existing = storage.getItem(REWARDS_WALLET_STORE_KEY);
-  if (options?.expectedRaw != null) {
-    if (existing !== options.expectedRaw) return false;
-  } else if (existing && options?.overwrite !== true) {
-    throw walletStoreError(
-      "A saved wallet already exists. Confirm overwrite to replace it.",
-      "saved_wallet_exists",
+  const secretSnapshot = wallet.secretKey instanceof Uint8Array
+    ? new Uint8Array(wallet.secretKey)
+    : null;
+  const publicSnapshot = wallet.publicKey instanceof Uint8Array
+    ? new Uint8Array(wallet.publicKey)
+    : null;
+  try {
+    assertSavableWalletKey(secretSnapshot, publicSnapshot, wallet);
+    const existing = storage.getItem(REWARDS_WALLET_STORE_KEY);
+    if (options?.expectedRaw != null) {
+      if (existing !== options.expectedRaw) return false;
+    } else if (existing && options?.overwrite !== true) {
+      throw walletStoreError(
+        "A saved wallet already exists. Confirm overwrite to replace it.",
+        "saved_wallet_exists",
+      );
+    }
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveAesKey(password, salt, PBKDF2_ITERATIONS);
+    assertSavableWalletKey(secretSnapshot, publicSnapshot, {
+      address: wallet.address,
+    });
+    const packed = new Uint8Array(secretSnapshot.length + publicSnapshot.length);
+    packed.set(secretSnapshot, 0);
+    packed.set(publicSnapshot, secretSnapshot.length);
+    const ciphertext = new Uint8Array(
+      await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, packed),
     );
+    packed.fill(0);
+    if (
+      options?.expectedRaw != null
+      && storage.getItem(REWARDS_WALLET_STORE_KEY) !== options.expectedRaw
+    ) {
+      return false;
+    }
+    storage.setItem(
+      REWARDS_WALLET_STORE_KEY,
+      JSON.stringify({
+        v: 1,
+        salt: b64encode(salt),
+        iv: b64encode(iv),
+        ciphertext: b64encode(ciphertext),
+        addressHex: wallet.addressHex,
+        publicKeyHex: wallet.publicKeyHex,
+        iterations: PBKDF2_ITERATIONS,
+      }),
+    );
+    clearUnlockThrottle(storage);
+    return true;
+  } finally {
+    if (secretSnapshot) secretSnapshot.fill(0);
+    if (publicSnapshot) publicSnapshot.fill(0);
   }
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveAesKey(password, salt, PBKDF2_ITERATIONS);
-  const packed = new Uint8Array(wallet.secretKey.length + wallet.publicKey.length);
-  packed.set(wallet.secretKey, 0);
-  packed.set(wallet.publicKey, wallet.secretKey.length);
-  const ciphertext = new Uint8Array(
-    await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, packed),
-  );
-  packed.fill(0);
-  if (
-    options?.expectedRaw != null
-    && storage.getItem(REWARDS_WALLET_STORE_KEY) !== options.expectedRaw
-  ) {
-    return false;
-  }
-  storage.setItem(
-    REWARDS_WALLET_STORE_KEY,
-    JSON.stringify({
-      v: 1,
-      salt: b64encode(salt),
-      iv: b64encode(iv),
-      ciphertext: b64encode(ciphertext),
-      addressHex: wallet.addressHex,
-      publicKeyHex: wallet.publicKeyHex,
-      iterations: PBKDF2_ITERATIONS,
-    }),
-  );
-  clearUnlockThrottle(storage);
-  return true;
 }
 
 export async function unlockEncryptedWallet(password, storage = globalThis.localStorage) {

@@ -554,4 +554,59 @@ describe("Agent BV saved wallet security", () => {
       wipeWallet(wallet);
     }
   });
+
+  it("keeps the real secret key when the wallet is wiped during PBKDF2 save", async () => {
+    const storage = createMemoryStorage();
+    const wallet = createThrowawayWallet();
+    const originalSecret = new Uint8Array(wallet.secretKey);
+    const originalDeriveKey = crypto.subtle.deriveKey.bind(crypto.subtle);
+    crypto.subtle.deriveKey = async (...args) => {
+      wallet.secretKey.fill(0);
+      return originalDeriveKey(...args);
+    };
+    try {
+      await saveEncryptedWallet(wallet, "sixteen-char-pw!", storage);
+      crypto.subtle.deriveKey = originalDeriveKey;
+      const unlocked = await unlockEncryptedWallet("sixteen-char-pw!", storage);
+      assert.equal(unlocked.addressHex, wallet.addressHex);
+      assert.deepEqual(unlocked.secretKey, originalSecret);
+      wipeWallet(unlocked);
+    } finally {
+      crypto.subtle.deriveKey = originalDeriveKey;
+      originalSecret.fill(0);
+      wipeWallet(wallet);
+    }
+  });
+
+  it("rejects a wiped or mismatched wallet key before writing a saved record", async () => {
+    const storage = createMemoryStorage();
+    const wallet = createThrowawayWallet();
+    const other = createThrowawayWallet();
+    try {
+      wallet.secretKey.fill(0);
+      await assert.rejects(
+        () => saveEncryptedWallet(wallet, "sixteen-char-pw!", storage),
+        (err) => err.code === "bad_wallet_key",
+      );
+      assert.equal(storage.getItem(REWARDS_WALLET_STORE_KEY), null);
+
+      const live = createThrowawayWallet();
+      try {
+        live.publicKey = other.publicKey;
+        live.publicKeyHex = other.publicKeyHex;
+        live.address = other.address;
+        live.addressHex = other.addressHex;
+        await assert.rejects(
+          () => saveEncryptedWallet(live, "sixteen-char-pw!", storage),
+          (err) => err.code === "bad_wallet_key",
+        );
+        assert.equal(storage.getItem(REWARDS_WALLET_STORE_KEY), null);
+      } finally {
+        wipeWallet(live);
+      }
+    } finally {
+      wipeWallet(wallet);
+      wipeWallet(other);
+    }
+  });
 });
