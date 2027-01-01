@@ -133,6 +133,36 @@ function faucetFriendlyMessage(body) {
   return code || "Faucet drip was rejected.";
 }
 
+const FAUCET_RETRY_AFTER_MIN_SEC = 1;
+const FAUCET_RETRY_AFTER_MAX_SEC = 86400;
+
+function clampFaucetRetryAfterSec(seconds) {
+  if (!Number.isFinite(seconds)) return null;
+  const whole = Math.ceil(seconds);
+  if (whole < FAUCET_RETRY_AFTER_MIN_SEC) return null;
+  return Math.min(whole, FAUCET_RETRY_AFTER_MAX_SEC);
+}
+
+function parseFaucetRetryAfterSec(headerValue, now = Date.now()) {
+  if (headerValue == null) return null;
+  const text = String(headerValue).trim();
+  if (!text) return null;
+  if (/^\d+$/.test(text)) return clampFaucetRetryAfterSec(Number(text));
+  if (/^-\d+$/.test(text)) return null;
+  const when = Date.parse(text);
+  if (!Number.isFinite(when)) return null;
+  return clampFaucetRetryAfterSec((when - now) / 1000);
+}
+
+function faucetRetryAfterMessage(retryAfterSec) {
+  return "The faucet asked this client to wait " + retryAfterSec + " seconds before retrying.";
+}
+
+function faucetRetryAfterHeader(response) {
+  if (!response?.headers || typeof response.headers.get !== "function") return null;
+  return response.headers.get("Retry-After");
+}
+
 function submitFriendlyMessage(body, status, kind) {
   const raw = String(body?.code || body?.error || "").trim();
   if (raw.startsWith("REJECT") || body?.code) {
@@ -403,11 +433,19 @@ export function createThyreosClient({
     }, async (response) => {
       const body = await readJson(response);
       if (!response.ok || body.ok === false) {
-        throw new SubmitRejectedError(faucetFriendlyMessage(body), {
-          status: response.status,
-          body,
-          code: body.error || "",
-        });
+        const retryAfterSec =
+          response.status === 429 ? parseFaucetRetryAfterSec(faucetRetryAfterHeader(response)) : null;
+        const err = new SubmitRejectedError(
+          retryAfterSec == null ? faucetFriendlyMessage(body) : faucetRetryAfterMessage(retryAfterSec),
+          {
+            status: response.status,
+            body,
+            code: body.error || "",
+            ...(retryAfterSec == null ? {} : { retryAfterSec }),
+          },
+        );
+        if (retryAfterSec != null) err.retryAfterSec = retryAfterSec;
+        throw err;
       }
       return body;
     });
