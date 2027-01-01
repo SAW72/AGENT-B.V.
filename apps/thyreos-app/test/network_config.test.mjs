@@ -154,15 +154,25 @@ describe("single testnet configuration", () => {
     }
   });
 
-  it("SL-1: CSP allows only the Cloudflare Insights script and connect hosts", async () => {
+  it("SL-1: CSP script-src is self and connect-src still names the Insights host", async () => {
     const { SECURITY_HEADERS } = await import("../shared/thyreos-client/relay.mjs");
     const { THYREOS_NETWORK: n } = await import("../shared/thyreos-client/network.mjs");
     const csp = SECURITY_HEADERS["Content-Security-Policy"];
     const parts = csp.split("; ");
-    assert.equal(parts.find((part) => part.startsWith("script-src ")), "script-src 'self' https://static.cloudflareinsights.com");
+    assert.equal(parts.find((part) => part.startsWith("script-src ")), "script-src 'self'");
     assert.equal(parts.find((part) => part.startsWith("connect-src ")), "connect-src 'self' " + n.httpBase + " https://cloudflareinsights.com");
     assert.equal(csp.includes("'unsafe-inline'"), false);
     assert.equal(csp.includes("'unsafe-eval'"), false);
     assert.equal(csp.includes("*"), false);
+  });
+
+  it("keeps CSP script-src strictly self and excludes cloudflareinsights", async () => {
+    const { SECURITY_HEADERS } = await import("../shared/thyreos-client/relay.mjs");
+    const csp = SECURITY_HEADERS["Content-Security-Policy"];
+    const scriptSrc = csp.split("; ").find((part) => part.startsWith("script-src "));
+    assert.equal(scriptSrc, "script-src 'self'");
+    assert.equal(scriptSrc.includes("cloudflareinsights"), false);
+    assert.equal(csp.includes("'unsafe-inline'"), false);
+    assert.equal(csp.includes("'unsafe-eval'"), false);
   });
 });

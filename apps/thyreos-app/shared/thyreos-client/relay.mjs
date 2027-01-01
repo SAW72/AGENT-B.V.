@@ -45,7 +45,7 @@ export { SESSION_PATH };
 
 export const SECURITY_HEADERS = {
   "Content-Security-Policy":
-    "default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self'; img-src 'self' data:; connect-src " + CONNECT_SRC + "; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'",
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src " + CONNECT_SRC + "; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "no-referrer",
