@@ -53,6 +53,12 @@ function request(path, init = {}) {
   return new Request(`https://relay.test${path}`, init);
 }
 
+function edgeRequest(path, init = {}) {
+  const req = request(path, init);
+  Object.defineProperty(req, "cf", { value: { colo: "TEST" } });
+  return req;
+}
+
 function createMockSocket(onCommand) {
   const encoder = new TextEncoder();
   let controller;
@@ -164,10 +170,93 @@ describe("shared layer 1.4.1 hardening", () => {
     const cf = createThyreosRelayHandler({
       fallbackRateLimit: { limit: 1, periodMs: 60_000 },
     });
-    const a = await cf(request("/api/health", { headers: { "CF-Connecting-IP": "198.51.100.7" } }), {});
-    const b = await cf(request("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.9" } }), {});
+    const a = await cf(edgeRequest("/api/health", { headers: { "CF-Connecting-IP": "198.51.100.7" } }), {});
+    const b = await cf(edgeRequest("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.9" } }), {});
     assert.equal(a.status, 200);
     assert.equal(b.status, 200);
+  });
+
+  it("ignores a spoofed CF-Connecting-IP on non-edge requests and trusts it on the edge", async () => {
+    const { clientIp } = await import("../shared/thyreos-client/relay.mjs");
+    const spoofed = request("/api/health", {
+      headers: {
+        "CF-Connecting-IP": "198.51.100.7",
+        "X-Forwarded-For": "203.0.113.9",
+        "True-Client-IP": "192.0.2.10",
+      },
+    });
+    assert.equal(clientIp(spoofed), "local");
+
+    const edge = request("/api/health", { headers: { "CF-Connecting-IP": "198.51.100.7" } });
+    Object.defineProperty(edge, "cf", { value: { colo: "TEST" } });
+    assert.equal(clientIp(edge), "198.51.100.7");
+
+    const faucet = createThyreosRelayHandler({
+      fetchImpl: async () => jsonResponse({ ok: true }),
+    });
+    const faucetEnv = { RELAY_FAUCET_RATE_LIMIT: "1", RELAY_RATE_PERIOD_MS: "60000" };
+    const firstDrip = await faucet(
+      request("/api/faucet/drip", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Origin: "https://relay.test",
+          "CF-Connecting-IP": "198.51.100.11",
+        },
+        body: JSON.stringify({ address: "ab".repeat(32) }),
+      }),
+      faucetEnv,
+    );
+    const secondDrip = await faucet(
+      request("/api/faucet/drip", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Origin: "https://relay.test",
+          "CF-Connecting-IP": "203.0.113.22",
+        },
+        body: JSON.stringify({ address: "cd".repeat(32) }),
+      }),
+      faucetEnv,
+    );
+    assert.equal(firstDrip.status, 200);
+    assert.equal(secondDrip.status, 429);
+
+    const sessions = createThyreosRelayHandler({});
+    const sessionEnv = { RELAY_SESSION_RATE_LIMIT: "1", RELAY_RATE_PERIOD_MS: "60000" };
+    const firstSession = await sessions.enforceRateLimit(
+      request("/api/thyreos/session", { headers: { "CF-Connecting-IP": "198.51.100.11" } }),
+      sessionEnv,
+      "session",
+    );
+    const secondSession = await sessions.enforceRateLimit(
+      request("/api/thyreos/session", { headers: { "CF-Connecting-IP": "203.0.113.22" } }),
+      sessionEnv,
+      "session",
+    );
+    assert.equal(firstSession, null);
+    assert.equal(secondSession.status, 429);
+
+    const edgeFaucet = createThyreosRelayHandler({
+      fetchImpl: async () => jsonResponse({ ok: true }),
+    });
+    function edgeDrip(ip, address) {
+      const req = request("/api/faucet/drip", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Origin: "https://relay.test",
+          "CF-Connecting-IP": ip,
+        },
+        body: JSON.stringify({ address }),
+      });
+      Object.defineProperty(req, "cf", { value: { colo: "TEST" } });
+      return req;
+    }
+    const edgeFirst = await edgeFaucet(edgeDrip("198.51.100.11", "ab".repeat(32)), faucetEnv);
+    const edgeSecond = await edgeFaucet(edgeDrip("203.0.113.22", "cd".repeat(32)), faucetEnv);
+    assert.equal(edgeFirst.status, 200);
+    assert.equal(edgeSecond.status, 200);
   });
 
   it("refuses redirected upstream responses and bodies larger than 256 KiB", async () => {
@@ -254,17 +343,17 @@ describe("shared layer 1.4.1 hardening", () => {
       Origin: "https://relay.test",
       "CF-Connecting-IP": "198.51.100.20",
     };
-    const first = await handle(request("/api/faucet/drip", {
+    const first = await handle(edgeRequest("/api/faucet/drip", {
       method: "POST",
       headers,
       body: JSON.stringify({ address: "ab".repeat(32) }),
     }), env);
-    const second = await handle(request("/api/faucet/drip", {
+    const second = await handle(edgeRequest("/api/faucet/drip", {
       method: "POST",
       headers,
       body: JSON.stringify({ address: "cd".repeat(32) }),
     }), env);
-    const third = await handle(request("/api/faucet/drip", {
+    const third = await handle(edgeRequest("/api/faucet/drip", {
       method: "POST",
       headers,
       body: JSON.stringify({ address: "ef".repeat(32) }),
@@ -274,7 +363,7 @@ describe("shared layer 1.4.1 hardening", () => {
     assert.equal(third.status, 429);
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(handle.fallbackSize() >= 0, true);
-    const after = await handle(request("/api/faucet/drip", {
+    const after = await handle(edgeRequest("/api/faucet/drip", {
       method: "POST",
       headers,
       body: JSON.stringify({ address: "12".repeat(32) }),
@@ -451,7 +540,7 @@ describe("shared layer 1.4.1 hardening", () => {
       fetchImpl: async () => jsonResponse({ ok: true }),
     });
     const faucetDenied = await handle(
-      request("/api/faucet/drip", {
+      edgeRequest("/api/faucet/drip", {
         method: "POST",
         headers: { "content-type": "application/json", Origin: "https://relay.test", "CF-Connecting-IP": "198.51.100.30" },
         body: JSON.stringify({ address: "ab".repeat(32) }),
@@ -474,7 +563,7 @@ describe("shared layer 1.4.1 hardening", () => {
     assert.deepEqual(faucetKeys, ["198.51.100.30:faucet"]);
 
     const sessionDenied = await handle.enforceRateLimit(
-      request("/api/thyreos/session", { headers: { "CF-Connecting-IP": "198.51.100.31" } }),
+      edgeRequest("/api/thyreos/session", { headers: { "CF-Connecting-IP": "198.51.100.31" } }),
       {
         SESSION_RATE_LIMITER: {
           async limit({ key }) {

@@ -119,6 +119,8 @@ function normalizeHex(value) {
 }
 
 export function clientIp(request) {
+  const edge = Boolean(request?.cf && typeof request.cf === "object");
+  if (!edge) return "local";
   const cfIp = request.headers.get("CF-Connecting-IP");
   if (cfIp && cfIp.trim()) return cfIp.trim();
   return "local";

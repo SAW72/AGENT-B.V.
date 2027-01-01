@@ -69,6 +69,12 @@ function request(path, init = {}) {
   return new Request(`https://relay.test${path}`, init);
 }
 
+function edgeRequest(path, init = {}) {
+  const req = request(path, init);
+  Object.defineProperty(req, "cf", { value: { colo: "TEST" } });
+  return req;
+}
+
 function assertSecurityHeaders(response, { isApi }) {
   assert.equal(response.headers.get("Content-Security-Policy"), SECURITY_HEADERS["Content-Security-Policy"]);
   assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
@@ -270,7 +276,7 @@ describe("shared Thyreos relay", () => {
     const bound = createThyreosRelayHandler({
       fetchImpl: async () => jsonResponse({ height: 1 }),
     });
-    const denied = await bound(request("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.9" } }), {
+    const denied = await bound(edgeRequest("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.9" } }), {
       RELAY_RATE_LIMITER: {
         async limit({ key }) {
           keys.push(key);
@@ -288,9 +294,9 @@ describe("shared Thyreos relay", () => {
       fallbackRateLimit: { limit: 2, periodMs: 60_000 },
     });
     const headers = { "CF-Connecting-IP": "198.51.100.7" };
-    const first = await fallback(request("/api/health", { headers }), {});
-    const second = await fallback(request("/api/health", { headers }), {});
-    const third = await fallback(request("/api/health", { headers }), {});
+    const first = await fallback(edgeRequest("/api/health", { headers }), {});
+    const second = await fallback(edgeRequest("/api/health", { headers }), {});
+    const third = await fallback(edgeRequest("/api/health", { headers }), {});
     assert.equal(first.status, 200);
     assert.equal(second.status, 200);
     assert.equal(third.status, 429);
@@ -337,15 +343,15 @@ describe("shared Thyreos relay", () => {
     const configured = createThyreosRelayHandler({});
     const headers = { "CF-Connecting-IP": "203.0.113.44" };
     const env = { RELAY_RATE_LIMIT: "2", RELAY_RATE_PERIOD_MS: "60000" };
-    const first = await configured(request("/api/health", { headers }), env);
-    const second = await configured(request("/api/health", { headers }), env);
-    const third = await configured(request("/api/health", { headers }), env);
+    const first = await configured(edgeRequest("/api/health", { headers }), env);
+    const second = await configured(edgeRequest("/api/health", { headers }), env);
+    const third = await configured(edgeRequest("/api/health", { headers }), env);
     assert.equal(first.status, 200);
     assert.equal(second.status, 200);
     assert.equal(third.status, 429);
 
     const defaults = createThyreosRelayHandler({});
-    const ok = await defaults(request("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.45" } }), {});
+    const ok = await defaults(edgeRequest("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.45" } }), {});
     assert.equal(ok.status, 200);
     const { resolveRateLimitConfig } = await import("../shared/thyreos-client/relay.mjs");
     assert.deepEqual(resolveRateLimitConfig({}, undefined), { limit: 1200, periodMs: 60000 });

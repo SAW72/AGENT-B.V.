@@ -6,7 +6,9 @@ function challengeRequest(url, { origin, ip } = {}) {
   const headers = {};
   if (origin) headers.Origin = origin;
   if (ip) headers["CF-Connecting-IP"] = ip;
-  return new Request(url, { method: "GET", headers });
+  const req = new Request(url, { method: "GET", headers });
+  if (ip) Object.defineProperty(req, "cf", { value: { colo: "TEST" } });
+  return req;
 }
 
 function anchorRequest(url) {

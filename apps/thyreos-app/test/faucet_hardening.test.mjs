@@ -18,11 +18,13 @@ function dripRequest(url, { origin, ip, address = ADDRESS } = {}) {
   const headers = { "content-type": "application/json" };
   if (origin) headers.Origin = origin;
   if (ip) headers["CF-Connecting-IP"] = ip;
-  return new Request(url, {
+  const req = new Request(url, {
     method: "POST",
     headers,
     body: JSON.stringify({ address }),
   });
+  if (ip) Object.defineProperty(req, "cf", { value: { colo: "TEST" } });
+  return req;
 }
 
 describe("faucet relay hardening", () => {
