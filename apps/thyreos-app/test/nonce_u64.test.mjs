@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createThyreosClient } from "../shared/thyreos-client/client.mjs";
-import { createThyreosRelayHandler } from "../shared/thyreos-client/relay.mjs";
+import {
+  createThyreosRelayHandler,
+  runThyreosNodeSession,
+} from "../shared/thyreos-client/relay.mjs";
 import {
   isStrictNonce,
   nonceForWire,
@@ -13,9 +16,53 @@ import {
   signHandshake,
   wipeWallet,
 } from "../shared/thyreos-client/wallet.mjs";
-import { PINNED_CHAIN_ID } from "../shared/thyreos-client/version.mjs";
+import {
+  PINNED_CHAIN_ID,
+  TESTNET_TCP_HOST,
+  TESTNET_TCP_PORT,
+} from "../shared/thyreos-client/version.mjs";
 
 const ADDRESS = "ab".repeat(32);
+const CHALLENGE = "66".repeat(32);
+const TX = "11".repeat(32);
+
+function createMockSocket(onCommand) {
+  const encoder = new TextEncoder();
+  let controller;
+  const readable = new ReadableStream({
+    start(c) {
+      controller = c;
+    },
+  });
+  const writable = new WritableStream({
+    write(chunk) {
+      const text = new TextDecoder().decode(chunk);
+      for (const raw of text.split("\n")) {
+        const line = raw.replace(/\r$/, "");
+        if (!line) continue;
+        const reply = onCommand(line);
+        if (reply != null) {
+          const payload = String(reply).endsWith("\n") ? String(reply) : `${reply}\n`;
+          controller.enqueue(encoder.encode(payload));
+        }
+      }
+    },
+  });
+  return {
+    readable,
+    writable,
+    opened: Promise.resolve({ remoteAddress: `${TESTNET_TCP_HOST}:${TESTNET_TCP_PORT}` }),
+    closed: false,
+    async close() {
+      this.closed = true;
+      try {
+        controller.close();
+      } catch {
+        // Stream may already be closed.
+      }
+    },
+  };
+}
 
 function jsonResponse(body, status = 200) {
   return {
@@ -72,22 +119,24 @@ describe("u64 nonce parsing", () => {
     await assert.rejects(() => bad.getNonce(ADDRESS), /confirmed nonce/);
   });
 
-  it("accepts a canonical large nonce on POST anchor and rejects non-canonical encodings", async () => {
+  it("keeps POST anchor disabled and carries a canonical large nonce on the session path", async () => {
     const wallet = createThrowawayWallet();
     try {
+      let tcpCalls = 0;
       const handle = createThyreosRelayHandler({
         connectTcp: async () => {
-          throw new Error("tcp reached");
+          tcpCalls += 1;
+          throw new Error("disabled POST anchor must not open TCP");
         },
       });
       const base = {
         publicKey: wallet.publicKeyHex,
         handshakeSignature: "22".repeat(4627),
-        challengeNonce: "44".repeat(32),
+        challengeNonce: CHALLENGE,
         commitment: "55".repeat(32),
         anchorSignature: "33".repeat(4627),
       };
-      for (const nonce of ["01", " 1", "-1", "1.5", "0x1", "18446744073709551616", 2 ** 53]) {
+      for (const nonce of ["01", " 1", "-1", "1.5", "0x1", "18446744073709551616", 2 ** 53, "9007199254740993"]) {
         const response = await handle(
           new Request("https://relay.test/api/thyreos/anchor", {
             method: "POST",
@@ -97,18 +146,48 @@ describe("u64 nonce parsing", () => {
           {},
         );
         assert.equal(response.status, 400, String(nonce));
+        const body = await response.json();
+        assert.equal(body.code, "session_required");
       }
-      const large = await handle(
-        new Request("https://relay.test/api/thyreos/anchor", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ ...base, nonce: "9007199254740993" }),
+      assert.equal(tcpCalls, 0);
+
+      for (const nonce of ["01", " 1", "-1", "1.5", "0x1", "18446744073709551616", 2 ** 53]) {
+        const commands = [];
+        const result = await runThyreosNodeSession({
+          connectTcp: async () => createMockSocket((line) => {
+            commands.push(line);
+            if (line === "CHAIN") return `CHAIN ${PINNED_CHAIN_ID}`;
+            if (line === "CHALLENGE") return `CHALLENGE ${CHALLENGE}`;
+            throw new Error(`unexpected command ${line}`);
+          }),
+          sendJson: async () => {},
+          waitForSubmit: async () => ({ ...base, nonce }),
+        });
+        assert.equal(result.ok, false, String(nonce));
+        assert.equal(result.code, "bad_request");
+        assert.match(String(result.error), /canonical unsigned 64-bit integer/);
+        assert.equal(commands.some((line) => line.startsWith("AUTH ")), false, String(nonce));
+      }
+
+      const commands = [];
+      const accepted = await runThyreosNodeSession({
+        connectTcp: async () => createMockSocket((line) => {
+          commands.push(line);
+          if (line === "CHAIN") return `CHAIN ${PINNED_CHAIN_ID}`;
+          if (line === "CHALLENGE") return `CHALLENGE ${CHALLENGE}`;
+          if (line.startsWith("AUTH ")) return "ADMIT sess1 tok1";
+          if (line.startsWith("SUBMIT ")) return `OK ${TX}`;
+          return "ERR unknown";
         }),
-        {},
-      );
-      assert.equal(large.status, 502);
-      const body = await large.json();
-      assert.match(String(body.error), /tcp reached/);
+        sendJson: async () => {},
+        waitForSubmit: async () => ({ ...base, nonce: "9007199254740993" }),
+      });
+      assert.equal(accepted.ok, true);
+      assert.equal(accepted.tx, TX);
+      const submit = commands.find((line) => line.startsWith("SUBMIT "));
+      assert.ok(submit);
+      assert.equal(submit.trim().split(/\s+/)[3], "9007199254740993");
+
       const signed = signAnchor({
         wallet,
         chainIdHex: PINNED_CHAIN_ID,
@@ -119,7 +198,7 @@ describe("u64 nonce parsing", () => {
       const handshake = signHandshake({
         wallet,
         chainIdHex: PINNED_CHAIN_ID,
-        challengeNonce: "44".repeat(32),
+        challengeNonce: CHALLENGE,
       });
       assert.equal(typeof handshake.signatureHex, "string");
     } finally {
