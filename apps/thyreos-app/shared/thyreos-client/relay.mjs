@@ -119,6 +119,20 @@ function normalizeHex(value) {
 }
 
 export function clientIp(request) {
+  try {
+    const hostname = new URL(request.url).hostname.toLowerCase();
+    if (
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "[::1]" ||
+      hostname.endsWith(".localhost") ||
+      hostname.endsWith(".test")
+    ) {
+      return "local";
+    }
+  } catch {
+    return "local";
+  }
   const edge = Boolean(request?.cf && typeof request.cf === "object");
   if (!edge) return "local";
   const cfIp = request.headers.get("CF-Connecting-IP");

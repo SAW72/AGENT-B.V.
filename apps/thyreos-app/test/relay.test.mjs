@@ -70,7 +70,7 @@ function request(path, init = {}) {
 }
 
 function edgeRequest(path, init = {}) {
-  const req = request(path, init);
+  const req = new Request(`https://relay.example${path}`, init);
   Object.defineProperty(req, "cf", { value: { colo: "TEST" } });
   return req;
 }

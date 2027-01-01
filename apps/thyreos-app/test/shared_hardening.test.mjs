@@ -16,6 +16,7 @@ import {
   SECURITY_HEADERS,
   attachThyreosSessionWebSocket,
   createSessionConcurrencyGate,
+  clientIp,
   createThyreosRelayHandler,
   isAllowedSessionOrigin,
   resolveRateLimitConfig,
@@ -55,6 +56,12 @@ function request(path, init = {}) {
 
 function edgeRequest(path, init = {}) {
   const req = request(path, init);
+  Object.defineProperty(req, "cf", { value: { colo: "TEST" } });
+  return req;
+}
+
+function edgeExampleRequest(path, init = {}) {
+  const req = new Request(`https://relay.example${path}`, init);
   Object.defineProperty(req, "cf", { value: { colo: "TEST" } });
   return req;
 }
@@ -170,8 +177,8 @@ describe("shared layer 1.4.1 hardening", () => {
     const cf = createThyreosRelayHandler({
       fallbackRateLimit: { limit: 1, periodMs: 60_000 },
     });
-    const a = await cf(edgeRequest("/api/health", { headers: { "CF-Connecting-IP": "198.51.100.7" } }), {});
-    const b = await cf(edgeRequest("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.9" } }), {});
+    const a = await cf(edgeExampleRequest("/api/health", { headers: { "CF-Connecting-IP": "198.51.100.7" } }), {});
+    const b = await cf(edgeExampleRequest("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.9" } }), {});
     assert.equal(a.status, 200);
     assert.equal(b.status, 200);
   });
@@ -187,7 +194,9 @@ describe("shared layer 1.4.1 hardening", () => {
     });
     assert.equal(clientIp(spoofed), "local");
 
-    const edge = request("/api/health", { headers: { "CF-Connecting-IP": "198.51.100.7" } });
+    const edge = new Request("https://relay.example/api/health", {
+      headers: { "CF-Connecting-IP": "198.51.100.7" },
+    });
     Object.defineProperty(edge, "cf", { value: { colo: "TEST" } });
     assert.equal(clientIp(edge), "198.51.100.7");
 
@@ -241,22 +250,155 @@ describe("shared layer 1.4.1 hardening", () => {
       fetchImpl: async () => jsonResponse({ ok: true }),
     });
     function edgeDrip(ip, address) {
-      const req = request("/api/faucet/drip", {
+      return edgeExampleRequest("/api/faucet/drip", {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          Origin: "https://relay.test",
+          Origin: "https://relay.example",
           "CF-Connecting-IP": ip,
         },
         body: JSON.stringify({ address }),
       });
+    }
+    const edgeGate = new ThyreosSessionGate({}, {});
+    const edgeCounts = new Map();
+    const edgeFaucetEnv = {
+      FAUCET_RATE_LIMITER: {
+        async limit({ key }) {
+          const next = (edgeCounts.get(key) || 0) + 1;
+          edgeCounts.set(key, next);
+          return { success: next <= 1 };
+        },
+      },
+      SESSION_GATE: {
+        idFromName() {
+          return "global";
+        },
+        get() {
+          return {
+            fetch(url, init) {
+              return edgeGate.fetch(new Request(url, init));
+            },
+          };
+        },
+      },
+    };
+    const edgeFirst = await edgeFaucet(edgeDrip("198.51.100.11", "ab".repeat(32)), edgeFaucetEnv);
+    const edgeSecond = await edgeFaucet(edgeDrip("203.0.113.22", "cd".repeat(32)), edgeFaucetEnv);
+    assert.equal(edgeFirst.status, 200);
+    assert.equal(edgeSecond.status, 200);
+  });
+
+  it("ignores CF-Connecting-IP on localhost and .test hosts even when request.cf is set", async () => {
+    function cfRequest(url, ip, init = {}) {
+      const headers = { ...(init.headers || {}), "CF-Connecting-IP": ip };
+      const req = new Request(url, { ...init, headers });
       Object.defineProperty(req, "cf", { value: { colo: "TEST" } });
       return req;
     }
-    const edgeFirst = await edgeFaucet(edgeDrip("198.51.100.11", "ab".repeat(32)), faucetEnv);
-    const edgeSecond = await edgeFaucet(edgeDrip("203.0.113.22", "cd".repeat(32)), faucetEnv);
-    assert.equal(edgeFirst.status, 200);
-    assert.equal(edgeSecond.status, 200);
+
+    assert.equal(clientIp(cfRequest("http://localhost/api/health", "198.51.100.7")), "local");
+    assert.equal(clientIp(cfRequest("https://relay.test/api/health", "198.51.100.7")), "local");
+    assert.equal(clientIp(cfRequest("https://relay.example/api/health", "198.51.100.7")), "198.51.100.7");
+
+    async function dripPair(base, env) {
+      let fetches = 0;
+      const handle = createThyreosRelayHandler({
+        fetchImpl: async () => {
+          fetches += 1;
+          return jsonResponse({ ok: true });
+        },
+      });
+      const origin = new URL(base).origin;
+      const first = await handle(
+        cfRequest(`${base}/api/faucet/drip`, "198.51.100.11", {
+          method: "POST",
+          headers: { "content-type": "application/json", Origin: origin },
+          body: JSON.stringify({ address: "ab".repeat(32) }),
+        }),
+        env,
+      );
+      const second = await handle(
+        cfRequest(`${base}/api/faucet/drip`, "203.0.113.22", {
+          method: "POST",
+          headers: { "content-type": "application/json", Origin: origin },
+          body: JSON.stringify({ address: "cd".repeat(32) }),
+        }),
+        env,
+      );
+      return { first, second, fetches };
+    }
+
+    const localLimitEnv = { RELAY_FAUCET_RATE_LIMIT: "1", RELAY_RATE_PERIOD_MS: "60000" };
+    const localDrips = await dripPair("http://localhost", localLimitEnv);
+    assert.equal(localDrips.first.status, 200);
+    assert.equal(localDrips.second.status, 429);
+    assert.equal(localDrips.fetches, 1);
+
+    const testDrips = await dripPair("https://relay.test", localLimitEnv);
+    assert.equal(testDrips.first.status, 200);
+    assert.equal(testDrips.second.status, 429);
+    assert.equal(testDrips.fetches, 1);
+
+    async function sessionPair(base, env) {
+      const handle = createThyreosRelayHandler({});
+      const first = await handle.enforceRateLimit(
+        cfRequest(`${base}/api/thyreos/session`, "198.51.100.11"),
+        env,
+        "session",
+      );
+      const second = await handle.enforceRateLimit(
+        cfRequest(`${base}/api/thyreos/session`, "203.0.113.22"),
+        env,
+        "session",
+      );
+      return { first, second };
+    }
+
+    const sessionLimitEnv = { RELAY_SESSION_RATE_LIMIT: "1", RELAY_RATE_PERIOD_MS: "60000" };
+    const localSessions = await sessionPair("http://localhost", sessionLimitEnv);
+    assert.equal(localSessions.first, null);
+    assert.equal(localSessions.second.status, 429);
+
+    const testSessions = await sessionPair("https://relay.test", sessionLimitEnv);
+    assert.equal(testSessions.first, null);
+    assert.equal(testSessions.second.status, 429);
+
+    const edgeCounts = new Map();
+    function countingLimiter() {
+      return {
+        async limit({ key }) {
+          const next = (edgeCounts.get(key) || 0) + 1;
+          edgeCounts.set(key, next);
+          return { success: next <= 1 };
+        },
+      };
+    }
+    const edgeGate = new ThyreosSessionGate({}, {});
+    const edgeDrips = await dripPair("https://relay.example", {
+      FAUCET_RATE_LIMITER: countingLimiter(),
+      SESSION_GATE: {
+        idFromName() {
+          return "global";
+        },
+        get() {
+          return {
+            fetch(url, init) {
+              return edgeGate.fetch(new Request(url, init));
+            },
+          };
+        },
+      },
+    });
+    assert.equal(edgeDrips.first.status, 200);
+    assert.equal(edgeDrips.second.status, 200);
+    assert.equal(edgeDrips.fetches, 2);
+
+    const edgeSessions = await sessionPair("https://relay.example", {
+      SESSION_RATE_LIMITER: countingLimiter(),
+    });
+    assert.equal(edgeSessions.first, null);
+    assert.equal(edgeSessions.second, null);
   });
 
   it("refuses redirected upstream responses and bodies larger than 256 KiB", async () => {
@@ -543,9 +685,9 @@ describe("shared layer 1.4.1 hardening", () => {
       fetchImpl: async () => jsonResponse({ ok: true }),
     });
     const faucetDenied = await handle(
-      edgeRequest("/api/faucet/drip", {
+      edgeExampleRequest("/api/faucet/drip", {
         method: "POST",
-        headers: { "content-type": "application/json", Origin: "https://relay.test", "CF-Connecting-IP": "198.51.100.30" },
+        headers: { "content-type": "application/json", Origin: "https://relay.example", "CF-Connecting-IP": "198.51.100.30" },
         body: JSON.stringify({ address: "ab".repeat(32) }),
       }),
       {
@@ -566,7 +708,7 @@ describe("shared layer 1.4.1 hardening", () => {
     assert.deepEqual(faucetKeys, ["198.51.100.30:faucet"]);
 
     const sessionDenied = await handle.enforceRateLimit(
-      edgeRequest("/api/thyreos/session", { headers: { "CF-Connecting-IP": "198.51.100.31" } }),
+      edgeExampleRequest("/api/thyreos/session", { headers: { "CF-Connecting-IP": "198.51.100.31" } }),
       {
         SESSION_RATE_LIMITER: {
           async limit({ key }) {
