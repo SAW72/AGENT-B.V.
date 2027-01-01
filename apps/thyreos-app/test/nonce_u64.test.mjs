@@ -6,18 +6,26 @@ import {
   runThyreosNodeSession,
 } from "../shared/thyreos-client/relay.mjs";
 import {
+  checkTxRecovery,
   isStrictNonce,
   nonceForWire,
   parseU64Nonce,
 } from "../shared/thyreos-client/txRecovery.mjs";
 import {
+  buildAnchorMessage,
+  buildTransferMessage,
+  bytesToHex,
+  computeAnchorTxId,
+  computeTransferTxId,
   createThrowawayWallet,
   signAnchor,
   signHandshake,
+  signTransfer,
   wipeWallet,
 } from "../shared/thyreos-client/wallet.mjs";
 import {
   PINNED_CHAIN_ID,
+  PINNED_NETWORK_ID,
   TESTNET_TCP_HOST,
   TESTNET_TCP_PORT,
 } from "../shared/thyreos-client/version.mjs";
@@ -85,7 +93,8 @@ describe("u64 nonce parsing", () => {
     assert.equal(parseU64Nonce(18446744073709551615n), 18446744073709551615n);
     assert.equal(nonceForWire("9007199254740993"), "9007199254740993");
     assert.equal(nonceForWire(7), 7);
-    assert.equal(isStrictNonce("0"), false);
+    assert.equal(isStrictNonce("0"), true);
+    assert.equal(isStrictNonce(0n), true);
   });
 
   it("rejects overflow, non-canonical strings, and unsafe JS numbers", () => {
@@ -201,6 +210,234 @@ describe("u64 nonce parsing", () => {
         challengeNonce: CHALLENGE,
       });
       assert.equal(typeof handshake.signatureHex, "string");
+    } finally {
+      wipeWallet(wallet);
+    }
+  });
+});
+
+const LARGE_NONCE = "9007199254740993";
+
+function heightFetch() {
+  return async (url) => {
+    const href = String(url);
+    if (href.endsWith("/v1/height")) {
+      return jsonResponse({
+        chainId: PINNED_CHAIN_ID,
+        networkId: PINNED_NETWORK_ID,
+        height: 99,
+      });
+    }
+    return jsonResponse({ error: "unexpected" }, 500);
+  };
+}
+
+function sessionClient(onSubmit) {
+  function makeSocket() {
+    const listeners = { open: [], message: [], error: [], close: [] };
+    const ws = {
+      readyState: 0,
+      addEventListener(type, fn) {
+        listeners[type].push(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners[type] = listeners[type].filter((item) => item !== fn);
+      },
+      send(data) {
+        const payload = JSON.parse(String(data));
+        const result = onSubmit(payload);
+        queueMicrotask(() => {
+          for (const fn of listeners.message) fn({ data: JSON.stringify(result) });
+        });
+      },
+      close() {
+        ws.readyState = 3;
+      },
+    };
+    queueMicrotask(() => {
+      ws.readyState = 1;
+      for (const fn of listeners.open) fn({});
+      for (const fn of listeners.message) {
+        fn({
+          data: JSON.stringify({
+            type: "challenge",
+            chainId: PINNED_CHAIN_ID,
+            challenge: CHALLENGE,
+          }),
+        });
+      }
+    });
+    return ws;
+  }
+  return createThyreosClient({
+    apiBase: "https://example.test",
+    relayBase: "https://relay.test",
+    fetchImpl: heightFetch(),
+    webSocketImpl: function WebSocketMock() {
+      return makeSocket();
+    },
+  });
+}
+
+describe("canonical u64 nonces on client submit, transfer, and recovery", () => {
+  it("submits nonce 9007199254740993 on the anchor session payload without rounding", async () => {
+    const wallet = createThrowawayWallet();
+    const commitment = "55".repeat(32);
+    try {
+      const message = buildAnchorMessage({
+        chainIdHex: PINNED_CHAIN_ID,
+        senderAddress: wallet.address,
+        commitment,
+        nonce: LARGE_NONCE,
+      });
+      const localTxId = bytesToHex(computeAnchorTxId(message));
+      let seenNonce = null;
+      let beforeNonce = null;
+      const client = sessionClient((payload) => {
+        seenNonce = payload.nonce;
+        return { type: "result", ok: true, tx: localTxId };
+      });
+      const submitted = await client.submitZeroAmountAnchor({
+        wallet,
+        commitmentHex: commitment,
+        nonce: LARGE_NONCE,
+        beforeSubmit: (info) => {
+          beforeNonce = info.nonce;
+        },
+      });
+      assert.equal(seenNonce, LARGE_NONCE);
+      assert.notEqual(seenNonce, 9007199254740992);
+      assert.equal(beforeNonce, LARGE_NONCE);
+      assert.equal(submitted.nonce, LARGE_NONCE);
+      const signed = signAnchor({
+        wallet,
+        chainIdHex: PINNED_CHAIN_ID,
+        commitment,
+        nonce: LARGE_NONCE,
+      });
+      assert.equal(typeof signed.signatureHex, "string");
+    } finally {
+      wipeWallet(wallet);
+    }
+  });
+
+  it("submits nonce 9007199254740993 on the transfer session payload without rounding", async () => {
+    const wallet = createThrowawayWallet();
+    const recipient = createThrowawayWallet();
+    try {
+      const message = buildTransferMessage({
+        chainIdHex: PINNED_CHAIN_ID,
+        fromAddress: wallet.address,
+        toAddress: recipient.address,
+        amount: "5",
+        nonce: LARGE_NONCE,
+      });
+      const localTxId = bytesToHex(computeTransferTxId(message));
+      let seenNonce = null;
+      const client = sessionClient((payload) => {
+        seenNonce = payload.nonce;
+        return { type: "result", ok: true, tx: localTxId };
+      });
+      const submitted = await client.submitTransfer({
+        wallet,
+        toHex: recipient.addressHex,
+        amount: "5",
+        nonce: LARGE_NONCE,
+      });
+      assert.equal(seenNonce, LARGE_NONCE);
+      assert.notEqual(seenNonce, 9007199254740992);
+      assert.equal(submitted.nonce, LARGE_NONCE);
+      const signed = signTransfer({
+        wallet,
+        chainIdHex: PINNED_CHAIN_ID,
+        toAddress: recipient.addressHex,
+        amount: "5",
+        nonce: LARGE_NONCE,
+      });
+      assert.equal(typeof signed.signatureHex, "string");
+    } finally {
+      wipeWallet(wallet);
+      wipeWallet(recipient);
+    }
+  });
+
+  it("classifies checkTxRecovery when the confirmed nonce is 9007199254740993", async () => {
+    const tx = TX;
+    const wallet = ADDRESS;
+    const client = {
+      async getTransaction() {
+        return {
+          included: true,
+          tx,
+          confirmations: 1,
+          sender: wallet,
+        };
+      },
+      async getNonce() {
+        return { confirmed: LARGE_NONCE, pending: LARGE_NONCE };
+      },
+    };
+    const result = await checkTxRecovery(client, {
+      wallet,
+      tx,
+      savedNonce: LARGE_NONCE,
+      waitedEnough: true,
+    });
+    assert.equal(result.state, "confirmed");
+    assert.equal(result.savedNonce, LARGE_NONCE);
+    assert.equal(isStrictNonce(LARGE_NONCE), true);
+    assert.equal(isStrictNonce("01"), false);
+  });
+
+  it("accepts transfer nonce 9007199254740993 on the session relay", async () => {
+    const wallet = createThrowawayWallet();
+    try {
+      const commands = [];
+      const accepted = await runThyreosNodeSession({
+        connectTcp: async () => createMockSocket((line) => {
+          commands.push(line);
+          if (line === "CHAIN") return `CHAIN ${PINNED_CHAIN_ID}`;
+          if (line === "CHALLENGE") return `CHALLENGE ${CHALLENGE}`;
+          if (line.startsWith("AUTH ")) return "ADMIT sess1 tok1";
+          if (line.startsWith("SUBMIT ")) return `OK ${TX}`;
+          return "ERR unknown";
+        }),
+        sendJson: async () => {},
+        waitForSubmit: async () => ({
+          publicKey: wallet.publicKeyHex,
+          handshakeSignature: "22".repeat(4627),
+          challengeNonce: CHALLENGE,
+          to: "77".repeat(32),
+          amount: "5",
+          transferSignature: "33".repeat(4627),
+          nonce: LARGE_NONCE,
+        }),
+      });
+      assert.equal(accepted.ok, true);
+      assert.equal(accepted.tx, TX);
+      const submit = commands.find((line) => line.startsWith("SUBMIT "));
+      assert.ok(submit);
+      assert.equal(submit.trim().split(/\s+/)[3], LARGE_NONCE);
+
+      const rejected = await runThyreosNodeSession({
+        connectTcp: async () => createMockSocket((line) => {
+          if (line === "CHAIN") return `CHAIN ${PINNED_CHAIN_ID}`;
+          if (line === "CHALLENGE") return `CHALLENGE ${CHALLENGE}`;
+          throw new Error(`unexpected command ${line}`);
+        }),
+        sendJson: async () => {},
+        waitForSubmit: async () => ({
+          publicKey: wallet.publicKeyHex,
+          handshakeSignature: "22".repeat(4627),
+          challengeNonce: CHALLENGE,
+          to: "77".repeat(32),
+          amount: "5",
+          transferSignature: "33".repeat(4627),
+          nonce: "01",
+        }),
+      });
+      assert.equal(rejected.ok, false);
+      assert.equal(rejected.code, "bad_request");
     } finally {
       wipeWallet(wallet);
     }

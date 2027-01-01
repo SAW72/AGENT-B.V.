@@ -10,10 +10,10 @@ export const CONFIRMATION_DEPTH = 2;
 
 const TX_HEX = /^[0-9a-f]{64}$/;
 const norm = (value) => String(value ?? "").trim().toLowerCase().replace(/^0x/, "");
-export const isStrictNonce = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 export const U64_MAX = 18446744073709551615n;
 const CANONICAL_U64 = /^(0|[1-9][0-9]*)$/;
 const isObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+const isConfirmationCount = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 export function parseU64Nonce(value) {
   if (typeof value === "bigint") {
@@ -30,6 +30,16 @@ export function parseU64Nonce(value) {
     return parsed;
   }
   return null;
+}
+
+export function isStrictNonce(value) {
+  return parseU64Nonce(value) != null;
+}
+
+function nonceGreaterThan(left, right) {
+  const a = parseU64Nonce(left);
+  const b = parseU64Nonce(right);
+  return a != null && b != null && a > b;
 }
 
 export function nonceForWire(value) {
@@ -59,7 +69,7 @@ function confirmedNonce(read) {
   const body = nonceBody(read);
   if (!body || !isStrictNonce(body.confirmed)) return null;
   if ("pending" in body && !isStrictNonce(body.pending)) return null;
-  return body.confirmed;
+  return nonceForWire(body.confirmed);
 }
 
 function txIncluded(txRead) {
@@ -91,7 +101,9 @@ function consumerMatchesSavedNonce(body, wallet, savedNonce) {
   if (payload.length !== 240) return false;
   const sender = payload.slice(64, 128);
   if (wallet && sender !== norm(wallet)) return false;
-  return payloadNonce(payload) === savedNonce;
+  const found = parseU64Nonce(payloadNonce(payload));
+  const saved = parseU64Nonce(savedNonce);
+  return found != null && saved != null && found === saved;
 }
 
 function consumerConfirmations(consumerRead, { wallet, savedNonce } = {}) {
@@ -103,7 +115,7 @@ function consumerConfirmations(consumerRead, { wallet, savedNonce } = {}) {
   // saved nonce, or recovery stays settling and offers no resend.
   if (!consumerMatchesSavedNonce(seen.body, wallet, savedNonce)) return null;
   const confirmations = seen.body?.confirmations;
-  if (!isStrictNonce(confirmations)) return "read_failed";
+  if (!isConfirmationCount(confirmations)) return "read_failed";
   return confirmations;
 }
 
@@ -123,7 +135,7 @@ export function classifyTx({ txRead, nonceRead, savedNonce, waitedEnough, consum
   if (seen.included) return "confirmed";
   // included false, or a defensive 404, means not found now.
   if (!isStrictNonce(savedNonce)) return "unknown";
-  if (confirmed > savedNonce) {
+  if (nonceGreaterThan(confirmed, savedNonce)) {
     // A passed tip nonce is not enough. never_lands needs the consuming
     // transaction at CONFIRMATION_DEPTH. Until then the nonce is spent on
     // this tip and still settling.
@@ -199,7 +211,7 @@ export async function checkTxRecovery(client, {
     nonceRead = { ok: false, status: errorStatus(err) };
   }
   const confirmed = confirmedNonce(nonceRead);
-  if (confirmed !== null && isStrictNonce(savedNonce) && confirmed > savedNonce) {
+  if (confirmed !== null && isStrictNonce(savedNonce) && nonceGreaterThan(confirmed, savedNonce)) {
     const first = classifyTx({ txRead, nonceRead, savedNonce, waitedEnough: waited });
     if (first !== "read_failed") {
       txRead = checkIdentity(await readTx(client, hash), { wallet, tx: hash, commitment });
@@ -208,7 +220,7 @@ export async function checkTxRecovery(client, {
   let consumerRead;
   const consumerHash = norm(consumerTx);
   if (
-    confirmed !== null && isStrictNonce(savedNonce) && confirmed > savedNonce &&
+    confirmed !== null && isStrictNonce(savedNonce) && nonceGreaterThan(confirmed, savedNonce) &&
     TX_HEX.test(consumerHash) && consumerHash !== hash
   ) {
     consumerRead = checkIdentity(await readTx(client, consumerHash), { wallet, tx: consumerHash });
@@ -217,7 +229,7 @@ export async function checkTxRecovery(client, {
   return {
     state,
     tx: hash,
-    savedNonce: isStrictNonce(savedNonce) ? savedNonce : null,
+    savedNonce: isStrictNonce(savedNonce) ? nonceForWire(savedNonce) : null,
     waitedEnough: waited,
     transaction: txRead.ok && isObject(txRead.body) ? txRead.body : null,
     consumerTx: TX_HEX.test(consumerHash) ? consumerHash : null,

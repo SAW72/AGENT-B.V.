@@ -640,17 +640,17 @@ export function createThyreosClient({
         kind: "anchor",
         payload: {
           commitment: commit,
-          nonce: Number(useNonce),
+          nonce: useNonce,
           anchorSignature: signedAnchor.signatureHex,
         },
         beforeSubmit: typeof beforeSubmit === "function"
-          ? () => beforeSubmit({ tx: localTxId, nonce: Number(useNonce), commitment: commit })
+          ? () => beforeSubmit({ tx: localTxId, nonce: useNonce, commitment: commit })
           : undefined,
       });
     } catch (err) {
       if (err && typeof err === "object") {
         err.tx = localTxId;
-        err.nonce = Number(useNonce);
+        err.nonce = useNonce;
         err.commitment = commit;
       }
       const dropped =
@@ -667,7 +667,7 @@ export function createThyreosClient({
           ok: true,
           tx: localTxId,
           localTxId,
-          nonce: Number(useNonce),
+          nonce: useNonce,
           commitment: commit,
           height: height.height,
           recoveredAfterDrop: true,
@@ -694,7 +694,7 @@ export function createThyreosClient({
       ok: true,
       tx: returnedTx,
       localTxId,
-      nonce: Number(useNonce),
+      nonce: useNonce,
       commitment: commit,
       height: height.height,
     };
@@ -750,6 +750,10 @@ export function createThyreosClient({
       const nonceInfo = await getNonce(wallet.addressHex || bytesToHex(wallet.address));
       useNonce = nonceInfo.nonce;
     }
+    useNonce = nonceForWire(useNonce);
+    if (useNonce == null) {
+      throw new WalletError("bad_nonce", "Nonce must be a canonical unsigned 64-bit integer.");
+    }
 
     const signedTransfer = signTransfer({
       wallet,
@@ -774,7 +778,7 @@ export function createThyreosClient({
       payload: {
         to,
         amount: amountText,
-        nonce: Number(useNonce),
+        nonce: useNonce,
         transferSignature: signedTransfer.signatureHex,
       },
     });
@@ -793,7 +797,7 @@ export function createThyreosClient({
       ok: true,
       tx: returnedTx,
       localTxId,
-      nonce: Number(useNonce),
+      nonce: useNonce,
       to,
       amount: amountText,
       height: height.height,

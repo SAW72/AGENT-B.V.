@@ -1,5 +1,5 @@
 import { THYREOS_NETWORK } from "./network.mjs";
-import { checkTxRecovery, checkNonceForRecovery, isStrictNonce } from "./txRecovery.mjs";
+import { checkTxRecovery, checkNonceForRecovery, isStrictNonce, parseU64Nonce } from "./txRecovery.mjs";
 /**
  * Cross-tab protection for sending the same anchor once.
  * Reusable by Thyreos browser apps.
@@ -200,8 +200,9 @@ export function createAnchorGuard({
       const recordWallet = norm(record.wallet || record.sender || "");
       if (recordWallet && recordWallet !== owner) return "";
       const nonce = record.nonce ?? record.anchorNonce;
-      if (nonce !== savedNonce && Number(nonce) !== savedNonce) return "";
-      if (!Number.isSafeInteger(Number(nonce)) || Number(nonce) < 0) return "";
+      const saved = parseU64Nonce(savedNonce);
+      const found = parseU64Nonce(nonce);
+      if (saved == null || found == null || found !== saved) return "";
       return hash;
     };
     try {

@@ -195,7 +195,7 @@ describe("txRecovery classifyTx", () => {
 
   it("returns read_failed for a malformed confirmed nonce", () => {
     const txRead = { ok: true, body: livePending() };
-    for (const confirmed of ["1", "0", null, undefined, -1, 1.5, Number.NaN, true]) {
+    for (const confirmed of ["01", " 1", null, undefined, -1, 1.5, Number.NaN, true]) {
       assert.equal(classifyTx({
         txRead,
         nonceRead: { ok: true, body: { confirmed, pending: 1 } },
@@ -209,8 +209,9 @@ describe("txRecovery classifyTx", () => {
       savedNonce: 0,
       waitedEnough: true,
     }), "read_failed");
-    assert.equal(isStrictNonce("0"), false);
+    assert.equal(isStrictNonce("0"), true);
     assert.equal(isStrictNonce(0), true);
+    assert.equal(isStrictNonce("01"), false);
   });
 
   it("validates the raw confirmed nonce from a client nonce read", () => {
@@ -218,7 +219,7 @@ describe("txRecovery classifyTx", () => {
       txRead: { ok: true, body: livePending() },
       nonceRead: {
         ok: true,
-        body: { confirmed: 1, pending: 1, nonce: 1, raw: { confirmed: "1", pending: 1 } },
+        body: { confirmed: 1, pending: 1, nonce: 1, raw: { confirmed: "01", pending: 1 } },
       },
       savedNonce: 0,
       waitedEnough: true,
@@ -333,7 +334,7 @@ describe("txRecovery checkTxRecovery", () => {
   it("returns read_failed for a malformed raw confirmed nonce", async () => {
     const client = mockClient({
       txs: [livePending()],
-      nonce: { confirmed: "1", pending: 1 },
+      nonce: { confirmed: "01", pending: 1 },
     });
     const result = await checkTxRecovery(client, {
       wallet: WALLET,
