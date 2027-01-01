@@ -126,19 +126,79 @@ function startRelayServer({ connectTcp }) {
 }
 
 describe("old two-connection relay flow against a connection-bound node", () => {
-  it("returns REJECT replay for GET challenge then POST anchor", async () => {
+  it("refuses GET challenge and POST anchor without opening a node connection", async () => {
+    let tcpCalls = 0;
+    const handle = createThyreosRelayHandler({
+      connectTcp: async () => {
+        tcpCalls += 1;
+        throw new Error("tcp should not run for disabled challenge or anchor routes");
+      },
+    });
+    const wallet = createThrowawayWallet();
+    try {
+      const challengeResp = await handle(
+        new Request("https://relay.test/api/thyreos/challenge"),
+        {},
+      );
+      const challengeBody = await challengeResp.json();
+      assert.equal(challengeResp.status, 400);
+      assert.equal(challengeBody.ok, false);
+      assert.equal(challengeBody.code, "session_required");
+      assert.equal(challengeBody.challenge, undefined);
+      assert.equal(tcpCalls, 0);
+
+      const handshake = signHandshake({
+        wallet,
+        chainIdHex: PINNED_CHAIN_ID,
+        challengeNonce: "44".repeat(32),
+      });
+      const anchorResp = await handle(
+        new Request("https://relay.test/api/thyreos/anchor", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            publicKey: wallet.publicKeyHex,
+            handshakeSignature: handshake.signatureHex,
+            challengeNonce: "44".repeat(32),
+            commitment: "55".repeat(32),
+            anchorSignature: "33".repeat(4627),
+            nonce: 0,
+          }),
+        }),
+        {},
+      );
+      const anchorBody = await anchorResp.json();
+      assert.equal(anchorResp.status, 400);
+      assert.equal(anchorBody.ok, false);
+      assert.equal(anchorBody.code, "session_required");
+      assert.equal(tcpCalls, 0);
+    } finally {
+      wipeWallet(wallet);
+    }
+  });
+
+  it("still refuses the split-connection HTTP flow when a node is listening", async () => {
     const node = await startConnectionBoundNode();
-    const relay = await startRelayServer({ connectTcp: connectTcpFactory(node.port) });
+    let tcpCalls = 0;
+    const innerConnect = connectTcpFactory(node.port);
+    const relay = await startRelayServer({
+      connectTcp: (...args) => {
+        tcpCalls += 1;
+        return innerConnect(...args);
+      },
+    });
     const wallet = createThrowawayWallet();
     try {
       const challengeResp = await fetch(`http://127.0.0.1:${relay.port}/api/thyreos/challenge`);
       const challengeBody = await challengeResp.json();
-      assert.equal(challengeResp.status, 200);
-      assert.equal(typeof challengeBody.challenge, "string");
+      assert.equal(challengeResp.status, 400);
+      assert.equal(challengeBody.ok, false);
+      assert.equal(challengeBody.code, "session_required");
+      assert.equal(challengeBody.challenge, undefined);
       const handshake = signHandshake({
         wallet,
         chainIdHex: PINNED_CHAIN_ID,
-        challengeNonce: challengeBody.challenge,
+        challengeNonce: "44".repeat(32),
       });
       const anchorResp = await fetch(`http://127.0.0.1:${relay.port}/api/thyreos/anchor`, {
         method: "POST",
@@ -146,17 +206,17 @@ describe("old two-connection relay flow against a connection-bound node", () => 
         body: JSON.stringify({
           publicKey: wallet.publicKeyHex,
           handshakeSignature: handshake.signatureHex,
-          challengeNonce: challengeBody.challenge,
+          challengeNonce: "44".repeat(32),
           commitment: "55".repeat(32),
           anchorSignature: "33".repeat(4627),
           nonce: 0,
         }),
       });
       const anchorBody = await anchorResp.json();
-      const raw = String(anchorBody.code || anchorBody.error || "");
       assert.equal(anchorResp.status, 400);
       assert.equal(anchorBody.ok, false);
-      assert.match(raw, /REJECT replay/);
+      assert.equal(anchorBody.code, "session_required");
+      assert.equal(tcpCalls, 0);
     } finally {
       wipeWallet(wallet);
       relay.server.close();

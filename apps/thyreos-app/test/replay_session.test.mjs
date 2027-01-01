@@ -243,7 +243,7 @@ function startRelayServer({ connectTcp }) {
 }
 
 describe("connection-bound challenge replay regression", () => {
-  it("rejects AUTH on a second TCP connection and accepts a held session", async () => {
+  it("refuses the split-connection challenge and anchor routes and accepts a held session", async () => {
     const node = await startConnectionBoundNode();
     const connectTcp = connectTcpFactory(node.port);
     const relay = await startRelayServer({ connectTcp });
@@ -251,10 +251,14 @@ describe("connection-bound challenge replay regression", () => {
     try {
       const challengeResp = await fetch(`http://127.0.0.1:${relay.port}/api/thyreos/challenge`);
       const challengeBody = await challengeResp.json();
+      assert.equal(challengeResp.status, 400);
+      assert.equal(challengeBody.ok, false);
+      assert.equal(challengeBody.code, "session_required");
+      assert.equal(challengeBody.challenge, undefined);
       const handshake = signHandshake({
         wallet,
         chainIdHex: PINNED_CHAIN_ID,
-        challengeNonce: challengeBody.challenge,
+        challengeNonce: "44".repeat(32),
       });
       const oldStyle = await fetch(`http://127.0.0.1:${relay.port}/api/thyreos/anchor`, {
         method: "POST",
@@ -262,7 +266,7 @@ describe("connection-bound challenge replay regression", () => {
         body: JSON.stringify({
           publicKey: wallet.publicKeyHex,
           handshakeSignature: handshake.signatureHex,
-          challengeNonce: challengeBody.challenge,
+          challengeNonce: "44".repeat(32),
           commitment: "55".repeat(32),
           anchorSignature: "33".repeat(4627),
           nonce: 0,
@@ -271,7 +275,7 @@ describe("connection-bound challenge replay regression", () => {
       const oldBody = await oldStyle.json();
       assert.equal(oldStyle.status, 400);
       assert.equal(oldBody.ok, false);
-      assert.match(String(oldBody.code || oldBody.error || ""), /REJECT replay/);
+      assert.equal(oldBody.code, "session_required");
 
       const client = createThyreosClient({
         apiBase: `http://127.0.0.1:${relay.port}`,

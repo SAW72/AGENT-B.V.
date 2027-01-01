@@ -70,7 +70,7 @@ Relay (`relay.mjs`):
 - Node `REJECT` lines are mapped to a friendly `error` while the raw line stays in `code`
 - `POST /api/thyreos/transfer` is refused. Browsers must submit transfers on `/api/thyreos/session`
 - `GET /api/thyreos/block/<height>` sends `BLOCKAT <height>` and returns the BLOCK line
-- The split-connection `POST /api/thyreos/anchor` route remains for the same reason it remains in 1.2.0. Browser anchors and transfers use the session
+- The split-connection `GET /api/thyreos/challenge` and `POST /api/thyreos/anchor` routes are disabled. Browsers use `/api/thyreos/session`
 
 ## Changes from 1.4.0 to 1.4.1
 
