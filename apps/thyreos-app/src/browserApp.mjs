@@ -72,6 +72,9 @@ const SAMPLE_FINGERPRINT = "22".repeat(32);
 const state = {
   wallet: null,
   busy: false,
+  faucetBusy: false,
+  createBusy: false,
+  unlockBusy: false,
   lastReceipt: null,
   funded: false,
   anchored: false,
@@ -84,6 +87,9 @@ const state = {
   originalFingerprint: "",
   partialChoice: null,
 };
+
+let pinnedSigningWallet = null;
+let pinnedSigningAddress = "";
 
 const els = {
   status: document.getElementById("status"),
@@ -621,13 +627,30 @@ async function refreshBalance() {
   return balance;
 }
 
+function isWalletOpInFlight() {
+  return Boolean(state.busy || state.faucetBusy || state.createBusy || state.unlockBusy);
+}
+
+function walletReplaceBlocked() {
+  return Boolean(state.busy || state.faucetBusy);
+}
+
+function updateWalletControls() {
+  const blocked = isWalletOpInFlight();
+  if (els.createWallet) els.createWallet.disabled = blocked;
+  if (els.saveWallet) els.saveWallet.disabled = blocked || !state.wallet;
+  if (els.unlockWallet) els.unlockWallet.disabled = blocked || !hasSavedEncryptedWallet();
+  if (els.faucet) els.faucet.disabled = blocked || !state.wallet;
+  updateAnchorEnabled();
+}
+
 function updateAnchorEnabled() {
   const source = Number(els.sourceChain.value);
   const refused = REFUSED_SOURCE_CHAIN_IDS.has(source);
   els.chainNote.textContent = refused
     ? "That source chain is mainnet and will be refused."
     : "Base Sepolia is the allowed test source chain.";
-  els.anchor.disabled = !state.wallet || refused || state.busy;
+  els.anchor.disabled = !state.wallet || refused || state.busy || state.faucetBusy;
 }
 
 // Shown before stamping, next to the ERC-8004 fields, only while signed in to
@@ -653,6 +676,10 @@ function endRewardsSession() {
 }
 
 function replaceWallet(nextWallet) {
+  if (walletReplaceBlocked()) {
+    setStatus("Wait for the faucet or anchor operation to finish before replacing the wallet.");
+    return false;
+  }
   const previousKey = walletKeyOf(state.wallet);
   const nextKey = walletKeyOf(nextWallet);
   if (state.wallet) {
@@ -662,6 +689,7 @@ function replaceWallet(nextWallet) {
   if (previousKey && previousKey !== nextKey) {
     endRewardsSession();
   }
+  return true;
 }
 
 function confirmReplaceFundedWallet() {
@@ -672,7 +700,10 @@ function confirmReplaceFundedWallet() {
 }
 
 async function showWallet(wallet, statusMessage) {
-  replaceWallet(wallet);
+  if (replaceWallet(wallet) !== true) {
+    if (wallet && wallet !== state.wallet) wipeWallet(wallet);
+    return false;
+  }
   els.walletAddress.textContent = state.wallet.addressHex;
   els.walletBox.hidden = false;
   els.balance.textContent = "checking...";
@@ -693,13 +724,26 @@ async function showWallet(wallet, statusMessage) {
     setError(friendlyError(err));
     failStatus("Wallet created, but the balance could not be checked. Retry when the network is available.");
   }
+  updateWalletControls();
+  return true;
 }
 
 async function onCreateWallet() {
   setError("");
   clearLookupUi();
+  if (walletReplaceBlocked() || isWalletOpInFlight()) {
+    setStatus("Wait for the current wallet, faucet, or anchor operation to finish.");
+    return;
+  }
   if (!confirmReplaceFundedWallet()) return;
-  await showWallet(createThrowawayWallet(), "Wallet created in memory. Next: get free test tokens.");
+  state.createBusy = true;
+  updateWalletControls();
+  try {
+    await showWallet(createThrowawayWallet(), "Wallet created in memory. Next: get free test tokens.");
+  } finally {
+    state.createBusy = false;
+    updateWalletControls();
+  }
 }
 
 function faucetRetryStatus(message, fallback) {
@@ -711,14 +755,27 @@ function faucetRetryStatus(message, fallback) {
 
 async function onFaucet() {
   if (!state.wallet) return;
+  if (isWalletOpInFlight()) {
+    setStatus("Wait for the current wallet, faucet, or anchor operation to finish.");
+    return;
+  }
+  const dripWallet = state.wallet;
+  const dripAddress = String(dripWallet.addressHex || "");
   setError("");
   clearLookupUi();
-  els.faucet.disabled = true;
+  state.faucetBusy = true;
+  updateWalletControls();
   setStatus("Requesting free test tokens...");
   try {
-    await client.requestFaucetDrip(state.wallet.addressHex);
+    await client.requestFaucetDrip(dripAddress);
     await new Promise((resolve) => setTimeout(resolve, 1500));
-    const balance = await refreshBalance();
+    if (state.wallet !== dripWallet || String(state.wallet?.addressHex || "") !== dripAddress) {
+      throw Object.assign(new Error("The wallet changed during the faucet drip."), {
+        friendly: "The wallet changed during the faucet drip.",
+      });
+    }
+    const balance = await client.getBalance(dripAddress);
+    els.balance.textContent = `${balance.amount} test tokens`;
     if (anchorDidNotFinish) {
       anchorDidNotFinish = false;
       els.anchorProgress.hidden = true;
@@ -736,17 +793,32 @@ async function onFaucet() {
     setError(message);
     failStatus(faucetRetryStatus(message, "The faucet request did not finish. Retry after reading the error."));
   } finally {
-    els.faucet.disabled = false;
+    state.faucetBusy = false;
+    updateWalletControls();
+  }
+}
+
+function assertPinnedSigningWallet() {
+  if (!pinnedSigningWallet) return;
+  if (
+    state.wallet !== pinnedSigningWallet ||
+    String(state.wallet?.addressHex || "") !== pinnedSigningAddress
+  ) {
+    throw Object.assign(new Error("The wallet changed during the anchor. Nothing was sent."), {
+      friendly: "The wallet changed during the anchor. Nothing was sent.",
+      sendState: "not_sent",
+    });
   }
 }
 
 function currentStampInput() {
   const now = Math.floor(Date.now() / 1000);
+  const attestorHex = pinnedSigningAddress || state.wallet.addressHex;
   return {
     botId: els.botId.value,
     fingerprint: els.fingerprint.value,
     sourceChainId: Number(els.sourceChain.value),
-    attestorHex: state.wallet.addressHex,
+    attestorHex,
     issuedAt: now,
     expiresAt: now + 86400,
     sequence: 1,
@@ -954,6 +1026,10 @@ async function onSaveWallet() {
     setError("Create a wallet first.");
     return;
   }
+  if (isWalletOpInFlight()) {
+    setStatus("Wait for the current wallet, faucet, or anchor operation to finish.");
+    return;
+  }
   try {
     let overwrite = false;
     if (hasSavedEncryptedWallet()) {
@@ -983,12 +1059,21 @@ async function onSaveWallet() {
 async function onUnlockWallet() {
   setError("");
   clearLookupUi();
+  if (walletReplaceBlocked() || isWalletOpInFlight()) {
+    setStatus("Wait for the current wallet, faucet, or anchor operation to finish.");
+    return;
+  }
   if (!confirmReplaceFundedWallet()) return;
+  state.unlockBusy = true;
+  updateWalletControls();
   try {
     const wallet = await unlockEncryptedWallet(els.walletPassword.value);
     await showWallet(wallet, "Saved wallet unlocked in memory. Next: get free test tokens if needed.");
   } catch (err) {
     setError(unlockFailureMessage(err));
+  } finally {
+    state.unlockBusy = false;
+    updateWalletControls();
   }
 }
 
@@ -1028,13 +1113,13 @@ async function initRewards() {
     els.rewardsPanel.hidden = true;
     // Saving the wallet is not a rewards feature. Keep it available with rewards off.
     if (els.persistBox) els.persistBox.hidden = false;
-    if (els.unlockWallet) els.unlockWallet.disabled = !hasSavedEncryptedWallet();
+    updateWalletControls();
     return;
   }
   els.rewardsPanel.hidden = false;
   if (els.persistBox) els.persistBox.hidden = false;
   els.rewardsDisclaimer.textContent = REWARDS_DISCLAIMER;
-  if (els.unlockWallet) els.unlockWallet.disabled = !hasSavedEncryptedWallet();
+  updateWalletControls();
   try {
     await rewards.getRules();
   } catch {
@@ -2196,17 +2281,26 @@ function saveFailedBeforeSend() {
 
 async function onAnchor() {
   if (state.busy) return;
+  if (state.faucetBusy || state.createBusy || state.unlockBusy) {
+    setStatus("Wait for the current wallet or faucet operation to finish.");
+    return;
+  }
   if (!state.wallet) {
     setError("Create a throwaway wallet first.");
     return;
   }
+  // Pin the signing wallet before any await, stamp build, or confirmation dialog.
+  const signingWallet = state.wallet;
+  const signingAddress = String(signingWallet.addressHex || "");
+  pinnedSigningWallet = signingWallet;
+  pinnedSigningAddress = signingAddress;
   // Take the busy flag before any await or confirmation dialog.
   state.busy = true;
   els.anchor.disabled = true;
   setError("");
   clearLookupUi();
   hidePartialChoice();
-  updateAnchorEnabled();
+  updateWalletControls();
   els.anchorProgress.hidden = false;
   anchorDidNotFinish = false;
   let sendLease = null;
@@ -2215,7 +2309,8 @@ async function onAnchor() {
   let sendWallet = "";
   let sendStamp = "";
   try {
-    const sendingWallet = state.wallet;
+    assertPinnedSigningWallet();
+    const sendingWallet = signingWallet;
     const source = Number(els.sourceChain.value);
     if (REFUSED_SOURCE_CHAIN_IDS.has(source)) {
       throw Object.assign(new Error("Mainnet source chains are refused."), {
@@ -2225,6 +2320,7 @@ async function onAnchor() {
     els.anchorProgress.textContent = "Checking the pinned testnet chain...";
     setStatus("Checking the " + THYREOS_NETWORK.name + "...");
     await client.getHeight();
+    assertPinnedSigningWallet();
 
     const originalFingerprint = els.fingerprint.value.trim().toLowerCase().replace(/^0x/, "");
     state.originalFingerprint = originalFingerprint;
@@ -2853,8 +2949,9 @@ async function onAnchor() {
       receipt = { tx: recoveredAnchorTx };
     } else {
       try {
-        const signingWallet = state.wallet;
+        assertPinnedSigningWallet();
         receipt = await withWalletSendLock(signingWallet.addressHex, async () => {
+          assertPinnedSigningWallet();
           if (!state.wallet || state.wallet.addressHex !== signingWallet.addressHex) {
             throw Object.assign(new Error("The wallet changed before sending. Nothing was sent."), { sendState: "not_sent" });
           }
@@ -2890,7 +2987,7 @@ async function onAnchor() {
           // No nonce is passed: the client reads a fresh nonce inside this lock
           // before signing and submitting.
           const result = await client.submitZeroAmountAnchor({
-            wallet: state.wallet,
+            wallet: signingWallet,
             commitmentHex: submitted.receipt.commitmentHex,
             beforeSubmit: (info) => {
               sendLease.beforeSubmit(info);
@@ -3170,7 +3267,9 @@ async function onAnchor() {
       sendLease = null;
     }
     state.busy = false;
-    updateAnchorEnabled();
+    pinnedSigningWallet = null;
+    pinnedSigningAddress = "";
+    updateWalletControls();
   }
 }
 
