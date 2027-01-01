@@ -491,6 +491,53 @@ describe("Agent BV saved wallet security", () => {
     }
   });
 
+  it("keeps a newer saved wallet when a legacy KDF upgrade races with another save", async () => {
+    const inner = createMemoryStorage();
+    const walletA = createThrowawayWallet();
+    const walletB = createThrowawayWallet();
+    const passwordA = "sixteen-char-pw!";
+    const passwordB = "sixteen-char-pw2";
+    try {
+      const recordA = await createLegacyV1Record(walletA, passwordA);
+      inner.setItem(REWARDS_WALLET_STORE_KEY, JSON.stringify({ ...recordA, iterations: 210000 }));
+      const tempB = createMemoryStorage();
+      await saveEncryptedWallet(walletB, passwordB, tempB);
+      const recordB = tempB.getItem(REWARDS_WALLET_STORE_KEY);
+
+      let walletReads = 0;
+      const storage = {
+        getItem(key) {
+          if (key === REWARDS_WALLET_STORE_KEY) {
+            walletReads += 1;
+            if (walletReads === 2) inner.setItem(REWARDS_WALLET_STORE_KEY, recordB);
+          }
+          return inner.getItem(key);
+        },
+        setItem(key, value) {
+          inner.setItem(key, value);
+        },
+        removeItem(key) {
+          inner.removeItem(key);
+        },
+      };
+
+      const unlockedA = await unlockEncryptedWallet(passwordA, storage);
+      assert.equal(unlockedA.addressHex, walletA.addressHex);
+      assert.equal(unlockedA.upgradedKdf, false);
+      assert.equal(inner.getItem(REWARDS_WALLET_STORE_KEY), recordB);
+      const savedB = JSON.parse(inner.getItem(REWARDS_WALLET_STORE_KEY));
+      assert.equal(savedB.addressHex, walletB.addressHex);
+      assert.equal(savedB.iterations, 600000);
+      const unlockedB = await unlockEncryptedWallet(passwordB, inner);
+      assert.equal(unlockedB.addressHex, walletB.addressHex);
+      wipeWallet(unlockedA);
+      wipeWallet(unlockedB);
+    } finally {
+      wipeWallet(walletA);
+      wipeWallet(walletB);
+    }
+  });
+
   it("warns on a legacy weak-KDF unlock when the password is too short to upgrade", async () => {
     const storage = createMemoryStorage();
     const wallet = createThrowawayWallet();

@@ -848,7 +848,9 @@ export async function saveEncryptedWallet(
   const passwordError = newWalletPasswordError(password);
   if (passwordError) throw passwordError;
   const existing = storage.getItem(REWARDS_WALLET_STORE_KEY);
-  if (existing && options?.overwrite !== true) {
+  if (options?.expectedRaw != null) {
+    if (existing !== options.expectedRaw) return false;
+  } else if (existing && options?.overwrite !== true) {
     throw walletStoreError(
       "A saved wallet already exists. Confirm overwrite to replace it.",
       "saved_wallet_exists",
@@ -864,6 +866,12 @@ export async function saveEncryptedWallet(
     await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, packed),
   );
   packed.fill(0);
+  if (
+    options?.expectedRaw != null
+    && storage.getItem(REWARDS_WALLET_STORE_KEY) !== options.expectedRaw
+  ) {
+    return false;
+  }
   storage.setItem(
     REWARDS_WALLET_STORE_KEY,
     JSON.stringify({
@@ -877,6 +885,7 @@ export async function saveEncryptedWallet(
     }),
   );
   clearUnlockThrottle(storage);
+  return true;
 }
 
 export async function unlockEncryptedWallet(password, storage = globalThis.localStorage) {
@@ -916,9 +925,17 @@ export async function unlockEncryptedWallet(password, storage = globalThis.local
   // not stop offline password guessing.
   if (wallet.legacyKdf && !newWalletPasswordError(password)) {
     try {
-      await saveEncryptedWallet(wallet, password, storage, { overwrite: true });
-      wallet.legacyKdf = false;
-      wallet.upgradedKdf = true;
+      const current = storage.getItem(REWARDS_WALLET_STORE_KEY);
+      if (current === raw) {
+        const wrote = await saveEncryptedWallet(wallet, password, storage, {
+          overwrite: true,
+          expectedRaw: raw,
+        });
+        if (wrote !== false) {
+          wallet.legacyKdf = false;
+          wallet.upgradedKdf = true;
+        }
+      }
     } catch {
       // Keep the unlocked in-memory wallet even if the upgrade write fails.
     }
