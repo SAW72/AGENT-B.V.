@@ -1086,8 +1086,16 @@ async function onSaveWallet() {
   try {
     let overwrite = false;
     if (hasSavedEncryptedWallet()) {
+      let savedAddress = "";
+      try {
+        savedAddress = String(readSavedEncryptedWalletRecord(globalThis.localStorage)?.addressHex || "").trim();
+      } catch {
+        savedAddress = "";
+      }
       const confirmed = globalThis.confirm(
-        "Saving will permanently replace the existing saved wallet. Back up the current saved wallet first if you still need it. Continue?",
+        savedAddress
+          ? `Saving will permanently replace the saved wallet ${savedAddress}. Back up the current saved wallet first if you still need it. Continue?`
+          : "Saving will permanently replace the existing saved wallet. Back up the current saved wallet first if you still need it. Continue?",
       );
       if (!confirmed) {
         setError("");
