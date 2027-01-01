@@ -495,11 +495,11 @@ export async function releaseGlobalSessionSlot(env, sessionId) {
   return { ok: true };
 }
 
-function createFallbackLimiter({ periodMs }) {
+function createFallbackLimiter({ periodMs, now = () => Date.now() }) {
   const hits = new Map();
 
-  function prune(now) {
-    const windowStart = now - periodMs;
+  function prune(current) {
+    const windowStart = current - periodMs;
     for (const [key, stamps] of hits) {
       const live = stamps.filter((stamp) => stamp > windowStart);
       if (live.length === 0) hits.delete(key);
@@ -509,21 +509,21 @@ function createFallbackLimiter({ periodMs }) {
 
   return {
     check(key, limit) {
-      const now = Date.now();
-      prune(now);
-      const windowStart = now - periodMs;
+      const current = now();
+      prune(current);
+      const windowStart = current - periodMs;
       const stamps = (hits.get(key) || []).filter((stamp) => stamp > windowStart);
       if (stamps.length >= limit) {
         hits.set(key, stamps);
-        const retryAfter = Math.max(1, Math.ceil((stamps[0] + periodMs - now) / 1000));
+        const retryAfter = Math.max(1, Math.ceil((stamps[0] + periodMs - current) / 1000));
         return { success: false, retryAfter };
       }
-      stamps.push(now);
+      stamps.push(current);
       hits.set(key, stamps);
       return { success: true, retryAfter: Math.ceil(periodMs / 1000) };
     },
     size() {
-      prune(Date.now());
+      prune(now());
       return hits.size;
     },
   };
@@ -1338,22 +1338,25 @@ function routeBucket(pathname) {
  *   connectTcp?: Function,
  *   fetchImpl?: Function,
  *   fallbackRateLimit?: { limit?: number, periodMs?: number },
+ *   now?: () => number,
  * }} [options]
  */
 export function createThyreosRelayHandler({
   connectTcp,
   fetchImpl = globalThis.fetch,
   fallbackRateLimit,
+  now = () => Date.now(),
 } = {}) {
   let fallback = null;
   let fallbackKey = "";
   // Localhost and .test fallback only. Production uses SESSION_GATE.
   const faucetAddressDrips = new Map();
 
-  function localReserveFaucetAddress(address, now = Date.now()) {
-    const retryAfter = faucetCooldownRetryAfter(faucetAddressDrips, address, now);
+  function localReserveFaucetAddress(address) {
+    const current = now();
+    const retryAfter = faucetCooldownRetryAfter(faucetAddressDrips, address, current);
     if (retryAfter > 0) return { ok: false, retryAfter };
-    faucetAddressDrips.set(address, now);
+    faucetAddressDrips.set(address, current);
     return { ok: true };
   }
 
@@ -1422,7 +1425,7 @@ export function createThyreosRelayHandler({
     const periodMs = resolveRateLimitConfig(env, fallbackRateLimit).periodMs;
     const key = String(periodMs);
     if (!fallback || fallbackKey !== key) {
-      fallback = createFallbackLimiter({ periodMs });
+      fallback = createFallbackLimiter({ periodMs, now });
       fallbackKey = key;
     }
     return fallback;

@@ -331,8 +331,10 @@ describe("shared layer 1.4.1 hardening", () => {
       { limit: 2, periodMs: 60000 },
     );
 
+    let clock = 1_000_000;
     const handle = createThyreosRelayHandler({
       fetchImpl: async () => jsonResponse({ ok: true }),
+      now: () => clock,
     });
     const env = {
       RELAY_FAUCET_RATE_LIMIT: "2",
@@ -361,8 +363,9 @@ describe("shared layer 1.4.1 hardening", () => {
     assert.equal(first.status, 200);
     assert.equal(second.status, 200);
     assert.equal(third.status, 429);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    assert.equal(handle.fallbackSize() >= 0, true);
+    assert.equal(handle.fallbackSize() > 0, true);
+    clock += 50;
+    assert.equal(handle.fallbackSize(), 0);
     const after = await handle(edgeRequest("/api/faucet/drip", {
       method: "POST",
       headers,
