@@ -9,6 +9,7 @@ import { THYREOS_NETWORK } from "./network.mjs";
 import {
   CONNECT_SRC,
   DEFAULT_MAX_CONCURRENT_SESSIONS,
+  DEFAULT_MAX_CONCURRENT_SESSIONS_PER_IP,
   DEFAULT_RELAY_FAUCET_RATE_LIMIT,
   DEFAULT_RELAY_RATE_LIMIT,
   DEFAULT_RELAY_RATE_PERIOD_MS,
@@ -36,6 +37,7 @@ const U128_MAX = 340282366920938463463374607431768211455n;
 
 export {
   DEFAULT_MAX_CONCURRENT_SESSIONS,
+  DEFAULT_MAX_CONCURRENT_SESSIONS_PER_IP,
   MAX_UPSTREAM_RESPONSE_BYTES,
   MAX_WS_MESSAGE_BYTES,
   MAX_WS_QUEUED_MESSAGES,
@@ -116,7 +118,7 @@ function normalizeHex(value) {
     .replace(/^0x/, "");
 }
 
-function clientIp(request) {
+export function clientIp(request) {
   const cfIp = request.headers.get("CF-Connecting-IP");
   if (cfIp && cfIp.trim()) return cfIp.trim();
   return "local";
@@ -178,9 +180,38 @@ export function resolveMaxConcurrentSessions(env = {}) {
   return positiveNumber(env.MAX_CONCURRENT_SESSIONS, DEFAULT_MAX_CONCURRENT_SESSIONS);
 }
 
+export function resolveMaxConcurrentSessionsPerIp(env = {}) {
+  return positiveNumber(env.MAX_CONCURRENT_SESSIONS_PER_IP, DEFAULT_MAX_CONCURRENT_SESSIONS_PER_IP);
+}
+
+function leaseExpiresAt(entry) {
+  if (typeof entry === "number" && Number.isFinite(entry)) return entry;
+  if (entry && typeof entry === "object" && Number.isFinite(Number(entry.expiresAt))) {
+    return Number(entry.expiresAt);
+  }
+  return 0;
+}
+
+function leaseClientKey(entry) {
+  if (entry && typeof entry === "object" && typeof entry.clientKey === "string" && entry.clientKey) {
+    return entry.clientKey;
+  }
+  return "";
+}
+
+function countLeasesForClient(leases, clientKey) {
+  const key = String(clientKey || "").trim();
+  if (!key) return 0;
+  let count = 0;
+  for (const entry of leases.values()) {
+    if (leaseClientKey(entry) === key) count += 1;
+  }
+  return count;
+}
+
 function pruneExpiredLeases(leases, now = Date.now()) {
-  for (const [key, expiresAt] of leases) {
-    if (expiresAt <= now) leases.delete(key);
+  for (const [key, entry] of leases) {
+    if (leaseExpiresAt(entry) <= now) leases.delete(key);
   }
 }
 
@@ -274,6 +305,8 @@ export class ThyreosSessionGate {
         return sessionGateJson(400, { ok: false, error: "sessionId is required." });
       }
       const maxSessions = positiveNumber(body.maxSessions, DEFAULT_MAX_CONCURRENT_SESSIONS);
+      const maxPerIp = positiveNumber(body.maxPerIp, resolveMaxConcurrentSessionsPerIp(this.env));
+      const clientKey = String(body.clientKey || "local").trim() || "local";
       const ttlMs = resolveSessionTtlMs(this.env, body.ttlMs);
       if (this.leases.has(sessionId)) {
         return sessionGateJson(200, { ok: true, activeCount: this.leases.size });
@@ -281,7 +314,14 @@ export class ThyreosSessionGate {
       if (this.leases.size >= maxSessions) {
         return sessionGateJson(503, { ok: false, error: "Too many active sessions." });
       }
-      this.leases.set(sessionId, Date.now() + ttlMs);
+      if (countLeasesForClient(this.leases, clientKey) >= maxPerIp) {
+        return sessionGateJson(429, {
+          ok: false,
+          error: "Too many active sessions for this IP.",
+          code: "too_many_sessions_for_ip",
+        });
+      }
+      this.leases.set(sessionId, { expiresAt: Date.now() + ttlMs, clientKey });
       await this.persist();
       return sessionGateJson(200, { ok: true, activeCount: this.leases.size });
     }
@@ -303,16 +343,18 @@ function sessionGateStub(env) {
   return env.SESSION_GATE.get(id);
 }
 
-export async function acquireGlobalSessionSlot(env, sessionId, maxSessions) {
+export async function acquireGlobalSessionSlot(env, sessionId, maxSessions, clientKey, maxPerIp) {
   const id = String(sessionId || "").trim();
   const max = positiveNumber(maxSessions, resolveMaxConcurrentSessions(env || {}));
+  const perIp = positiveNumber(maxPerIp, resolveMaxConcurrentSessionsPerIp(env || {}));
+  const ip = String(clientKey || "local").trim() || "local";
   const ttlMs = resolveSessionTtlMs(env || {});
   const stub = sessionGateStub(env);
   if (stub) {
     const response = await stub.fetch("https://thyreos-session-gate/acquire", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId: id, maxSessions: max, ttlMs }),
+      body: JSON.stringify({ sessionId: id, maxSessions: max, maxPerIp: perIp, clientKey: ip, ttlMs }),
     });
     let body = {};
     try {
@@ -320,11 +362,12 @@ export async function acquireGlobalSessionSlot(env, sessionId, maxSessions) {
     } catch {
       body = {};
     }
-    if (response.status === 503 || body.ok !== true) {
+    if (response.status === 429 || response.status === 503 || body.ok !== true) {
       return {
         ok: false,
-        status: 503,
+        status: response.status === 429 ? 429 : 503,
         error: body.error || "Too many active sessions.",
+        code: body.code || "",
       };
     }
     return { ok: true, activeCount: body.activeCount };
@@ -340,7 +383,15 @@ export async function acquireGlobalSessionSlot(env, sessionId, maxSessions) {
   if (fallbackSessionLeases.size >= max) {
     return { ok: false, status: 503, error: "Too many active sessions." };
   }
-  fallbackSessionLeases.set(id, Date.now() + ttlMs);
+  if (countLeasesForClient(fallbackSessionLeases, ip) >= perIp) {
+    return {
+      ok: false,
+      status: 429,
+      error: "Too many active sessions for this IP.",
+      code: "too_many_sessions_for_ip",
+    };
+  }
+  fallbackSessionLeases.set(id, { expiresAt: Date.now() + ttlMs, clientKey: ip });
   return { ok: true, activeCount: fallbackSessionLeases.size };
 }
 

@@ -11,11 +11,13 @@ import { DurableObject } from "cloudflare:workers";
 import {
   acquireGlobalSessionSlot,
   attachThyreosSessionWebSocket,
+  clientIp,
   createThyreosRelayHandler,
   isAllowedSessionOrigin,
   isThyreosSessionUpgrade,
   releaseGlobalSessionSlot,
   resolveMaxConcurrentSessions,
+  resolveMaxConcurrentSessionsPerIp,
   ThyreosSessionGate as SharedThyreosSessionGate,
   withSecurityHeaders,
 } from "./shared/thyreos-client/relay.mjs";
@@ -162,9 +164,15 @@ export default {
         env,
         sessionId,
         resolveMaxConcurrentSessions(env),
+        clientIp(request),
+        resolveMaxConcurrentSessionsPerIp(env),
       );
       if (!acquired.ok) {
-        return jsonApi(503, { ok: false, error: "Too many active sessions." });
+        return jsonApi(acquired.status === 429 ? 429 : 503, {
+          ok: false,
+          error: acquired.error || "Too many active sessions.",
+          ...(acquired.code ? { code: acquired.code } : {}),
+        });
       }
       const id = env.THYREOS_NODE_SESSION.newUniqueId();
       const headers = new Headers(request.headers);

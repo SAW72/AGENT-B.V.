@@ -3,6 +3,7 @@ import { readdirSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
   DEFAULT_MAX_CONCURRENT_SESSIONS,
+  DEFAULT_MAX_CONCURRENT_SESSIONS_PER_IP,
   DEFAULT_RELAY_FAUCET_RATE_LIMIT,
   DEFAULT_RELAY_SESSION_RATE_LIMIT,
   MAX_UPSTREAM_RESPONSE_BYTES,
@@ -131,6 +132,7 @@ describe("shared layer 1.4.1 hardening", () => {
     assert.equal(MAX_WS_MESSAGE_BYTES, 64 * 1024);
     assert.equal(MAX_WS_QUEUED_MESSAGES, 4);
     assert.equal(DEFAULT_MAX_CONCURRENT_SESSIONS, 64);
+    assert.equal(DEFAULT_MAX_CONCURRENT_SESSIONS_PER_IP, 4);
     assert.equal(DEFAULT_RELAY_FAUCET_RATE_LIMIT, 30);
     assert.equal(DEFAULT_RELAY_SESSION_RATE_LIMIT, 60);
   });
@@ -359,6 +361,87 @@ describe("shared layer 1.4.1 hardening", () => {
     const fallbackAgain = await acquireGlobalSessionSlot(fallbackEnv, "fallback-b", 1);
     assert.equal(fallbackAgain.ok, true);
     await releaseGlobalSessionSlot(fallbackEnv, "fallback-b");
+  });
+
+  it("caps concurrent sessions per IP without blocking a second IP", async () => {
+    const gate = new ThyreosSessionGate({}, {});
+    async function acquire(sessionId, clientKey, ttlMs = 60_000) {
+      return gate.fetch(
+        new Request("https://thyreos-session-gate/acquire", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sessionId,
+            maxSessions: 64,
+            maxPerIp: 4,
+            clientKey,
+            ttlMs,
+          }),
+        }),
+      );
+    }
+
+    for (let i = 1; i <= 4; i += 1) {
+      const response = await acquire(`ip-a-${i}`, "203.0.113.10");
+      assert.equal(response.status, 200, `ip-a-${i}`);
+      const body = await response.json();
+      assert.equal(body.ok, true);
+    }
+
+    const fifth = await acquire("ip-a-5", "203.0.113.10");
+    assert.equal(fifth.status === 429 || fifth.status === 503, true);
+    const fifthBody = await fifth.json();
+    assert.equal(fifthBody.ok, false);
+    assert.match(String(fifthBody.error || fifthBody.code || ""), /ip|session/i);
+
+    const other = await acquire("ip-b-1", "203.0.113.20");
+    assert.equal(other.status, 200);
+    const otherBody = await other.json();
+    assert.equal(otherBody.ok, true);
+
+    const released = await gate.fetch(
+      new Request("https://thyreos-session-gate/release", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId: "ip-a-1" }),
+      }),
+    );
+    assert.equal(released.status, 200);
+    const again = await acquire("ip-a-5", "203.0.113.10");
+    assert.equal(again.status, 200);
+
+    const expiryGate = new ThyreosSessionGate({}, {});
+    for (let i = 1; i <= 4; i += 1) {
+      const response = await expiryGate.fetch(
+        new Request("https://thyreos-session-gate/acquire", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sessionId: `exp-${i}`,
+            maxSessions: 64,
+            maxPerIp: 4,
+            clientKey: "203.0.113.30",
+            ttlMs: 20,
+          }),
+        }),
+      );
+      assert.equal(response.status, 200);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const afterExpiry = await expiryGate.fetch(
+      new Request("https://thyreos-session-gate/acquire", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "exp-5",
+          maxSessions: 64,
+          maxPerIp: 4,
+          clientKey: "203.0.113.30",
+          ttlMs: 60_000,
+        }),
+      }),
+    );
+    assert.equal(afterExpiry.status, 200);
   });
 
   it("uses FAUCET_RATE_LIMITER and SESSION_RATE_LIMITER bindings when present", async () => {
