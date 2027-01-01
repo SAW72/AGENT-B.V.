@@ -1174,7 +1174,7 @@ async function onImportWallet() {
     const text = typeof file.text === "function" ? await file.text() : String(file);
     const record = parseEncryptedWalletBackup(text);
     const before = globalThis.localStorage.getItem(REWARDS_WALLET_STORE_KEY);
-    const wallet = await decryptEncryptedWalletRecord(record, els.walletPassword.value);
+    const wallet = await decryptEncryptedWalletRecord(record, els.walletPassword.value, globalThis.localStorage);
     const shown = await showWallet(
       wallet,
       "Encrypted backup unlocked in memory. The saved wallet in this browser was left unchanged.",

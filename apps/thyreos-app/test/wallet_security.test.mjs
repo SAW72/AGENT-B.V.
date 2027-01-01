@@ -11,6 +11,9 @@ import {
   UNLOCK_LOCKOUT_MESSAGE,
   saveEncryptedWallet,
   unlockEncryptedWallet,
+  decryptEncryptedWalletRecord,
+  encryptedWalletBackupJson,
+  parseEncryptedWalletBackup,
 } from "../src/rewardsClient.mjs";
 import {
   createMemoryStorage as createBrowserMemoryStorage,
@@ -286,6 +289,52 @@ describe("Agent BV saved wallet security", () => {
         }),
       );
       const unlocked = await unlockEncryptedWallet(password, storage);
+      assert.equal(unlocked.addressHex, wallet.addressHex);
+      assert.equal(storage.getItem(REWARDS_UNLOCK_THROTTLE_KEY), null);
+      wipeWallet(unlocked);
+    } finally {
+      wipeWallet(wallet);
+    }
+  });
+
+  it("locks out backup import after 5 failed passwords and shares the unlock throttle", async () => {
+    const storage = createMemoryStorage();
+    const wallet = createThrowawayWallet();
+    const password = "sixteen-char-pw!";
+    try {
+      await saveEncryptedWallet(wallet, password, storage);
+      const record = parseEncryptedWalletBackup(encryptedWalletBackupJson(storage));
+      await assert.rejects(
+        () => decryptEncryptedWalletRecord("{not-json", password, storage),
+        (err) => err.code === "bad_backup",
+      );
+      assert.equal(storage.getItem(REWARDS_UNLOCK_THROTTLE_KEY), null);
+      for (let i = 0; i < 5; i += 1) {
+        await assert.rejects(
+          () => decryptEncryptedWalletRecord(record, "wrong-password", storage),
+          (err) => err.code === "unlock_failed" || err.code === "unlock_throttled",
+        );
+      }
+      assert.equal(Boolean(storage.getItem(REWARDS_UNLOCK_THROTTLE_KEY)), true);
+      await assert.rejects(
+        () => decryptEncryptedWalletRecord(record, password, storage),
+        (err) => err.code === "unlock_throttled" && err.message === UNLOCK_LOCKOUT_MESSAGE,
+      );
+      await assert.rejects(
+        () => unlockEncryptedWallet(password, storage),
+        (err) => err.code === "unlock_throttled" && err.message === UNLOCK_LOCKOUT_MESSAGE,
+      );
+      const throttle = JSON.parse(storage.getItem(REWARDS_UNLOCK_THROTTLE_KEY));
+      storage.setItem(
+        REWARDS_UNLOCK_THROTTLE_KEY,
+        JSON.stringify({
+          failures: throttle.failures,
+          lockedUntil: Date.now() - 1,
+          lockoutCount: throttle.lockoutCount,
+          lockoutMs: throttle.lockoutMs,
+        }),
+      );
+      const unlocked = await decryptEncryptedWalletRecord(record, password, storage);
       assert.equal(unlocked.addressHex, wallet.addressHex);
       assert.equal(storage.getItem(REWARDS_UNLOCK_THROTTLE_KEY), null);
       wipeWallet(unlocked);

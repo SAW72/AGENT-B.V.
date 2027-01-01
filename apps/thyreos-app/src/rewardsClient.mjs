@@ -991,12 +991,20 @@ export function encryptedWalletBackupJson(storage = globalThis.localStorage) {
   return JSON.stringify(exported);
 }
 
-export async function decryptEncryptedWalletRecord(saved, password) {
-  const record = validateEncryptedWalletRecord(saved);
+export async function decryptEncryptedWalletRecord(
+  recordOrJson,
+  password,
+  storage = globalThis.localStorage,
+) {
+  const record =
+    typeof recordOrJson === "string"
+      ? parseEncryptedWalletBackup(recordOrJson)
+      : validateEncryptedWalletRecord(recordOrJson);
   const iterations = savedWalletIterations(record);
   if (!password) {
     throw walletStoreError("A password is required to unlock the wallet backup.", "unlock_failed");
   }
+  assertUnlockAllowed(storage);
   const salt = b64decode(record.salt);
   const iv = b64decode(record.iv);
   const ciphertext = b64decode(record.ciphertext);
@@ -1005,12 +1013,14 @@ export async function decryptEncryptedWalletRecord(saved, password) {
   try {
     packed = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext));
   } catch {
+    recordUnlockFailure(storage);
     throw walletStoreError("The wallet password did not unlock the saved wallet.", "unlock_failed");
   }
   const secretKey = packed.slice(0, 4896);
   const publicKey = packed.slice(4896);
   packed.fill(0);
   const address = deriveThyreosAddress(publicKey);
+  clearUnlockThrottle(storage);
   return {
     publicKey,
     secretKey,

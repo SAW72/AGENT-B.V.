@@ -204,7 +204,7 @@ describe("unsaved wallet warning and encrypted backup", () => {
         () => parseEncryptedWalletBackup(JSON.stringify({ v: 1, salt: "aa", secretKey: "nope" })),
         (err) => err.code === "bad_backup",
       );
-      const unlocked = await decryptEncryptedWalletRecord(parseEncryptedWalletBackup(good), PASSWORD);
+      const unlocked = await decryptEncryptedWalletRecord(parseEncryptedWalletBackup(good), PASSWORD, storage);
       assert.equal(unlocked.addressHex, wallet.addressHex);
       wipeWallet(unlocked);
     } finally {
