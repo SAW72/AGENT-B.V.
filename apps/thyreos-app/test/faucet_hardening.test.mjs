@@ -243,4 +243,92 @@ describe("faucet relay hardening", () => {
     assert.equal(retry.status, 200);
     assert.equal(fetches, 2);
   });
+
+  it("releases a faucet reservation after an upstream 429 so a retry can succeed", async () => {
+    let fetches = 0;
+    const handle = createThyreosRelayHandler({
+      fetchImpl: async () => {
+        fetches += 1;
+        if (fetches === 1) return jsonResponse({ ok: false, error: "upstream" }, 429);
+        return jsonResponse({ ok: true });
+      },
+    });
+    const env = {
+      FAUCET_RATE_LIMITER: {
+        async limit() {
+          return { success: true };
+        },
+      },
+    };
+    const first = await handle(
+      dripRequest("https://relay.test/api/faucet/drip", { origin: "https://relay.test" }),
+      env,
+    );
+    assert.equal(first.status, 429);
+    const retry = await handle(
+      dripRequest("https://relay.test/api/faucet/drip", { origin: "https://relay.test" }),
+      env,
+    );
+    assert.equal(retry.status, 200);
+    assert.equal(fetches, 2);
+  });
+
+  it("releases a faucet reservation after an upstream 200 with ok false so a retry can succeed", async () => {
+    let fetches = 0;
+    const handle = createThyreosRelayHandler({
+      fetchImpl: async () => {
+        fetches += 1;
+        if (fetches === 1) return jsonResponse({ ok: false, error: "upstream" }, 200);
+        return jsonResponse({ ok: true });
+      },
+    });
+    const env = {
+      FAUCET_RATE_LIMITER: {
+        async limit() {
+          return { success: true };
+        },
+      },
+    };
+    const first = await handle(
+      dripRequest("https://relay.test/api/faucet/drip", { origin: "https://relay.test" }),
+      env,
+    );
+    assert.equal(first.status, 200);
+    assert.equal((await first.json()).ok, false);
+    const retry = await handle(
+      dripRequest("https://relay.test/api/faucet/drip", { origin: "https://relay.test" }),
+      env,
+    );
+    assert.equal(retry.status, 200);
+    assert.equal(fetches, 2);
+  });
+
+  it("keeps a faucet reservation after an upstream 201 with ok true so a second drip is refused", async () => {
+    let fetches = 0;
+    const handle = createThyreosRelayHandler({
+      fetchImpl: async () => {
+        fetches += 1;
+        return jsonResponse({ ok: true }, 201);
+      },
+    });
+    const env = {
+      FAUCET_RATE_LIMITER: {
+        async limit() {
+          return { success: true };
+        },
+      },
+    };
+    const first = await handle(
+      dripRequest("https://relay.test/api/faucet/drip", { origin: "https://relay.test" }),
+      env,
+    );
+    assert.equal(first.status, 201);
+    assert.equal((await first.json()).ok, true);
+    const second = await handle(
+      dripRequest("https://relay.test/api/faucet/drip", { origin: "https://relay.test" }),
+      env,
+    );
+    assert.equal(second.status, 429);
+    assert.equal(fetches, 1);
+  });
 });

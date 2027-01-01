@@ -1545,7 +1545,9 @@ export function createThyreosRelayHandler({
           await releaseFaucetAddress(env, request, address);
           return jsonResponse(502, { ok: false, error: "Faucet returned a non-JSON response." });
         }
-        if (upstream.status !== 200 && upstream.status !== 429) {
+        const completedDrip =
+          upstream.status >= 200 && upstream.status < 300 && parsed?.ok !== false;
+        if (!completedDrip) {
           await releaseFaucetAddress(env, request, address);
         }
         return jsonResponse(upstream.status, parsed);
