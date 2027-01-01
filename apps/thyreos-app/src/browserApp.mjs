@@ -3060,8 +3060,9 @@ async function onAnchor() {
       }
       if (!sendLease.proceed && (sendLease.reason === "read_failed" || sendLease.reason === "changed" || sendLease.reason === "settling")) {
         const reason = sendLease.reason;
+        const tx = recoveryDetails?.tx || sendLease.presence?.tx || "";
         sendLease = null;
-        throw recoveryStop(reason, recoveryDetails?.tx || sendLease.presence?.tx || "");
+        throw recoveryStop(reason, tx);
       }
       if (sendLease.presence?.recovery) {
         approvedRecovery = approvalSnapshot({
