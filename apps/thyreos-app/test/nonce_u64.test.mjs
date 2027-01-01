@@ -5,6 +5,7 @@ import {
   createThyreosRelayHandler,
   runThyreosNodeSession,
 } from "../shared/thyreos-client/relay.mjs";
+import { checkAnchorPresence } from "../shared/thyreos-client/anchorGuard.mjs";
 import {
   checkTxRecovery,
   isStrictNonce,
@@ -441,5 +442,17 @@ describe("canonical u64 nonces on client submit, transfer, and recovery", () => 
     } finally {
       wipeWallet(wallet);
     }
+  });
+
+  it("treats a pending nonce one above MAX_SAFE_INTEGER as sender pending", async () => {
+    const presence = await checkAnchorPresence(
+      {
+        async getNonce() {
+          return { confirmed: "9007199254740992", pending: "9007199254740993" };
+        },
+      },
+      { wallet: ADDRESS, record: null },
+    );
+    assert.equal(presence.senderPending, true);
   });
 });

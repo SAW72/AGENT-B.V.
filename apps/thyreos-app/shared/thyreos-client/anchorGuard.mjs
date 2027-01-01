@@ -87,9 +87,10 @@ export async function checkAnchorPresence(client, { wallet, record }) {
   try {
     const nonce = await client.getNonce(wallet);
     const raw = nonce?.raw || nonce || {};
-    if (Number.isInteger(Number(raw.pending)) && raw.pending !== undefined && raw.pending !== null &&
-        Number.isInteger(Number(raw.confirmed))) {
-      pending = Number(raw.pending) > Number(raw.confirmed);
+    const pendingNonce = parseU64Nonce(raw.pending);
+    const confirmedNonce = parseU64Nonce(raw.confirmed);
+    if (pendingNonce != null && confirmedNonce != null) {
+      pending = pendingNonce > confirmedNonce;
     }
   } catch {
     pending = null;
