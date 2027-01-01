@@ -95,7 +95,7 @@ describe("single testnet configuration", () => {
     assert.equal(config.receiptUrl("ab".repeat(32)), n.httpBase + "/v1/tx/" + "ab".repeat(32));
     assert.equal(
       SECURITY_HEADERS["Content-Security-Policy"].split("; ").find((part) => part.startsWith("connect-src ")),
-      "connect-src 'self' " + n.httpBase + " https://cloudflareinsights.com",
+      "connect-src 'self' " + n.httpBase,
     );
     for (const file of ["README.md", "shared/thyreos-client/README.md"]) {
       assert.match(readFileSync(path.join(root, file), "utf8"), /network\.mjs/);
@@ -154,13 +154,13 @@ describe("single testnet configuration", () => {
     }
   });
 
-  it("SL-1: CSP script-src is self and connect-src still names the Insights host", async () => {
+  it("SL-1: CSP script-src is self and connect-src is self plus the pinned HTTP base", async () => {
     const { SECURITY_HEADERS } = await import("../shared/thyreos-client/relay.mjs");
     const { THYREOS_NETWORK: n } = await import("../shared/thyreos-client/network.mjs");
     const csp = SECURITY_HEADERS["Content-Security-Policy"];
     const parts = csp.split("; ");
     assert.equal(parts.find((part) => part.startsWith("script-src ")), "script-src 'self'");
-    assert.equal(parts.find((part) => part.startsWith("connect-src ")), "connect-src 'self' " + n.httpBase + " https://cloudflareinsights.com");
+    assert.equal(parts.find((part) => part.startsWith("connect-src ")), "connect-src 'self' " + n.httpBase);
     assert.equal(csp.includes("'unsafe-inline'"), false);
     assert.equal(csp.includes("'unsafe-eval'"), false);
     assert.equal(csp.includes("*"), false);
@@ -174,5 +174,16 @@ describe("single testnet configuration", () => {
     assert.equal(scriptSrc.includes("cloudflareinsights"), false);
     assert.equal(csp.includes("'unsafe-inline'"), false);
     assert.equal(csp.includes("'unsafe-eval'"), false);
+  });
+
+  it("keeps CSP connect-src free of cloudflareinsights.com", async () => {
+    const { SECURITY_HEADERS } = await import("../shared/thyreos-client/relay.mjs");
+    const { CONNECT_SRC, THYREOS_NETWORK: n } = await import("../shared/thyreos-client/network.mjs");
+    const csp = SECURITY_HEADERS["Content-Security-Policy"];
+    const connectSrc = csp.split("; ").find((part) => part.startsWith("connect-src "));
+    assert.equal(CONNECT_SRC, "'self' " + n.httpBase);
+    assert.equal(connectSrc, "connect-src 'self' " + n.httpBase);
+    assert.equal(connectSrc.includes("cloudflareinsights.com"), false);
+    assert.equal(csp.includes("cloudflareinsights.com"), false);
   });
 });

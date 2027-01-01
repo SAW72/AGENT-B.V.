@@ -37,7 +37,7 @@ export function receiptUrl(tx = "") {
   return tx ? base + "/v1/tx/" + encodeURIComponent(String(tx)) : base;
 }
 
-export const CONNECT_SRC = "'self' " + THYREOS_NETWORK.httpBase + " https://cloudflareinsights.com";
+export const CONNECT_SRC = "'self' " + THYREOS_NETWORK.httpBase;
 
 function escapeHtml(value) {
   return String(value)
