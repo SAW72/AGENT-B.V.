@@ -1345,31 +1345,21 @@ export function createThyreosRelayHandler({
       }
 
       if (method === "GET" && pathname === "/api/thyreos/challenge") {
-        const result = await withNode(connectTcp, async (session, chainId) => {
-          const line = await session.command("CHALLENGE");
-          const parts = String(line).trim().split(/\s+/);
-          if (parts[0] !== "CHALLENGE" || !isHex(parts[1] || "", 64)) {
-            throw new Error(`Unexpected challenge response: ${line}`);
-          }
-          return { challenge: parts[1], chainId };
+        return jsonResponse(400, {
+          ok: false,
+          error:
+            "Anchors must use /api/thyreos/session so CHALLENGE, AUTH, and SUBMIT stay on one connection.",
+          code: "session_required",
         });
-        return jsonResponse(200, result);
       }
 
       if (method === "POST" && pathname === "/api/thyreos/anchor") {
-        const body = await readJsonBody(request);
-        const fields = validateAnchorFields(body);
-        if (fields.error) {
-          return jsonResponse(400, { ok: false, error: fields.error });
-        }
-
-        try {
-          const result = await withNode(connectTcp, async (session) => authAndSubmit(session, fields));
-          return jsonResponse(result.ok ? 200 : 400, result);
-        } catch (err) {
-          const status = err.status || 502;
-          return jsonResponse(status, { ok: false, error: err.message || "Anchor submit failed." });
-        }
+        return jsonResponse(400, {
+          ok: false,
+          error:
+            "Anchors must use /api/thyreos/session so CHALLENGE, AUTH, and SUBMIT stay on one connection.",
+          code: "session_required",
+        });
       }
 
       if (pathname === "/api/thyreos/transfer") {
