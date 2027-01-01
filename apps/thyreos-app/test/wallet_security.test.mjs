@@ -12,6 +12,11 @@ import {
   saveEncryptedWallet,
   unlockEncryptedWallet,
 } from "../src/rewardsClient.mjs";
+import {
+  createMemoryStorage as createBrowserMemoryStorage,
+  loadBrowserApp,
+  waitFor,
+} from "./browser_app_harness.mjs";
 
 function createMemoryStorage() {
   const map = new Map();
@@ -74,7 +79,12 @@ describe("Agent BV saved wallet security", () => {
         (err) => err.code === "short_password",
       );
       assert.equal(storage.getItem(REWARDS_WALLET_STORE_KEY), before);
-      await saveEncryptedWallet(wallet, "twelvechars!", storage);
+      await assert.rejects(
+        () => saveEncryptedWallet(wallet, "twelvechars!", storage),
+        (err) => err.code === "saved_wallet_exists",
+      );
+      assert.equal(storage.getItem(REWARDS_WALLET_STORE_KEY), before);
+      await saveEncryptedWallet(wallet, "twelvechars!", storage, { overwrite: true });
       const saved = JSON.parse(storage.getItem(REWARDS_WALLET_STORE_KEY));
       assert.equal(saved.iterations, 600000);
       assert.equal(PBKDF2_ITERATIONS, 600000);
@@ -83,6 +93,109 @@ describe("Agent BV saved wallet security", () => {
       wipeWallet(unlocked);
     } finally {
       wipeWallet(wallet);
+    }
+  });
+
+  it("refuses saveEncryptedWallet overwrite by default and keeps the previous ciphertext", async () => {
+    const storage = createMemoryStorage();
+    const first = createThrowawayWallet();
+    const second = createThrowawayWallet();
+    try {
+      await saveEncryptedWallet(first, "twelve-chars", storage);
+      const before = storage.getItem(REWARDS_WALLET_STORE_KEY);
+      await assert.rejects(
+        () => saveEncryptedWallet(second, "twelvechars!", storage),
+        (err) => err.code === "saved_wallet_exists",
+      );
+      assert.equal(storage.getItem(REWARDS_WALLET_STORE_KEY), before);
+      const unlocked = await unlockEncryptedWallet("twelve-chars", storage);
+      assert.equal(unlocked.addressHex, first.addressHex);
+      wipeWallet(unlocked);
+    } finally {
+      wipeWallet(first);
+      wipeWallet(second);
+    }
+  });
+
+  it("lets saveEncryptedWallet replace a saved wallet when overwrite is true", async () => {
+    const storage = createMemoryStorage();
+    const first = createThrowawayWallet();
+    const second = createThrowawayWallet();
+    try {
+      await saveEncryptedWallet(first, "twelve-chars", storage);
+      const before = storage.getItem(REWARDS_WALLET_STORE_KEY);
+      await saveEncryptedWallet(second, "twelvechars!", storage, { overwrite: true });
+      const after = storage.getItem(REWARDS_WALLET_STORE_KEY);
+      assert.notEqual(after, before);
+      const unlocked = await unlockEncryptedWallet("twelvechars!", storage);
+      assert.equal(unlocked.addressHex, second.addressHex);
+      wipeWallet(unlocked);
+    } finally {
+      wipeWallet(first);
+      wipeWallet(second);
+    }
+  });
+
+  it("cancels onSaveWallet overwrite when confirm returns false and keeps the old wallet", async () => {
+    const localStorage = createBrowserMemoryStorage();
+    const app = await loadBrowserApp({
+      rewardsEnabled: false,
+      sessionStorage: createBrowserMemoryStorage(),
+      localStorage,
+    });
+    const d = app.document;
+    try {
+      await d.getElementById("create-wallet").click();
+      await waitFor(() => d.getElementById("wallet-address").textContent);
+      d.getElementById("wallet-password").value = "twelve-chars";
+      await d.getElementById("save-wallet").click();
+      await waitFor(() => /Wallet saved encrypted/.test(d.getElementById("status").textContent));
+      const before = localStorage.getItem(REWARDS_WALLET_STORE_KEY);
+      const firstAddress = d.getElementById("wallet-address").textContent;
+      await d.getElementById("create-wallet").click();
+      await waitFor(() => d.getElementById("wallet-address").textContent !== firstAddress);
+      globalThis.confirm = () => false;
+      d.getElementById("wallet-password").value = "twelvechars!";
+      await d.getElementById("save-wallet").click();
+      await waitFor(() => /Save cancelled/.test(d.getElementById("status").textContent));
+      assert.equal(localStorage.getItem(REWARDS_WALLET_STORE_KEY), before);
+      const unlocked = await unlockEncryptedWallet("twelve-chars", localStorage);
+      assert.equal(unlocked.addressHex, firstAddress);
+      wipeWallet(unlocked);
+    } finally {
+      await app.cleanup();
+    }
+  });
+
+  it("overwrites the saved wallet from onSaveWallet only when confirm returns true", async () => {
+    const localStorage = createBrowserMemoryStorage();
+    const app = await loadBrowserApp({
+      rewardsEnabled: false,
+      sessionStorage: createBrowserMemoryStorage(),
+      localStorage,
+    });
+    const d = app.document;
+    try {
+      await d.getElementById("create-wallet").click();
+      await waitFor(() => d.getElementById("wallet-address").textContent);
+      d.getElementById("wallet-password").value = "twelve-chars";
+      await d.getElementById("save-wallet").click();
+      await waitFor(() => /Wallet saved encrypted/.test(d.getElementById("status").textContent));
+      const before = localStorage.getItem(REWARDS_WALLET_STORE_KEY);
+      const firstAddress = d.getElementById("wallet-address").textContent;
+      await d.getElementById("create-wallet").click();
+      await waitFor(() => d.getElementById("wallet-address").textContent !== firstAddress);
+      const secondAddress = d.getElementById("wallet-address").textContent;
+      globalThis.confirm = () => true;
+      d.getElementById("wallet-password").value = "twelvechars!";
+      await d.getElementById("save-wallet").click();
+      await waitFor(() => /Wallet saved encrypted/.test(d.getElementById("status").textContent));
+      assert.notEqual(localStorage.getItem(REWARDS_WALLET_STORE_KEY), before);
+      const unlocked = await unlockEncryptedWallet("twelvechars!", localStorage);
+      assert.equal(unlocked.addressHex, secondAddress);
+      wipeWallet(unlocked);
+    } finally {
+      await app.cleanup();
     }
   });
 

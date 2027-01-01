@@ -751,13 +751,45 @@ function recordUnlockFailure(storage, now = Date.now()) {
   return { failures, lockedUntil };
 }
 
-export async function saveEncryptedWallet(wallet, password, storage = globalThis.localStorage) {
+function resolveWalletSaveArgs(storageOrOptions, maybeOptions) {
+  if (storageOrOptions && typeof storageOrOptions.getItem === "function") {
+    return {
+      storage: storageOrOptions,
+      options: maybeOptions && typeof maybeOptions === "object" ? maybeOptions : {},
+    };
+  }
+  if (storageOrOptions && typeof storageOrOptions === "object") {
+    return {
+      storage:
+        maybeOptions && typeof maybeOptions.getItem === "function"
+          ? maybeOptions
+          : globalThis.localStorage,
+      options: storageOrOptions,
+    };
+  }
+  return { storage: globalThis.localStorage, options: {} };
+}
+
+export async function saveEncryptedWallet(
+  wallet,
+  password,
+  storageOrOptions = globalThis.localStorage,
+  maybeOptions = {},
+) {
+  const { storage, options } = resolveWalletSaveArgs(storageOrOptions, maybeOptions);
   if (!wallet?.secretKey || !wallet?.publicKey) {
     throw new Error("A wallet is required to save.");
   }
   if (!password) throw new Error("A password is required to save the wallet.");
   if (typeof password !== "string" || password.length < MIN_NEW_WALLET_PASSWORD_LENGTH) {
     throw walletStoreError("Use a password of at least 12 characters.", "short_password");
+  }
+  const existing = storage.getItem(REWARDS_WALLET_STORE_KEY);
+  if (existing && options?.overwrite !== true) {
+    throw walletStoreError(
+      "A saved wallet already exists. Confirm overwrite to replace it.",
+      "saved_wallet_exists",
+    );
   }
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));

@@ -955,7 +955,24 @@ async function onSaveWallet() {
     return;
   }
   try {
-    await saveEncryptedWallet(state.wallet, els.walletPassword.value);
+    let overwrite = false;
+    if (hasSavedEncryptedWallet()) {
+      const confirmed = globalThis.confirm(
+        "Saving will permanently replace the existing saved wallet. Back up the current saved wallet first if you still need it. Continue?",
+      );
+      if (!confirmed) {
+        setError("");
+        setStatus("Save cancelled. The existing saved wallet was left unchanged.");
+        return;
+      }
+      overwrite = true;
+    }
+    await saveEncryptedWallet(
+      state.wallet,
+      els.walletPassword.value,
+      globalThis.localStorage,
+      overwrite ? { overwrite: true } : {},
+    );
     setError("");
     setStatus("Wallet saved encrypted for rewards sessions. The password is not stored.");
   } catch (err) {
