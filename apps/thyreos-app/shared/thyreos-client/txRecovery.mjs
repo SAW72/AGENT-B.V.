@@ -11,7 +11,32 @@ export const CONFIRMATION_DEPTH = 2;
 const TX_HEX = /^[0-9a-f]{64}$/;
 const norm = (value) => String(value ?? "").trim().toLowerCase().replace(/^0x/, "");
 export const isStrictNonce = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+export const U64_MAX = 18446744073709551615n;
+const CANONICAL_U64 = /^(0|[1-9][0-9]*)$/;
 const isObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+export function parseU64Nonce(value) {
+  if (typeof value === "bigint") {
+    if (value < 0n || value > U64_MAX) return null;
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) return null;
+    return BigInt(value);
+  }
+  if (typeof value === "string" && CANONICAL_U64.test(value)) {
+    const parsed = BigInt(value);
+    if (parsed > U64_MAX) return null;
+    return parsed;
+  }
+  return null;
+}
+
+export function nonceForWire(value) {
+  const parsed = parseU64Nonce(value);
+  if (parsed == null) return null;
+  return parsed <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(parsed) : parsed.toString();
+}
 
 function unwrap(read) {
   if (isObject(read) && typeof read.ok === "boolean" && ("body" in read || read.ok === false)) return read;
@@ -56,7 +81,8 @@ function payloadNonce(payload) {
   for (let i = 7; i >= 0; i -= 1) {
     value = (value << 8n) + BigInt(parseInt(hex.slice(i * 2, i * 2 + 2), 16));
   }
-  if (value > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  if (value > U64_MAX) return null;
+  if (value > BigInt(Number.MAX_SAFE_INTEGER)) return value.toString();
   return Number(value);
 }
 

@@ -25,6 +25,7 @@ import {
   TESTNET_TCP_HOST,
   TESTNET_TCP_PORT,
 } from "./version.mjs";
+import { nonceForWire } from "./txRecovery.mjs";
 
 const BODY_LIMIT = 64 * 1024;
 const LINE_LIMIT = 64 * 1024;
@@ -701,8 +702,9 @@ function validateAnchorFields(body) {
   if (!isHex(anchorSignature, 9254)) {
     return { error: "anchorSignature must be 9254 hex characters." };
   }
-  if (!Number.isSafeInteger(nonce) || nonce < 0) {
-    return { error: "nonce must be a non-negative safe integer." };
+  const parsedNonce = nonceForWire(nonce);
+  if (parsedNonce == null) {
+    return { error: "nonce must be a canonical unsigned 64-bit integer." };
   }
   return {
     publicKey,
@@ -710,7 +712,7 @@ function validateAnchorFields(body) {
     challengeNonce,
     commitment,
     anchorSignature,
-    nonce,
+    nonce: parsedNonce,
   };
 }
 

@@ -102,4 +102,6 @@ export {
   checkTxRecovery,
   hasWaitedEnough,
   isStrictNonce,
+  parseU64Nonce,
+  nonceForWire,
 } from "./txRecovery.mjs";

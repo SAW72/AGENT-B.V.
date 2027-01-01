@@ -13,6 +13,7 @@ import {
 } from "./version.mjs";
 import { describeNodeRejection } from "./relay.mjs";
 import { checkAnchorOnChain, dropSentText, DROP_TEXT, TESTNET_UNREACHABLE_TEXT } from "./anchorGuard.mjs";
+import { nonceForWire, parseU64Nonce } from "./txRecovery.mjs";
 import {
   ChainMismatchError,
   WalletError,
@@ -372,16 +373,22 @@ export function createThyreosClient({
   async function getNonce(address) {
     const addr = normalizeAddress(address);
     const body = await getJson(`${api}/v1/nonce/${addr}`);
-    const confirmed = Number(body.confirmed);
-    const pending = Number(body.pending);
-    if (!Number.isInteger(confirmed) || confirmed < 0) {
+    const confirmed = nonceForWire(body.confirmed);
+    if (confirmed == null) {
       throw new BadResponseError("Nonce response is missing a confirmed nonce.", { body });
     }
-    const next = Number.isInteger(pending) && pending > confirmed ? pending : confirmed;
+    const pendingWire = body.pending === undefined || body.pending === null ? 0 : nonceForWire(body.pending);
+    if (body.pending !== undefined && body.pending !== null && pendingWire == null) {
+      throw new BadResponseError("Nonce response is missing a confirmed nonce.", { body });
+    }
+    const pending = pendingWire == null ? 0 : pendingWire;
+    const confirmedBig = parseU64Nonce(confirmed);
+    const pendingBig = parseU64Nonce(pending) ?? 0n;
+    const next = nonceForWire(pendingBig > confirmedBig ? pendingBig : confirmedBig);
     return {
       address: addr,
       confirmed,
-      pending: Number.isInteger(pending) ? pending : 0,
+      pending,
       nonce: next,
       raw: body,
     };
@@ -567,6 +574,10 @@ export function createThyreosClient({
     if (useNonce === undefined || useNonce === null) {
       const nonceInfo = await getNonce(wallet.addressHex || bytesToHex(wallet.address));
       useNonce = nonceInfo.nonce;
+    }
+    useNonce = nonceForWire(useNonce);
+    if (useNonce == null) {
+      throw new WalletError("bad_nonce", "Nonce must be a canonical unsigned 64-bit integer.");
     }
 
     const signedAnchor = signAnchor({
