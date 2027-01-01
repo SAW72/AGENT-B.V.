@@ -40,7 +40,7 @@ describe("wallet replacement blocked while faucet or anchor is in flight", () =>
       await d.getElementById("create-wallet").click();
       await waitFor(() => d.getElementById("wallet-address").textContent);
       const address = d.getElementById("wallet-address").textContent;
-      d.getElementById("wallet-password").value = "twelve-chars";
+      d.getElementById("wallet-password").value = "sixteen-char-pw!";
       await d.getElementById("save-wallet").click();
       await waitFor(() => /Wallet saved encrypted/.test(d.getElementById("status").textContent));
       const saved = localStorage.getItem(REWARDS_WALLET_STORE_KEY);
@@ -55,7 +55,7 @@ describe("wallet replacement blocked while faucet or anchor is in flight", () =>
       await waitFor(() => /Wait for the current wallet, faucet, or anchor operation/.test(d.getElementById("status").textContent));
       assert.equal(d.getElementById("wallet-address").textContent, address);
 
-      d.getElementById("wallet-password").value = "twelve-chars";
+      d.getElementById("wallet-password").value = "sixteen-char-pw!";
       await d.getElementById("unlock-wallet").click();
       await waitFor(() => /Wait for the current wallet, faucet, or anchor operation/.test(d.getElementById("status").textContent));
       assert.equal(d.getElementById("wallet-address").textContent, address);
@@ -96,7 +96,7 @@ describe("wallet replacement blocked while faucet or anchor is in flight", () =>
       await d.getElementById("create-wallet").click();
       await waitFor(() => d.getElementById("wallet-address").textContent);
       const address = d.getElementById("wallet-address").textContent;
-      d.getElementById("wallet-password").value = "twelve-chars";
+      d.getElementById("wallet-password").value = "sixteen-char-pw!";
       await d.getElementById("save-wallet").click();
       await waitFor(() => /Wallet saved encrypted/.test(d.getElementById("status").textContent));
       await d.getElementById("faucet").click();
@@ -113,7 +113,7 @@ describe("wallet replacement blocked while faucet or anchor is in flight", () =>
       await waitFor(() => /Wait for the current wallet, faucet, or anchor operation/.test(d.getElementById("status").textContent));
       assert.equal(d.getElementById("wallet-address").textContent, address);
 
-      d.getElementById("wallet-password").value = "twelve-chars";
+      d.getElementById("wallet-password").value = "sixteen-char-pw!";
       await d.getElementById("unlock-wallet").click();
       await waitFor(() => /Wait for the current wallet, faucet, or anchor operation/.test(d.getElementById("status").textContent));
       assert.equal(d.getElementById("wallet-address").textContent, address);

@@ -85,7 +85,7 @@ describe("small text changes", () => {
       d.getElementById("wallet-password").value = "short";
       await d.getElementById("save-wallet").click();
       await waitFor(() => d.getElementById("error").hidden === false);
-      assert.match(d.getElementById("error").textContent, /at least 12 characters/);
+      assert.match(d.getElementById("error").textContent, /at least 16 characters/);
       d.getElementById("wallet-password").value = PASSWORD;
       await d.getElementById("save-wallet").click();
       await waitFor(() => /Wallet saved encrypted/.test(d.getElementById("status").textContent));

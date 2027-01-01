@@ -1068,7 +1068,12 @@ async function onUnlockWallet() {
   updateWalletControls();
   try {
     const wallet = await unlockEncryptedWallet(els.walletPassword.value);
-    await showWallet(wallet, "Saved wallet unlocked in memory. Next: get free test tokens if needed.");
+    const unlockStatus = wallet.upgradedKdf
+      ? "Saved wallet unlocked and upgraded to the current password setting. Next: get free test tokens if needed."
+      : wallet.legacyKdf
+        ? "Saved wallet unlocked. This record used a weaker password setting. Save it again with a password of at least 16 characters."
+        : "Saved wallet unlocked in memory. Next: get free test tokens if needed.";
+    await showWallet(wallet, unlockStatus);
   } catch (err) {
     setError(unlockFailureMessage(err));
   } finally {

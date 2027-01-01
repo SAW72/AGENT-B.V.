@@ -67,28 +67,28 @@ async function createLegacyV1Record(wallet, password) {
 }
 
 describe("Agent BV saved wallet security", () => {
-  it("requires 12 characters to save and does not overwrite an existing wallet", async () => {
+  it("requires 16 characters to save and does not overwrite an existing wallet", async () => {
     const storage = createMemoryStorage();
     const wallet = createThrowawayWallet();
     try {
-      assert.equal(MIN_NEW_WALLET_PASSWORD_LENGTH, 12);
-      await saveEncryptedWallet(wallet, "twelve-chars", storage);
+      assert.equal(MIN_NEW_WALLET_PASSWORD_LENGTH, 16);
+      await saveEncryptedWallet(wallet, "sixteen-char-pw!", storage);
       const before = storage.getItem(REWARDS_WALLET_STORE_KEY);
       await assert.rejects(
-        () => saveEncryptedWallet(wallet, "elevenchars", storage),
+        () => saveEncryptedWallet(wallet, "fifteen-chars!!", storage),
         (err) => err.code === "short_password",
       );
       assert.equal(storage.getItem(REWARDS_WALLET_STORE_KEY), before);
       await assert.rejects(
-        () => saveEncryptedWallet(wallet, "twelvechars!", storage),
+        () => saveEncryptedWallet(wallet, "sixteen-char-pw2", storage),
         (err) => err.code === "saved_wallet_exists",
       );
       assert.equal(storage.getItem(REWARDS_WALLET_STORE_KEY), before);
-      await saveEncryptedWallet(wallet, "twelvechars!", storage, { overwrite: true });
+      await saveEncryptedWallet(wallet, "sixteen-char-pw2", storage, { overwrite: true });
       const saved = JSON.parse(storage.getItem(REWARDS_WALLET_STORE_KEY));
       assert.equal(saved.iterations, 600000);
       assert.equal(PBKDF2_ITERATIONS, 600000);
-      const unlocked = await unlockEncryptedWallet("twelvechars!", storage);
+      const unlocked = await unlockEncryptedWallet("sixteen-char-pw2", storage);
       assert.equal(unlocked.addressHex, wallet.addressHex);
       wipeWallet(unlocked);
     } finally {
@@ -101,14 +101,14 @@ describe("Agent BV saved wallet security", () => {
     const first = createThrowawayWallet();
     const second = createThrowawayWallet();
     try {
-      await saveEncryptedWallet(first, "twelve-chars", storage);
+      await saveEncryptedWallet(first, "sixteen-char-pw!", storage);
       const before = storage.getItem(REWARDS_WALLET_STORE_KEY);
       await assert.rejects(
-        () => saveEncryptedWallet(second, "twelvechars!", storage),
+        () => saveEncryptedWallet(second, "sixteen-char-pw2", storage),
         (err) => err.code === "saved_wallet_exists",
       );
       assert.equal(storage.getItem(REWARDS_WALLET_STORE_KEY), before);
-      const unlocked = await unlockEncryptedWallet("twelve-chars", storage);
+      const unlocked = await unlockEncryptedWallet("sixteen-char-pw!", storage);
       assert.equal(unlocked.addressHex, first.addressHex);
       wipeWallet(unlocked);
     } finally {
@@ -122,12 +122,12 @@ describe("Agent BV saved wallet security", () => {
     const first = createThrowawayWallet();
     const second = createThrowawayWallet();
     try {
-      await saveEncryptedWallet(first, "twelve-chars", storage);
+      await saveEncryptedWallet(first, "sixteen-char-pw!", storage);
       const before = storage.getItem(REWARDS_WALLET_STORE_KEY);
-      await saveEncryptedWallet(second, "twelvechars!", storage, { overwrite: true });
+      await saveEncryptedWallet(second, "sixteen-char-pw2", storage, { overwrite: true });
       const after = storage.getItem(REWARDS_WALLET_STORE_KEY);
       assert.notEqual(after, before);
-      const unlocked = await unlockEncryptedWallet("twelvechars!", storage);
+      const unlocked = await unlockEncryptedWallet("sixteen-char-pw2", storage);
       assert.equal(unlocked.addressHex, second.addressHex);
       wipeWallet(unlocked);
     } finally {
@@ -147,7 +147,7 @@ describe("Agent BV saved wallet security", () => {
     try {
       await d.getElementById("create-wallet").click();
       await waitFor(() => d.getElementById("wallet-address").textContent);
-      d.getElementById("wallet-password").value = "twelve-chars";
+      d.getElementById("wallet-password").value = "sixteen-char-pw!";
       await d.getElementById("save-wallet").click();
       await waitFor(() => /Wallet saved encrypted/.test(d.getElementById("status").textContent));
       const before = localStorage.getItem(REWARDS_WALLET_STORE_KEY);
@@ -155,11 +155,11 @@ describe("Agent BV saved wallet security", () => {
       await d.getElementById("create-wallet").click();
       await waitFor(() => d.getElementById("wallet-address").textContent !== firstAddress);
       globalThis.confirm = () => false;
-      d.getElementById("wallet-password").value = "twelvechars!";
+      d.getElementById("wallet-password").value = "sixteen-char-pw2";
       await d.getElementById("save-wallet").click();
       await waitFor(() => /Save cancelled/.test(d.getElementById("status").textContent));
       assert.equal(localStorage.getItem(REWARDS_WALLET_STORE_KEY), before);
-      const unlocked = await unlockEncryptedWallet("twelve-chars", localStorage);
+      const unlocked = await unlockEncryptedWallet("sixteen-char-pw!", localStorage);
       assert.equal(unlocked.addressHex, firstAddress);
       wipeWallet(unlocked);
     } finally {
@@ -178,7 +178,7 @@ describe("Agent BV saved wallet security", () => {
     try {
       await d.getElementById("create-wallet").click();
       await waitFor(() => d.getElementById("wallet-address").textContent);
-      d.getElementById("wallet-password").value = "twelve-chars";
+      d.getElementById("wallet-password").value = "sixteen-char-pw!";
       await d.getElementById("save-wallet").click();
       await waitFor(() => /Wallet saved encrypted/.test(d.getElementById("status").textContent));
       const before = localStorage.getItem(REWARDS_WALLET_STORE_KEY);
@@ -187,11 +187,11 @@ describe("Agent BV saved wallet security", () => {
       await waitFor(() => d.getElementById("wallet-address").textContent !== firstAddress);
       const secondAddress = d.getElementById("wallet-address").textContent;
       globalThis.confirm = () => true;
-      d.getElementById("wallet-password").value = "twelvechars!";
+      d.getElementById("wallet-password").value = "sixteen-char-pw2";
       await d.getElementById("save-wallet").click();
       await waitFor(() => /Wallet saved encrypted/.test(d.getElementById("status").textContent));
       assert.notEqual(localStorage.getItem(REWARDS_WALLET_STORE_KEY), before);
-      const unlocked = await unlockEncryptedWallet("twelvechars!", localStorage);
+      const unlocked = await unlockEncryptedWallet("sixteen-char-pw2", localStorage);
       assert.equal(unlocked.addressHex, secondAddress);
       wipeWallet(unlocked);
     } finally {
@@ -202,7 +202,7 @@ describe("Agent BV saved wallet security", () => {
   it("locks out after 5 failed unlocks, refuses the correct password during lockout, and unlocks after expiry", async () => {
     const storage = createMemoryStorage();
     const wallet = createThrowawayWallet();
-    const password = "twelve-chars";
+    const password = "sixteen-char-pw!";
     try {
       await saveEncryptedWallet(wallet, password, storage);
       for (let i = 0; i < 5; i += 1) {
@@ -217,9 +217,15 @@ describe("Agent BV saved wallet security", () => {
         (err) => err.code === "unlock_throttled" && err.message === UNLOCK_LOCKOUT_MESSAGE,
       );
       const throttle = JSON.parse(storage.getItem(REWARDS_UNLOCK_THROTTLE_KEY));
+      assert.equal(throttle.lockoutMs, 30000);
       storage.setItem(
         REWARDS_UNLOCK_THROTTLE_KEY,
-        JSON.stringify({ failures: throttle.failures, lockedUntil: Date.now() - 1 }),
+        JSON.stringify({
+          failures: throttle.failures,
+          lockedUntil: Date.now() - 1,
+          lockoutCount: throttle.lockoutCount,
+          lockoutMs: throttle.lockoutMs,
+        }),
       );
       const unlocked = await unlockEncryptedWallet(password, storage);
       assert.equal(unlocked.addressHex, wallet.addressHex);
@@ -277,8 +283,121 @@ describe("Agent BV saved wallet security", () => {
     assert.equal(Boolean(input), true);
     assert.equal(/minlength=/.test(input[0]), false);
     assert.match(html, /A weak password can be guessed\. Do not reuse a password\./);
+    assert.match(html, /at least 16 characters/);
+    assert.match(html, /copied by any script or profile reader on this origin/);
+    assert.match(html, /Client-side lockout does not stop offline password guessing/);
     const warningAt = html.indexOf("A weak password can be guessed.");
     const inputAt = html.indexOf('id="wallet-password"');
     assert.equal(warningAt > inputAt, true);
+  });
+
+  it("rejects weak new passwords and keeps the previous ciphertext", async () => {
+    const storage = createMemoryStorage();
+    const wallet = createThrowawayWallet();
+    try {
+      await saveEncryptedWallet(wallet, "sixteen-char-pw!", storage);
+      const before = storage.getItem(REWARDS_WALLET_STORE_KEY);
+      await assert.rejects(
+        () => saveEncryptedWallet(wallet, "               x", storage, { overwrite: true }),
+        (err) => err.code === "weak_password",
+      );
+      await assert.rejects(
+        () => saveEncryptedWallet(wallet, "aaaaaaaaaaaaaaaa", storage, { overwrite: true }),
+        (err) => err.code === "weak_password",
+      );
+      assert.equal(storage.getItem(REWARDS_WALLET_STORE_KEY), before);
+    } finally {
+      wipeWallet(wallet);
+    }
+  });
+
+  it("doubles the unlock lockout after a later run of failures and caps at 15 minutes", async () => {
+    const storage = createMemoryStorage();
+    const wallet = createThrowawayWallet();
+    const password = "sixteen-char-pw!";
+    try {
+      await saveEncryptedWallet(wallet, password, storage);
+      for (let i = 0; i < 5; i += 1) {
+        await assert.rejects(() => unlockEncryptedWallet("wrong-password-xx", storage));
+      }
+      const first = JSON.parse(storage.getItem(REWARDS_UNLOCK_THROTTLE_KEY));
+      assert.equal(first.lockoutMs, 30000);
+      storage.setItem(
+        REWARDS_UNLOCK_THROTTLE_KEY,
+        JSON.stringify({ ...first, lockedUntil: Date.now() - 1 }),
+      );
+      for (let i = 0; i < 5; i += 1) {
+        await assert.rejects(() => unlockEncryptedWallet("wrong-password-xx", storage));
+      }
+      const second = JSON.parse(storage.getItem(REWARDS_UNLOCK_THROTTLE_KEY));
+      assert.equal(second.lockoutMs, 60000);
+      storage.setItem(
+        REWARDS_UNLOCK_THROTTLE_KEY,
+        JSON.stringify({
+          failures: 4,
+          lockedUntil: 0,
+          lockoutCount: 10,
+          lockoutMs: 60000,
+        }),
+      );
+      await assert.rejects(() => unlockEncryptedWallet("wrong-password-xx", storage));
+      const capped = JSON.parse(storage.getItem(REWARDS_UNLOCK_THROTTLE_KEY));
+      assert.equal(capped.lockoutMs, 15 * 60 * 1000);
+    } finally {
+      wipeWallet(wallet);
+    }
+  });
+
+  it("fails closed when the unlock throttle record is corrupt JSON", async () => {
+    const storage = createMemoryStorage();
+    const wallet = createThrowawayWallet();
+    const password = "sixteen-char-pw!";
+    try {
+      await saveEncryptedWallet(wallet, password, storage);
+      storage.setItem(REWARDS_UNLOCK_THROTTLE_KEY, "{not-json");
+      await assert.rejects(
+        () => unlockEncryptedWallet(password, storage),
+        (err) => err.code === "unlock_throttled",
+      );
+      const throttle = JSON.parse(storage.getItem(REWARDS_UNLOCK_THROTTLE_KEY));
+      assert.equal(Number(throttle.lockedUntil) > Date.now(), true);
+    } finally {
+      wipeWallet(wallet);
+    }
+  });
+
+  it("upgrades a legacy weak-KDF record after unlock when the password meets the new minimum", async () => {
+    const storage = createMemoryStorage();
+    const wallet = createThrowawayWallet();
+    const password = "sixteen-char-pw!";
+    try {
+      const record = await createLegacyV1Record(wallet, password);
+      storage.setItem(REWARDS_WALLET_STORE_KEY, JSON.stringify({ ...record, iterations: 210000 }));
+      const unlocked = await unlockEncryptedWallet(password, storage);
+      assert.equal(unlocked.addressHex, wallet.addressHex);
+      assert.equal(unlocked.upgradedKdf, true);
+      const saved = JSON.parse(storage.getItem(REWARDS_WALLET_STORE_KEY));
+      assert.equal(saved.iterations, 600000);
+      wipeWallet(unlocked);
+    } finally {
+      wipeWallet(wallet);
+    }
+  });
+
+  it("warns on a legacy weak-KDF unlock when the password is too short to upgrade", async () => {
+    const storage = createMemoryStorage();
+    const wallet = createThrowawayWallet();
+    try {
+      const record = await createLegacyV1Record(wallet, "short");
+      storage.setItem(REWARDS_WALLET_STORE_KEY, JSON.stringify(record));
+      const unlocked = await unlockEncryptedWallet("short", storage);
+      assert.equal(unlocked.legacyKdf, true);
+      assert.equal(unlocked.upgradedKdf, false);
+      const saved = JSON.parse(storage.getItem(REWARDS_WALLET_STORE_KEY));
+      assert.equal(saved.iterations, undefined);
+      wipeWallet(unlocked);
+    } finally {
+      wipeWallet(wallet);
+    }
   });
 });
