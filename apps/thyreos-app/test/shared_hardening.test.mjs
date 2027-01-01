@@ -66,6 +66,8 @@ function edgeExampleRequest(path, init = {}) {
   return req;
 }
 
+const TEST_IP_HASH_SALT = "test-salt-not-a-secret";
+
 function createMockSocket(onCommand) {
   const encoder = new TextEncoder();
   let controller;
@@ -177,8 +179,9 @@ describe("shared layer 1.4.1 hardening", () => {
     const cf = createThyreosRelayHandler({
       fallbackRateLimit: { limit: 1, periodMs: 60_000 },
     });
-    const a = await cf(edgeExampleRequest("/api/health", { headers: { "CF-Connecting-IP": "198.51.100.7" } }), {});
-    const b = await cf(edgeExampleRequest("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.9" } }), {});
+    const edgeSaltEnv = { IP_HASH_SALT: TEST_IP_HASH_SALT };
+    const a = await cf(edgeExampleRequest("/api/health", { headers: { "CF-Connecting-IP": "198.51.100.7" } }), edgeSaltEnv);
+    const b = await cf(edgeExampleRequest("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.9" } }), edgeSaltEnv);
     assert.equal(a.status, 200);
     assert.equal(b.status, 200);
   });
@@ -263,6 +266,7 @@ describe("shared layer 1.4.1 hardening", () => {
     const edgeGate = new ThyreosSessionGate({}, {});
     const edgeCounts = new Map();
     const edgeFaucetEnv = {
+      IP_HASH_SALT: TEST_IP_HASH_SALT,
       FAUCET_RATE_LIMITER: {
         async limit({ key }) {
           const next = (edgeCounts.get(key) || 0) + 1;
@@ -374,8 +378,9 @@ describe("shared layer 1.4.1 hardening", () => {
         },
       };
     }
-    const edgeGate = new ThyreosSessionGate({}, {});
+    const edgeGate = new ThyreosSessionGate({}, { IP_HASH_SALT: TEST_IP_HASH_SALT });
     const edgeDrips = await dripPair("https://relay.example", {
+      IP_HASH_SALT: TEST_IP_HASH_SALT,
       FAUCET_RATE_LIMITER: countingLimiter(),
       SESSION_GATE: {
         idFromName() {
@@ -395,6 +400,7 @@ describe("shared layer 1.4.1 hardening", () => {
     assert.equal(edgeDrips.fetches, 2);
 
     const edgeSessions = await sessionPair("https://relay.example", {
+      IP_HASH_SALT: TEST_IP_HASH_SALT,
       SESSION_RATE_LIMITER: countingLimiter(),
     });
     assert.equal(edgeSessions.first, null);
@@ -598,7 +604,7 @@ describe("shared layer 1.4.1 hardening", () => {
   });
 
   it("caps concurrent sessions per IP without blocking a second IP", async () => {
-    const gate = new ThyreosSessionGate({}, {});
+    const gate = new ThyreosSessionGate({}, { IP_HASH_SALT: TEST_IP_HASH_SALT });
     async function acquire(sessionId, clientKey, ttlMs = 60_000) {
       return gate.fetch(
         new Request("https://thyreos-session-gate/acquire", {
@@ -644,7 +650,7 @@ describe("shared layer 1.4.1 hardening", () => {
     const again = await acquire("ip-a-5", "203.0.113.10");
     assert.equal(again.status, 200);
 
-    const expiryGate = new ThyreosSessionGate({}, {});
+    const expiryGate = new ThyreosSessionGate({}, { IP_HASH_SALT: TEST_IP_HASH_SALT });
     for (let i = 1; i <= 4; i += 1) {
       const response = await expiryGate.fetch(
         new Request("https://thyreos-session-gate/acquire", {
@@ -691,6 +697,7 @@ describe("shared layer 1.4.1 hardening", () => {
         body: JSON.stringify({ address: "ab".repeat(32) }),
       }),
       {
+        IP_HASH_SALT: TEST_IP_HASH_SALT,
         FAUCET_RATE_LIMITER: {
           async limit({ key }) {
             faucetKeys.push(key);
@@ -705,11 +712,12 @@ describe("shared layer 1.4.1 hardening", () => {
       },
     );
     assert.equal(faucetDenied.status, 429);
-    assert.deepEqual(faucetKeys, ["198.51.100.30:faucet"]);
+    assert.deepEqual(faucetKeys, [`${await expectedIpHash("198.51.100.30", TEST_IP_HASH_SALT)}:faucet`]);
 
     const sessionDenied = await handle.enforceRateLimit(
       edgeExampleRequest("/api/thyreos/session", { headers: { "CF-Connecting-IP": "198.51.100.31" } }),
       {
+        IP_HASH_SALT: TEST_IP_HASH_SALT,
         SESSION_RATE_LIMITER: {
           async limit({ key }) {
             sessionKeys.push(key);
@@ -720,7 +728,7 @@ describe("shared layer 1.4.1 hardening", () => {
       "session",
     );
     assert.equal(sessionDenied.status, 429);
-    assert.deepEqual(sessionKeys, ["198.51.100.31:session"]);
+    assert.deepEqual(sessionKeys, [`${await expectedIpHash("198.51.100.31", TEST_IP_HASH_SALT)}:session`]);
   });
 
   it("closes the session socket on oversized, unexpected, or excess queued messages", async () => {
@@ -752,4 +760,399 @@ describe("shared layer 1.4.1 hardening", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(queued.closed[0]?.code, 1008);
   });
+
+  it("does not store or key a raw client IP in leases, faucet records, or rate limits", async () => {
+    const salt = "test-salt-not-a-secret";
+    const rawIp = "203.0.113.77";
+    const otherIp = "198.51.100.88";
+    const hashed = await expectedIpHash(rawIp, salt);
+    const otherHashed = await expectedIpHash(otherIp, salt);
+    assert.equal(hashed.startsWith("h:"), true);
+    assert.equal(hashed.includes(rawIp), false);
+    assert.notEqual(hashed, otherHashed);
+
+    const writes = [];
+    const stored = new Map();
+    const storage = {
+      async get(key) {
+        return stored.has(key) ? stored.get(key) : undefined;
+      },
+      async put(key, value) {
+        const copy = JSON.parse(JSON.stringify(value));
+        writes.push([key, copy]);
+        stored.set(key, copy);
+      },
+    };
+    const gate = new ThyreosSessionGate({ storage }, { IP_HASH_SALT: salt });
+    const acquired = await gate.fetch(
+      new Request("https://thyreos-session-gate/acquire", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "hash-lease-1",
+          maxSessions: 64,
+          maxPerIp: 4,
+          clientKey: rawIp,
+          ttlMs: 60_000,
+        }),
+      }),
+    );
+    assert.equal(acquired.status, 200);
+    const storedText = JSON.stringify({ writes, leases: [...gate.leases.entries()], stored: [...stored.entries()] });
+    assert.equal(storedText.includes(rawIp), false);
+    const lease = gate.leases.get("hash-lease-1");
+    assert.equal(lease.clientKey, hashed);
+
+    const faucetKeys = [];
+    const handle = createThyreosRelayHandler({
+      fetchImpl: async () => jsonResponse({ ok: true }),
+    });
+    const drip = await handle(
+      edgeExampleRequest("/api/faucet/drip", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Origin: "https://relay.example",
+          "CF-Connecting-IP": rawIp,
+        },
+        body: JSON.stringify({ address: "ab".repeat(32) }),
+      }),
+      {
+        IP_HASH_SALT: salt,
+        FAUCET_RATE_LIMITER: {
+          async limit({ key }) {
+            faucetKeys.push(key);
+            return { success: true };
+          },
+        },
+        SESSION_GATE: {
+          idFromName() {
+            return "global";
+          },
+          get() {
+            return {
+              fetch(url, init) {
+                return gate.fetch(new Request(url, init));
+              },
+            };
+          },
+        },
+      },
+    );
+    assert.equal(drip.status, 200);
+    assert.equal(JSON.stringify(faucetKeys).includes(rawIp), false);
+    assert.deepEqual(faucetKeys, [`${hashed}:faucet`]);
+    assert.equal(JSON.stringify([...stored.entries()]).includes(rawIp), false);
+    assert.equal(JSON.stringify([...gate.faucetCooldowns.entries()]).includes(rawIp), false);
+
+    const fallbackKeys = [];
+    const fallbackHandle = createThyreosRelayHandler({
+      fallbackRateLimit: { limit: 5, periodMs: 60_000 },
+    });
+    const health = await fallbackHandle(
+      edgeExampleRequest("/api/health", { headers: { "CF-Connecting-IP": rawIp } }),
+      { IP_HASH_SALT: salt },
+    );
+    assert.equal(health.status, 200);
+    if (typeof fallbackHandle.fallbackKeys === "function") {
+      fallbackKeys.push(...fallbackHandle.fallbackKeys());
+      assert.equal(JSON.stringify(fallbackKeys).includes(rawIp), false);
+      assert.deepEqual(fallbackKeys, [`${hashed}:health`]);
+    }
+
+    const slotEnv = { IP_HASH_SALT: salt, MAX_CONCURRENT_SESSIONS: "8", MAX_CONCURRENT_SESSIONS_PER_IP: "4" };
+    const slot = await acquireGlobalSessionSlot(slotEnv, "fallback-hash-1", 8, rawIp, 4);
+    assert.equal(slot.ok, true);
+    const relay = await import("../shared/thyreos-client/relay.mjs");
+    if (typeof relay.snapshotFallbackSessionLeases === "function") {
+      const fallbackLeases = relay.snapshotFallbackSessionLeases();
+      assert.equal(JSON.stringify(fallbackLeases).includes(rawIp), false);
+      const fallbackEntry = fallbackLeases.find((entry) => entry[0] === "fallback-hash-1");
+      assert.equal(fallbackEntry[1].clientKey, hashed);
+    }
+    await releaseGlobalSessionSlot(slotEnv, "fallback-hash-1");
+
+    const workerEnv = {
+      IP_HASH_SALT: salt,
+      SESSION_GATE: {
+        idFromName() {
+          return "global";
+        },
+        get() {
+          return {
+            fetch(url, init) {
+              return gate.fetch(new Request(url, init));
+            },
+          };
+        },
+      },
+    };
+    const workerSlot = await acquireGlobalSessionSlot(workerEnv, "hash-lease-2", 64, hashed, 4);
+    assert.equal(workerSlot.ok, true);
+    assert.equal(gate.leases.get("hash-lease-2").clientKey, hashed);
+    assert.equal(JSON.stringify([...gate.leases.entries()]).includes(rawIp), false);
+  });
+
+  it("keeps separate hashed buckets and the per-IP session cap of 4", async () => {
+    const salt = "test-salt-not-a-secret";
+    const ipA = "203.0.113.10";
+    const ipB = "203.0.113.20";
+    const gate = new ThyreosSessionGate({}, { IP_HASH_SALT: salt });
+    const env = {
+      IP_HASH_SALT: salt,
+      MAX_CONCURRENT_SESSIONS: "64",
+      MAX_CONCURRENT_SESSIONS_PER_IP: "4",
+      SESSION_GATE: {
+        idFromName() {
+          return "global";
+        },
+        get() {
+          return {
+            fetch(url, init) {
+              return gate.fetch(new Request(url, init));
+            },
+          };
+        },
+      },
+    };
+
+    for (let i = 1; i <= 4; i += 1) {
+      const acquired = await acquireGlobalSessionSlot(env, `cap-a-${i}`, 64, ipA, 4);
+      assert.equal(acquired.ok, true, `cap-a-${i}`);
+    }
+    const fifth = await acquireGlobalSessionSlot(env, "cap-a-5", 64, ipA, 4);
+    assert.equal(fifth.ok, false);
+    assert.equal(fifth.status, 429);
+    assert.equal(fifth.code, "too_many_sessions_for_ip");
+
+    const other = await acquireGlobalSessionSlot(env, "cap-b-1", 64, ipB, 4);
+    assert.equal(other.ok, true);
+
+    const limiterKeys = [];
+    const handle = createThyreosRelayHandler({
+      fallbackRateLimit: { limit: 1, periodMs: 60_000 },
+    });
+    const first = await handle(
+      edgeExampleRequest("/api/health", { headers: { "CF-Connecting-IP": ipA } }),
+      { IP_HASH_SALT: salt },
+    );
+    const secondSame = await handle(
+      edgeExampleRequest("/api/health", { headers: { "CF-Connecting-IP": ipA } }),
+      { IP_HASH_SALT: salt },
+    );
+    const otherIp = await handle(
+      edgeExampleRequest("/api/health", { headers: { "CF-Connecting-IP": ipB } }),
+      { IP_HASH_SALT: salt },
+    );
+    assert.equal(first.status, 200);
+    assert.equal(secondSame.status, 429);
+    assert.equal(otherIp.status, 200);
+
+    const bound = createThyreosRelayHandler({});
+    const denied = await bound(
+      edgeExampleRequest("/api/health", { headers: { "CF-Connecting-IP": ipA } }),
+      {
+        IP_HASH_SALT: salt,
+        RELAY_RATE_LIMITER: {
+          async limit({ key }) {
+            limiterKeys.push(key);
+            return { success: false };
+          },
+        },
+      },
+    );
+    assert.equal(denied.status, 429);
+    assert.deepEqual(limiterKeys, [`${await expectedIpHash(ipA, salt)}:health`]);
+  });
+
+  it("returns 503 for session and faucet routes when IP_HASH_SALT is missing off local hosts", async () => {
+    const handle = createThyreosRelayHandler({
+      fetchImpl: async () => jsonResponse({ ok: true }),
+    });
+    const faucetEnv = {
+      FAUCET_RATE_LIMITER: {
+        async limit() {
+          return { success: true };
+        },
+      },
+      SESSION_GATE: {
+        idFromName() {
+          return "global";
+        },
+        get() {
+          return {
+            fetch() {
+              throw new Error("faucet must not reserve when the IP hash salt is missing");
+            },
+          };
+        },
+      },
+    };
+    const faucet = await handle(
+      edgeExampleRequest("/api/faucet/drip", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Origin: "https://relay.example",
+          "CF-Connecting-IP": "203.0.113.40",
+        },
+        body: JSON.stringify({ address: "ab".repeat(32) }),
+      }),
+      faucetEnv,
+    );
+    assert.equal(faucet.status, 503);
+    const faucetBody = await faucet.json();
+    assert.equal(faucetBody.ok, false);
+    assert.match(String(faucetBody.error || ""), /IP_HASH_SALT|salt/i);
+
+    const faucetLocalKey = await handle(
+      edgeExampleRequest("/api/faucet/drip", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Origin: "https://relay.example",
+        },
+        body: JSON.stringify({ address: "cd".repeat(32) }),
+      }),
+      faucetEnv,
+    );
+    assert.equal(faucetLocalKey.status, 503);
+
+    const session = await handle.enforceRateLimit(
+      edgeExampleRequest("/api/thyreos/session", { headers: { "CF-Connecting-IP": "203.0.113.41" } }),
+      {
+        SESSION_RATE_LIMITER: {
+          async limit() {
+            return { success: true };
+          },
+        },
+      },
+      "session",
+    );
+    assert.equal(session.status, 503);
+    const sessionBody = await session.json();
+    assert.equal(sessionBody.ok, false);
+    assert.match(String(sessionBody.error || ""), /IP_HASH_SALT|salt/i);
+
+    const sessionLocalKey = await handle.enforceRateLimit(
+      edgeExampleRequest("/api/thyreos/session"),
+      {
+        SESSION_RATE_LIMITER: {
+          async limit() {
+            return { success: true };
+          },
+        },
+      },
+      "session",
+    );
+    assert.equal(sessionLocalKey.status, 503);
+  });
+
+  it("keeps the local client key literal and allows local hosts without IP_HASH_SALT", async () => {
+    assert.equal(clientIp(new Request("http://localhost/api/health")), "local");
+    assert.equal(clientIp(new Request("http://127.0.0.1/api/health")), "local");
+    assert.equal(clientIp(new Request("https://relay.test/api/health")), "local");
+
+    const keys = [];
+    const handle = createThyreosRelayHandler({
+      fetchImpl: async () => jsonResponse({ ok: true }),
+    });
+    const health = await handle(new Request("http://localhost/api/health"), {
+      RELAY_RATE_LIMITER: {
+        async limit({ key }) {
+          keys.push(key);
+          return { success: true };
+        },
+      },
+    });
+    assert.equal(health.status, 200);
+    assert.deepEqual(keys, ["local:health"]);
+
+    const drip = await handle(
+      new Request("http://localhost/api/faucet/drip", {
+        method: "POST",
+        headers: { "content-type": "application/json", Origin: "http://localhost" },
+        body: JSON.stringify({ address: "ab".repeat(32) }),
+      }),
+      {},
+    );
+    assert.equal(drip.status, 200);
+
+    const session = await handle.enforceRateLimit(
+      new Request("http://127.0.0.1/api/thyreos/session"),
+      {},
+      "session",
+    );
+    assert.equal(session, null);
+
+    const gate = new ThyreosSessionGate({}, {});
+    const acquired = await gate.fetch(
+      new Request("https://thyreos-session-gate/acquire", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "local-1",
+          maxSessions: 64,
+          maxPerIp: 4,
+          clientKey: "local",
+          ttlMs: 60_000,
+        }),
+      }),
+    );
+    assert.equal(acquired.status, 200);
+    assert.equal(gate.leases.get("local-1").clientKey, "local");
+  });
+
+  it("scrubs legacy raw IP lease values on Durable Object load without dropping leases", async () => {
+    const salt = "test-salt-not-a-secret";
+    const rawIp = "203.0.113.55";
+    const hashed = await expectedIpHash(rawIp, salt);
+    const writes = [];
+    const stored = new Map([
+      [
+        "leases",
+        [
+          ["legacy-1", { expiresAt: Date.now() + 60_000, clientKey: rawIp }],
+          ["legacy-local", { expiresAt: Date.now() + 60_000, clientKey: "local" }],
+        ],
+      ],
+    ]);
+    const storage = {
+      async get(key) {
+        return stored.has(key) ? stored.get(key) : undefined;
+      },
+      async put(key, value) {
+        const copy = JSON.parse(JSON.stringify(value));
+        writes.push([key, copy]);
+        stored.set(key, copy);
+      },
+    };
+    const gate = new ThyreosSessionGate({ storage }, { IP_HASH_SALT: salt });
+    const ping = await gate.fetch(
+      new Request("https://thyreos-session-gate/release", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId: "missing" }),
+      }),
+    );
+    assert.equal(ping.status, 200);
+    assert.equal(gate.leases.has("legacy-1"), true);
+    assert.equal(gate.leases.has("legacy-local"), true);
+    assert.equal(gate.leases.get("legacy-1").clientKey, hashed);
+    assert.equal(gate.leases.get("legacy-local").clientKey, "local");
+    assert.equal(JSON.stringify({ writes, leases: [...gate.leases.entries()], stored: [...stored.entries()] }).includes(rawIp), false);
+  });
 });
+
+async function expectedIpHash(ip, salt) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(salt),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(String(ip)));
+  const hex = [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `h:${hex}`;
+}

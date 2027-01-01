@@ -84,7 +84,7 @@ describe("faucet relay hardening", () => {
         origin: "https://agentbv.thyreos.dev",
         ip: "198.51.100.40",
       }),
-      {},
+      { IP_HASH_SALT: "test-salt-not-a-secret" },
     );
     assert.equal(response.status, 503);
     assert.equal((await response.json()).ok, false);

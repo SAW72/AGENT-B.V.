@@ -118,16 +118,39 @@ function normalizeHex(value) {
     .replace(/^0x/, "");
 }
 
+const FAKE_DEV_IP_HASH_SALT = "fake-dev-only-ip-hash-salt";
+export const IP_HASH_SALT_MISSING_ERROR = "IP_HASH_SALT is not configured.";
+
+function requestHostname(request) {
+  try {
+    return new URL(request.url).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function isLocalOrTestHost(hostname) {
+  const host = String(hostname || "").toLowerCase();
+  return (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "[::1]" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".test")
+  );
+}
+
+function isLocalOrTestRequest(request) {
+  const hostname = requestHostname(request);
+  if (!hostname) return true;
+  return isLocalOrTestHost(hostname);
+}
+
 export function clientIp(request) {
   try {
     const hostname = new URL(request.url).hostname.toLowerCase();
-    if (
-      hostname === "localhost" ||
-      hostname === "127.0.0.1" ||
-      hostname === "[::1]" ||
-      hostname.endsWith(".localhost") ||
-      hostname.endsWith(".test")
-    ) {
+    if (isLocalOrTestHost(hostname)) {
       return "local";
     }
   } catch {
@@ -138,6 +161,77 @@ export function clientIp(request) {
   const cfIp = request.headers.get("CF-Connecting-IP");
   if (cfIp && cfIp.trim()) return cfIp.trim();
   return "local";
+}
+
+function configuredIpHashSalt(env = {}) {
+  return String(env?.IP_HASH_SALT || "").trim();
+}
+
+function resolveIpHashSalt(env = {}, request) {
+  const configured = configuredIpHashSalt(env);
+  if (configured) return configured;
+  if (request && isLocalOrTestRequest(request)) return FAKE_DEV_IP_HASH_SALT;
+  return "";
+}
+
+function bytesToHex(bytes) {
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function isHashedClientKey(value) {
+  const key = String(value || "");
+  if (!key.startsWith("h:")) return false;
+  const hex = key.slice(2);
+  return hex.length === 64 && /^[0-9a-f]+$/.test(hex);
+}
+
+function ipHashFailure(message, cause) {
+  const err = new Error(message);
+  err.status = 503;
+  if (cause) err.cause = cause;
+  return err;
+}
+
+export async function hashClientKey(clientKey, env = {}, request) {
+  const key = String(clientKey || "local").trim() || "local";
+  if (key === "local") return "local";
+  if (isHashedClientKey(key)) return key;
+  const salt = resolveIpHashSalt(env, request);
+  if (!salt) {
+    throw ipHashFailure(IP_HASH_SALT_MISSING_ERROR);
+  }
+  try {
+    const cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(salt),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const signature = await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(key));
+    return `h:${bytesToHex(new Uint8Array(signature))}`;
+  } catch (cause) {
+    if (cause && cause.status === 503) throw cause;
+    throw ipHashFailure("Client IP hashing failed.", cause);
+  }
+}
+
+async function scrubStoredLease(entry, env) {
+  if (!entry || typeof entry !== "object") return entry;
+  const current = typeof entry.clientKey === "string" ? entry.clientKey.trim() : "";
+  if (!current || current === "local" || isHashedClientKey(current)) return entry;
+  try {
+    const hashed = await hashClientKey(current, env);
+    return { ...entry, clientKey: hashed };
+  } catch {
+    return { ...entry, clientKey: "" };
+  }
+}
+
+function missingIpHashSaltOffLocal(request, env, bucket) {
+  if (isLocalOrTestRequest(request)) return false;
+  if (configuredIpHashSalt(env)) return false;
+  return bucket === "session" || bucket === "faucet";
 }
 
 const FAUCET_ADDRESS_COOLDOWN_MS = 24 * 60 * 60 * 1000;
@@ -304,13 +398,22 @@ export class ThyreosSessionGate {
     this.loading = (async () => {
       try {
         if (this.ctx?.storage) {
-          const stored = await this.ctx.storage.get("leases");
-          if (Array.isArray(stored)) {
-            this.leases = new Map(stored);
-          }
           const faucet = await this.ctx.storage.get("faucetCooldowns");
           if (Array.isArray(faucet)) {
             this.faucetCooldowns = new Map(faucet);
+          }
+          const stored = await this.ctx.storage.get("leases");
+          if (Array.isArray(stored)) {
+            this.leases = new Map(stored);
+            let scrubbed = false;
+            for (const [sessionId, entry] of this.leases) {
+              const next = await scrubStoredLease(entry, this.env);
+              if (next !== entry) {
+                this.leases.set(sessionId, next);
+                scrubbed = true;
+              }
+            }
+            if (scrubbed) await this.persist();
           }
         }
       } catch {
@@ -374,7 +477,15 @@ export class ThyreosSessionGate {
       }
       const maxSessions = positiveNumber(body.maxSessions, DEFAULT_MAX_CONCURRENT_SESSIONS);
       const maxPerIp = positiveNumber(body.maxPerIp, resolveMaxConcurrentSessionsPerIp(this.env));
-      const clientKey = String(body.clientKey || "local").trim() || "local";
+      let clientKey;
+      try {
+        clientKey = await hashClientKey(String(body.clientKey || "local").trim() || "local", this.env);
+      } catch (err) {
+        return sessionGateJson(err.status || 503, {
+          ok: false,
+          error: err.message || IP_HASH_SALT_MISSING_ERROR,
+        });
+      }
       const ttlMs = resolveSessionTtlMs(this.env, body.ttlMs);
       if (this.leases.has(sessionId)) {
         return sessionGateJson(200, { ok: true, activeCount: this.leases.size });
@@ -446,7 +557,17 @@ export async function acquireGlobalSessionSlot(env, sessionId, maxSessions, clie
   const id = String(sessionId || "").trim();
   const max = positiveNumber(maxSessions, resolveMaxConcurrentSessions(env || {}));
   const perIp = positiveNumber(maxPerIp, resolveMaxConcurrentSessionsPerIp(env || {}));
-  const ip = String(clientKey || "local").trim() || "local";
+  let ip;
+  try {
+    ip = await hashClientKey(String(clientKey || "local").trim() || "local", env || {});
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      error: err.message || IP_HASH_SALT_MISSING_ERROR,
+      code: "",
+    };
+  }
   const ttlMs = resolveSessionTtlMs(env || {});
   const stub = sessionGateStub(env);
   if (stub) {
@@ -494,6 +615,13 @@ export async function acquireGlobalSessionSlot(env, sessionId, maxSessions, clie
   return { ok: true, activeCount: fallbackSessionLeases.size };
 }
 
+export function snapshotFallbackSessionLeases() {
+  return [...fallbackSessionLeases.entries()].map(([sessionId, entry]) => [
+    sessionId,
+    entry && typeof entry === "object" ? { ...entry } : entry,
+  ]);
+}
+
 export async function releaseGlobalSessionSlot(env, sessionId) {
   const id = String(sessionId || "").trim();
   const stub = sessionGateStub(env);
@@ -539,6 +667,10 @@ function createFallbackLimiter({ periodMs, now = () => Date.now() }) {
     size() {
       prune(now());
       return hits.size;
+    },
+    keys() {
+      prune(now());
+      return [...hits.keys()];
     },
   };
 }
@@ -1446,8 +1578,22 @@ export function createThyreosRelayHandler({
   }
 
   async function checkRateLimit(request, env, bucket) {
+    if (missingIpHashSaltOffLocal(request, env || {}, bucket)) {
+      return jsonResponse(503, { ok: false, error: IP_HASH_SALT_MISSING_ERROR });
+    }
     const ip = clientIp(request);
-    const key = `${ip}:${bucket}`;
+    let rateIp = ip;
+    if (ip !== "local") {
+      try {
+        rateIp = await hashClientKey(ip, env || {}, request);
+      } catch (err) {
+        return jsonResponse(err.status || 503, {
+          ok: false,
+          error: err.message || "Client IP hashing failed.",
+        });
+      }
+    }
+    const key = `${rateIp}:${bucket}`;
     const config = resolveRateLimitConfig(env || {}, fallbackRateLimit, bucket);
     const binding =
       bucket === "faucet"
@@ -1697,5 +1843,6 @@ export function createThyreosRelayHandler({
   handleApiRequest.checkRateLimit = checkRateLimit;
   handleApiRequest.connectTcp = connectTcp;
   handleApiRequest.fallbackSize = () => (fallback ? fallback.size() : 0);
+  handleApiRequest.fallbackKeys = () => (fallback ? fallback.keys() : []);
   return handleApiRequest;
 }

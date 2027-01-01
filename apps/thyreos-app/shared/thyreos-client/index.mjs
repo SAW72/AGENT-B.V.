@@ -81,6 +81,7 @@ export {
   resolveMaxConcurrentSessions,
   resolveMaxConcurrentSessionsPerIp,
   clientIp,
+  hashClientKey,
   createSessionConcurrencyGate,
   ThyreosSessionGate,
   acquireGlobalSessionSlot,

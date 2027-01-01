@@ -63,6 +63,7 @@ Relay (`relay.mjs`):
 - Upstream fetches use `redirect: "manual"` and reject `opaqueredirect` or HTTP 3xx responses, plus bodies larger than 256 KiB, with HTTP 502
 - Rejects JSON bodies that include `host`, `url`, `target`, or `node`
 - Client IP is `CF-Connecting-IP` when present, otherwise `local`. `X-Forwarded-For` is ignored
+- Client IPs are hashed with HMAC-SHA-256 keyed by the Worker secret `IP_HASH_SALT` before they are leased, stored, or used as rate-limit keys. Set the secret with `wrangler secret put IP_HASH_SALT`. The special `local` key stays literal. A missing secret on a non-local request makes session and faucet routes return 503. Local and `.test` hosts use a fixed fake development salt when the secret is absent
 - Per-IP rate limiting through `env.FAUCET_RATE_LIMITER` for faucet, `env.SESSION_RATE_LIMITER` for session upgrades, and `env.RELAY_RATE_LIMITER` for other API routes when those bindings exist, with an in-isolate sliding-window fallback only when the matching binding is absent
 - Fallback defaults are 1200 requests per 60 seconds, overridden by `RELAY_RATE_LIMIT` and `RELAY_RATE_PERIOD_MS`
 - Faucet and session routes use lower defaults: `RELAY_FAUCET_RATE_LIMIT` 30 and `RELAY_SESSION_RATE_LIMIT` 60
