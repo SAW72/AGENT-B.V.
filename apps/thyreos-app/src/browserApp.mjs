@@ -49,8 +49,13 @@ import {
   loadReservationRecord,
   updateReservationRecord,
   hasSavedEncryptedWallet,
+  REWARDS_WALLET_STORE_KEY,
   REWARDS_UNLOCK_THROTTLE_KEY,
   UNLOCK_LOCKOUT_MESSAGE,
+  decryptEncryptedWalletRecord,
+  encryptedWalletBackupJson,
+  parseEncryptedWalletBackup,
+  readSavedEncryptedWalletRecord,
   saveEncryptedWallet,
   signAgentEvidence,
   signRewardsChallenge,
@@ -77,6 +82,7 @@ const state = {
   unlockBusy: false,
   lastReceipt: null,
   funded: false,
+  backedUpAddress: "",
   anchored: false,
   lookedUp: false,
   rewardsEnabled: false,
@@ -139,6 +145,10 @@ const els = {
   walletPassword: document.getElementById("wallet-password"),
   saveWallet: document.getElementById("save-wallet"),
   unlockWallet: document.getElementById("unlock-wallet"),
+  exportWallet: document.getElementById("export-wallet"),
+  importWallet: document.getElementById("import-wallet"),
+  importWalletFile: document.getElementById("import-wallet-file"),
+  walletUnsavedStatus: document.getElementById("wallet-unsaved-status"),
   persistBox: document.getElementById("persist-box"),
   persistRewardsNote: document.getElementById("persist-rewards-note"),
   persistNote: document.getElementById("persist-note"),
@@ -640,6 +650,9 @@ function updateWalletControls() {
   if (els.createWallet) els.createWallet.disabled = blocked;
   if (els.saveWallet) els.saveWallet.disabled = blocked || !state.wallet;
   if (els.unlockWallet) els.unlockWallet.disabled = blocked || !hasSavedEncryptedWallet();
+  if (els.exportWallet) els.exportWallet.disabled = blocked || !hasSavedEncryptedWallet();
+  if (els.importWallet) els.importWallet.disabled = blocked;
+  if (els.importWalletFile) els.importWalletFile.disabled = blocked;
   if (els.faucet) els.faucet.disabled = blocked || !state.wallet;
   updateAnchorEnabled();
 }
@@ -689,7 +702,39 @@ function replaceWallet(nextWallet) {
   if (previousKey && previousKey !== nextKey) {
     endRewardsSession();
   }
+  state.backedUpAddress = "";
+  updateUnsavedWalletStatus();
   return true;
+}
+
+function walletIsBackedUp() {
+  return Boolean(
+    state.wallet &&
+    state.backedUpAddress &&
+    String(state.wallet.addressHex || "") === state.backedUpAddress,
+  );
+}
+
+function markWalletBackedUp(wallet = state.wallet) {
+  state.backedUpAddress = String(wallet?.addressHex || "");
+  updateUnsavedWalletStatus();
+}
+
+function updateUnsavedWalletStatus() {
+  if (!els.walletUnsavedStatus) return;
+  const unsaved = Boolean(state.wallet) && !walletIsBackedUp();
+  els.walletUnsavedStatus.hidden = !unsaved;
+}
+
+function shouldWarnBeforeUnload() {
+  if (!state.wallet || walletIsBackedUp()) return false;
+  return Boolean(state.funded || state.faucetBusy || state.busy);
+}
+
+function onBeforeUnload(event) {
+  if (!shouldWarnBeforeUnload()) return;
+  event.preventDefault();
+  event.returnValue = "";
 }
 
 function confirmReplaceFundedWallet() {
@@ -719,6 +764,7 @@ async function showWallet(wallet, statusMessage) {
       state.funded = true;
       setNextStep();
     }
+    updateUnsavedWalletStatus();
   } catch (err) {
     els.balance.textContent = "unavailable";
     setError(friendlyError(err));
@@ -783,6 +829,7 @@ async function onFaucet() {
     }
     if (Number(balance.amount) > 0) {
       state.funded = true;
+      updateUnsavedWalletStatus();
       setStatus("Test tokens arrived. Next: fill in the stamp and anchor it.");
       setNextStep();
     } else {
@@ -1049,10 +1096,81 @@ async function onSaveWallet() {
       globalThis.localStorage,
       overwrite ? { overwrite: true } : {},
     );
+    markWalletBackedUp(state.wallet);
     setError("");
     setStatus("Wallet saved encrypted for rewards sessions. The password is not stored.");
   } catch (err) {
     setError(friendlyError(err));
+  } finally {
+    updateWalletControls();
+  }
+}
+
+function downloadEncryptedBackup(jsonText) {
+  const blob = new Blob([jsonText], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "thyreos-wallet-backup.json";
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+async function onExportWallet() {
+  setError("");
+  if (isWalletOpInFlight()) {
+    setStatus("Wait for the current wallet, faucet, or anchor operation to finish.");
+    return;
+  }
+  try {
+    const jsonText = encryptedWalletBackupJson(globalThis.localStorage);
+    const record = readSavedEncryptedWalletRecord(globalThis.localStorage);
+    downloadEncryptedBackup(jsonText);
+    if (state.wallet && record?.addressHex && record.addressHex === state.wallet.addressHex) {
+      markWalletBackedUp(state.wallet);
+    }
+    setStatus("Encrypted wallet backup downloaded. The secret key was not included in plaintext.");
+  } catch (err) {
+    setError(friendlyError(err));
+  }
+}
+
+async function onImportWallet() {
+  setError("");
+  clearLookupUi();
+  if (walletReplaceBlocked() || isWalletOpInFlight()) {
+    setStatus("Wait for the current wallet, faucet, or anchor operation to finish.");
+    return;
+  }
+  if (!confirmReplaceFundedWallet()) return;
+  const file = els.importWalletFile?.files && els.importWalletFile.files[0];
+  if (!file) {
+    setError("Choose an encrypted wallet backup file first.");
+    return;
+  }
+  state.unlockBusy = true;
+  updateWalletControls();
+  try {
+    const text = typeof file.text === "function" ? await file.text() : String(file);
+    const record = parseEncryptedWalletBackup(text);
+    const before = globalThis.localStorage.getItem(REWARDS_WALLET_STORE_KEY);
+    const wallet = await decryptEncryptedWalletRecord(record, els.walletPassword.value);
+    const shown = await showWallet(
+      wallet,
+      "Encrypted backup unlocked in memory. The saved wallet in this browser was left unchanged.",
+    );
+    if (shown) markWalletBackedUp(wallet);
+    const after = globalThis.localStorage.getItem(REWARDS_WALLET_STORE_KEY);
+    if (before !== after) {
+      throw Object.assign(new Error("Import must not overwrite the saved wallet."), {
+        friendly: "Import must not overwrite the saved wallet.",
+      });
+    }
+  } catch (err) {
+    setError(friendlyError(err));
+  } finally {
+    state.unlockBusy = false;
+    updateWalletControls();
   }
 }
 
@@ -1073,7 +1191,8 @@ async function onUnlockWallet() {
       : wallet.legacyKdf
         ? "Saved wallet unlocked. This record used a weaker password setting. Save it again with a password of at least 16 characters."
         : "Saved wallet unlocked in memory. Next: get free test tokens if needed.";
-    await showWallet(wallet, unlockStatus);
+    const shown = await showWallet(wallet, unlockStatus);
+    if (shown) markWalletBackedUp(wallet);
   } catch (err) {
     setError(unlockFailureMessage(err));
   } finally {
@@ -3579,6 +3698,11 @@ updateErc8004RewardsNote();
 if (els.rewardsSignIn) els.rewardsSignIn.addEventListener("click", onRewardsSignIn);
 if (els.saveWallet) els.saveWallet.addEventListener("click", onSaveWallet);
 if (els.unlockWallet) els.unlockWallet.addEventListener("click", onUnlockWallet);
+if (els.exportWallet) els.exportWallet.addEventListener("click", onExportWallet);
+if (els.importWallet) els.importWallet.addEventListener("click", onImportWallet);
+if (typeof globalThis.addEventListener === "function") {
+  globalThis.addEventListener("beforeunload", onBeforeUnload);
+}
 if (els.rewardsLinkWallet) els.rewardsLinkWallet.addEventListener("click", onLinkWallet);
 if (els.rewardsRegisterAgent) els.rewardsRegisterAgent.addEventListener("click", onRegisterAgent);
 if (els.rewardsSubmitEvidence) els.rewardsSubmitEvidence.addEventListener("click", onSubmitEvidence);

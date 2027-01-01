@@ -934,6 +934,94 @@ export function hasSavedEncryptedWallet(storage = globalThis.localStorage) {
   }
 }
 
+function backupError(message) {
+  return walletStoreError(message, "bad_backup");
+}
+
+export function validateEncryptedWalletRecord(saved) {
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) {
+    throw backupError("The wallet backup file is incomplete.");
+  }
+  if (saved.secretKey != null || saved.privateKey != null || saved.secret != null) {
+    throw backupError("The wallet backup must not contain a plaintext secret key.");
+  }
+  if (typeof saved.salt !== "string" || typeof saved.iv !== "string" || typeof saved.ciphertext !== "string") {
+    throw backupError("The wallet backup file is incomplete.");
+  }
+  savedWalletIterations(saved);
+  return saved;
+}
+
+export function parseEncryptedWalletBackup(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(text ?? ""));
+  } catch {
+    throw backupError("The wallet backup file is not valid JSON.");
+  }
+  return validateEncryptedWalletRecord(parsed);
+}
+
+export function readSavedEncryptedWalletRecord(storage = globalThis.localStorage) {
+  const raw = storage.getItem(REWARDS_WALLET_STORE_KEY);
+  if (!raw) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw backupError("The saved wallet record is not valid JSON.");
+  }
+  return validateEncryptedWalletRecord(parsed);
+}
+
+export function encryptedWalletBackupJson(storage = globalThis.localStorage) {
+  const record = readSavedEncryptedWalletRecord(storage);
+  if (!record) {
+    throw walletStoreError("Save the wallet before exporting an encrypted backup.", "missing_backup");
+  }
+  const exported = {
+    v: record.v ?? 1,
+    salt: record.salt,
+    iv: record.iv,
+    ciphertext: record.ciphertext,
+  };
+  if (typeof record.addressHex === "string") exported.addressHex = record.addressHex;
+  if (typeof record.publicKeyHex === "string") exported.publicKeyHex = record.publicKeyHex;
+  if (record.iterations != null) exported.iterations = record.iterations;
+  return JSON.stringify(exported);
+}
+
+export async function decryptEncryptedWalletRecord(saved, password) {
+  const record = validateEncryptedWalletRecord(saved);
+  const iterations = savedWalletIterations(record);
+  if (!password) {
+    throw walletStoreError("A password is required to unlock the wallet backup.", "unlock_failed");
+  }
+  const salt = b64decode(record.salt);
+  const iv = b64decode(record.iv);
+  const ciphertext = b64decode(record.ciphertext);
+  const key = await deriveAesKey(password, salt, iterations);
+  let packed;
+  try {
+    packed = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext));
+  } catch {
+    throw walletStoreError("The wallet password did not unlock the saved wallet.", "unlock_failed");
+  }
+  const secretKey = packed.slice(0, 4896);
+  const publicKey = packed.slice(4896);
+  packed.fill(0);
+  const address = deriveThyreosAddress(publicKey);
+  return {
+    publicKey,
+    secretKey,
+    address,
+    publicKeyHex: bytesToHex(publicKey),
+    addressHex: bytesToHex(address),
+    legacyKdf: iterations < PBKDF2_ITERATIONS,
+    upgradedKdf: false,
+  };
+}
+
 export function formatRewardState(status) {
   const value = String(status || "").toLowerCase();
   if (value === "pending") return "pending";

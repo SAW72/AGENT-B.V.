@@ -52,8 +52,14 @@
           <p class="hint">Use a unique password of at least 16 characters. A weak password can be guessed. Do not reuse a password. A saved wallet ciphertext in this browser can be copied by any script or profile reader on this origin. Client-side lockout does not stop offline password guessing, so security depends on a strong unique password.</p>
           <button type="button" id="save-wallet">Save encrypted wallet</button>
           <button type="button" id="unlock-wallet">Unlock saved wallet</button>
+          <button type="button" id="export-wallet">Export encrypted backup</button>
+          <label for="import-wallet-file">Encrypted backup file</label>
+          <input id="import-wallet-file" type="file" accept="application/json,.json" />
+          <button type="button" id="import-wallet">Import encrypted backup</button>
+          <p class="hint">The backup file stores only the encrypted wallet record. The secret key is never downloaded in plaintext.</p>
         </div>
         <div id="wallet-box" hidden>
+          <p id="wallet-unsaved-status" class="hint" hidden>This wallet is not saved or exported. Reloading the page discards it.</p>
           <label>Your testnet address</label>
           <div class="copy-row">
             <code id="wallet-address"></code>

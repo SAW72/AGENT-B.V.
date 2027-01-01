@@ -125,8 +125,10 @@ class FakeElement {
     this.textContent = "";
     this.className = "";
     this.href = "";
+    this.download = "";
     this.id = "";
     this.type = "";
+    this.files = null;
     this.classList = new FakeClassList(this);
   }
   get innerHTML() {
@@ -484,7 +486,10 @@ async function loadBrowserApp({ rewardsEnabled = false, sessionStorage, chain = 
     WebSocket: globalThis.WebSocket,
     location: globalThis.location,
     confirm: globalThis.confirm,
+    addEventListener: globalThis.addEventListener,
+    removeEventListener: globalThis.removeEventListener,
   };
+  const windowListeners = {};
   globalThis.document = document;
   globalThis.sessionStorage = sessionStorage;
   globalThis.localStorage = localStorage;
@@ -492,6 +497,13 @@ async function loadBrowserApp({ rewardsEnabled = false, sessionStorage, chain = 
   globalThis.WebSocket = activeChain.MockWebSocket;
   globalThis.location = { host: "127.0.0.1:4179", protocol: "http:", href: "http://127.0.0.1:4179/" };
   globalThis.confirm = () => true;
+  globalThis.addEventListener = (type, handler) => {
+    if (!windowListeners[type]) windowListeners[type] = [];
+    windowListeners[type].push(handler);
+  };
+  globalThis.removeEventListener = (type, handler) => {
+    windowListeners[type] = (windowListeners[type] || []).filter((fn) => fn !== handler);
+  };
 
   const dir = mkdtempSync(path.join(tmpdir(), "abv-history-"));
   const outfile = path.join(dir, "app.bundle.js");
@@ -507,6 +519,8 @@ async function loadBrowserApp({ rewardsEnabled = false, sessionStorage, chain = 
       WebSocket: activeChain.MockWebSocket,
       location: globalThis.location,
       confirm: () => true,
+      addEventListener: (...args) => globalThis.addEventListener(...args),
+      removeEventListener: (...args) => globalThis.removeEventListener(...args),
     };
     document.testTab = tab;
     tabGlobal = "__abvTestTab" + (++isolatedTabCount) + "_" + Math.random().toString(36).slice(2);
@@ -549,6 +563,20 @@ async function loadBrowserApp({ rewardsEnabled = false, sessionStorage, chain = 
     sessionStorage,
     localStorage,
     tab,
+    async fireBeforeUnload() {
+      const event = {
+        type: "beforeunload",
+        defaultPrevented: false,
+        returnValue: undefined,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+      };
+      for (const handler of windowListeners.beforeunload || []) {
+        await handler(event);
+      }
+      return event;
+    },
     async cleanup() {
       // Receipt refresh waits 2s before the first finality poll. Keep the mock
       // fetch in place until that poll can finish, or the loop retries for 120s.
@@ -571,6 +599,8 @@ async function loadBrowserApp({ rewardsEnabled = false, sessionStorage, chain = 
       globalThis.WebSocket = previous.WebSocket;
       globalThis.location = previous.location;
       globalThis.confirm = previous.confirm;
+      globalThis.addEventListener = previous.addEventListener;
+      globalThis.removeEventListener = previous.removeEventListener;
     },
   };
 }
