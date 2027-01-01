@@ -127,7 +127,20 @@ export function clientIp(request) {
 }
 
 const FAUCET_ADDRESS_COOLDOWN_MS = 24 * 60 * 60 * 1000;
-const FAUCET_ADDRESS_MAP_MAX = 4096;
+
+function pruneExpiredFaucetCooldowns(cooldowns, now = Date.now()) {
+  for (const [address, drippedAt] of cooldowns) {
+    if (now - Number(drippedAt) >= FAUCET_ADDRESS_COOLDOWN_MS) cooldowns.delete(address);
+  }
+}
+
+function faucetCooldownRetryAfter(cooldowns, address, now = Date.now()) {
+  pruneExpiredFaucetCooldowns(cooldowns, now);
+  const drippedAt = cooldowns.get(address);
+  if (!drippedAt) return 0;
+  const remainingMs = FAUCET_ADDRESS_COOLDOWN_MS - (now - Number(drippedAt));
+  return remainingMs > 0 ? Math.max(1, Math.ceil(remainingMs / 1000)) : 0;
+}
 
 function allowRateLimitFallback(request) {
   try {
@@ -263,19 +276,38 @@ export class ThyreosSessionGate {
     this.ctx = ctx;
     this.env = env;
     this.leases = new Map();
+    this.faucetCooldowns = new Map();
     this.loaded = false;
+    this.op = Promise.resolve();
   }
 
   async load() {
     if (this.loaded) return;
-    this.loaded = true;
-    try {
-      const stored = this.ctx?.storage ? await this.ctx.storage.get("leases") : null;
-      if (Array.isArray(stored)) {
-        this.leases = new Map(stored);
+    if (this.loading) {
+      await this.loading;
+      return;
+    }
+    this.loading = (async () => {
+      try {
+        if (this.ctx?.storage) {
+          const stored = await this.ctx.storage.get("leases");
+          if (Array.isArray(stored)) {
+            this.leases = new Map(stored);
+          }
+          const faucet = await this.ctx.storage.get("faucetCooldowns");
+          if (Array.isArray(faucet)) {
+            this.faucetCooldowns = new Map(faucet);
+          }
+        }
+      } catch {
+        // Keep in-memory state if Durable Object storage is unavailable.
       }
-    } catch {
-      // Keep in-memory leases if Durable Object storage is unavailable.
+      this.loaded = true;
+    })();
+    try {
+      await this.loading;
+    } finally {
+      this.loading = null;
     }
   }
 
@@ -283,15 +315,35 @@ export class ThyreosSessionGate {
     try {
       if (this.ctx?.storage) {
         await this.ctx.storage.put("leases", [...this.leases.entries()]);
+        await this.ctx.storage.put("faucetCooldowns", [...this.faucetCooldowns.entries()]);
       }
     } catch {
-      // Persistence is best-effort; the in-memory map still enforces the cap.
+      // Persistence is best-effort; the in-memory maps still enforce the caps.
     }
   }
 
   async fetch(request) {
-    await this.load();
+    let release;
+    const previous = this.op;
+    this.op = new Promise((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      if (!this.loaded && this.ctx && typeof this.ctx.blockConcurrencyWhile === "function") {
+        await this.ctx.blockConcurrencyWhile(() => this.load());
+      } else {
+        await this.load();
+      }
+      return await this.handleFetch(request);
+    } finally {
+      release();
+    }
+  }
+
+  async handleFetch(request) {
     pruneExpiredLeases(this.leases);
+    pruneExpiredFaucetCooldowns(this.faucetCooldowns);
     const url = new URL(request.url);
     let body = {};
     try {
@@ -331,6 +383,37 @@ export class ThyreosSessionGate {
     if (request.method === "POST" && url.pathname === "/release") {
       const sessionId = String(body.sessionId || "").trim();
       if (sessionId) this.leases.delete(sessionId);
+      await this.persist();
+      return sessionGateJson(200, { ok: true });
+    }
+
+    if (request.method === "POST" && url.pathname === "/faucet/reserve") {
+      const address = String(body.address || "")
+        .trim()
+        .toLowerCase()
+        .replace(/^0x/, "");
+      if (!/^[0-9a-f]{64}$/.test(address)) {
+        return sessionGateJson(400, { ok: false, error: "Address must be 64 hex characters." });
+      }
+      const retryAfter = faucetCooldownRetryAfter(this.faucetCooldowns, address);
+      if (retryAfter > 0) {
+        return sessionGateJson(429, {
+          ok: false,
+          error: "This address already received a drip. One drip is allowed every 24 hours.",
+          retryAfter,
+        });
+      }
+      this.faucetCooldowns.set(address, Date.now());
+      await this.persist();
+      return sessionGateJson(200, { ok: true });
+    }
+
+    if (request.method === "POST" && url.pathname === "/faucet/release") {
+      const address = String(body.address || "")
+        .trim()
+        .toLowerCase()
+        .replace(/^0x/, "");
+      if (address) this.faucetCooldowns.delete(address);
       await this.persist();
       return sessionGateJson(200, { ok: true });
     }
@@ -1264,31 +1347,75 @@ export function createThyreosRelayHandler({
 } = {}) {
   let fallback = null;
   let fallbackKey = "";
-  // Per-address 24-hour cooldown. This map lives in one isolate only, because
-  // no new KV or Durable Object binding may be added for this check.
+  // Localhost and .test fallback only. Production uses SESSION_GATE.
   const faucetAddressDrips = new Map();
 
-  function pruneFaucetAddressDrips(now = Date.now()) {
-    for (const [address, drippedAt] of faucetAddressDrips) {
-      if (now - drippedAt >= FAUCET_ADDRESS_COOLDOWN_MS) faucetAddressDrips.delete(address);
-    }
-    while (faucetAddressDrips.size > FAUCET_ADDRESS_MAP_MAX) {
-      const oldest = faucetAddressDrips.keys().next().value;
-      faucetAddressDrips.delete(oldest);
-    }
-  }
-
-  function faucetAddressRetryAfter(address, now = Date.now()) {
-    pruneFaucetAddressDrips(now);
-    const drippedAt = faucetAddressDrips.get(address);
-    if (!drippedAt) return 0;
-    const remainingMs = FAUCET_ADDRESS_COOLDOWN_MS - (now - drippedAt);
-    return remainingMs > 0 ? Math.max(1, Math.ceil(remainingMs / 1000)) : 0;
-  }
-
-  function rememberFaucetAddress(address, now = Date.now()) {
-    pruneFaucetAddressDrips(now);
+  function localReserveFaucetAddress(address, now = Date.now()) {
+    const retryAfter = faucetCooldownRetryAfter(faucetAddressDrips, address, now);
+    if (retryAfter > 0) return { ok: false, retryAfter };
     faucetAddressDrips.set(address, now);
+    return { ok: true };
+  }
+
+  function localReleaseFaucetAddress(address) {
+    faucetAddressDrips.delete(address);
+  }
+
+  async function reserveFaucetAddress(env, request, address) {
+    const stub = sessionGateStub(env);
+    if (stub) {
+      const response = await stub.fetch("https://thyreos-session-gate/faucet/reserve", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ address }),
+      });
+      let payload = {};
+      try {
+        payload = await response.json();
+      } catch {
+        payload = {};
+      }
+      if (response.status === 200 && payload.ok === true) return { ok: true };
+      if (response.status === 429) {
+        return {
+          ok: false,
+          status: 429,
+          retryAfter: Number(payload.retryAfter) > 0 ? Number(payload.retryAfter) : 86400,
+          error: payload.error || "This address already received a drip. One drip is allowed every 24 hours.",
+        };
+      }
+      return {
+        ok: false,
+        status: 503,
+        error: payload.error || "Faucet cooldown store is unavailable.",
+      };
+    }
+    if (!allowRateLimitFallback(request)) {
+      return { ok: false, status: 503, error: "Faucet cooldown store is not configured." };
+    }
+    const local = localReserveFaucetAddress(address);
+    if (!local.ok) {
+      return {
+        ok: false,
+        status: 429,
+        retryAfter: local.retryAfter,
+        error: "This address already received a drip. One drip is allowed every 24 hours.",
+      };
+    }
+    return { ok: true };
+  }
+
+  async function releaseFaucetAddress(env, request, address) {
+    const stub = sessionGateStub(env);
+    if (stub) {
+      await stub.fetch("https://thyreos-session-gate/faucet/release", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ address }),
+      });
+      return;
+    }
+    if (allowRateLimitFallback(request)) localReleaseFaucetAddress(address);
   }
 
   function fallbackLimiter(env) {
@@ -1372,16 +1499,22 @@ export function createThyreosRelayHandler({
         if (!isHex(address, 64)) {
           return jsonResponse(400, { ok: false, error: "Address must be 64 hex characters." });
         }
-        const addressRetryAfter = faucetAddressRetryAfter(address);
-        if (addressRetryAfter > 0) {
-          return jsonResponse(
-            429,
-            {
-              ok: false,
-              error: "This address already received a drip. One drip is allowed every 24 hours.",
-            },
-            { "Retry-After": String(addressRetryAfter) },
-          );
+        const reserved = await reserveFaucetAddress(env, request, address);
+        if (!reserved.ok) {
+          if (reserved.status === 429) {
+            return jsonResponse(
+              429,
+              {
+                ok: false,
+                error: reserved.error,
+              },
+              { "Retry-After": String(reserved.retryAfter || 86400) },
+            );
+          }
+          return jsonResponse(reserved.status || 503, {
+            ok: false,
+            error: reserved.error || "Faucet cooldown store is not configured.",
+          });
         }
         let upstream;
         let text;
@@ -1396,6 +1529,7 @@ export function createThyreosRelayHandler({
             body: JSON.stringify({ address }),
           }));
         } catch (err) {
+          await releaseFaucetAddress(env, request, address);
           return jsonResponse(err.status || 502, {
             ok: false,
             error: err.message || "Faucet request failed.",
@@ -1405,10 +1539,11 @@ export function createThyreosRelayHandler({
         try {
           parsed = text ? JSON.parse(text) : {};
         } catch {
+          await releaseFaucetAddress(env, request, address);
           return jsonResponse(502, { ok: false, error: "Faucet returned a non-JSON response." });
         }
-        if (upstream.status >= 200 && upstream.status < 300 && parsed?.ok !== false) {
-          rememberFaucetAddress(address);
+        if (upstream.status !== 200 && upstream.status !== 429) {
+          await releaseFaucetAddress(env, request, address);
         }
         return jsonResponse(upstream.status, parsed);
       }
