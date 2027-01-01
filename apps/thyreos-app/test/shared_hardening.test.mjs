@@ -209,7 +209,7 @@ describe("shared layer 1.4.1 hardening", () => {
     const drip = await faucet(
       request("/api/faucet/drip", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", Origin: "https://relay.test" },
         body: JSON.stringify({ address: "ab".repeat(32) }),
       }),
       {},
@@ -249,18 +249,34 @@ describe("shared layer 1.4.1 hardening", () => {
     };
     const headers = {
       "content-type": "application/json",
+      Origin: "https://relay.test",
       "CF-Connecting-IP": "198.51.100.20",
     };
-    const body = JSON.stringify({ address: "ab".repeat(32) });
-    const first = await handle(request("/api/faucet/drip", { method: "POST", headers, body }), env);
-    const second = await handle(request("/api/faucet/drip", { method: "POST", headers, body }), env);
-    const third = await handle(request("/api/faucet/drip", { method: "POST", headers, body }), env);
+    const first = await handle(request("/api/faucet/drip", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ address: "ab".repeat(32) }),
+    }), env);
+    const second = await handle(request("/api/faucet/drip", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ address: "cd".repeat(32) }),
+    }), env);
+    const third = await handle(request("/api/faucet/drip", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ address: "ef".repeat(32) }),
+    }), env);
     assert.equal(first.status, 200);
     assert.equal(second.status, 200);
     assert.equal(third.status, 429);
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(handle.fallbackSize() >= 0, true);
-    const after = await handle(request("/api/faucet/drip", { method: "POST", headers, body }), env);
+    const after = await handle(request("/api/faucet/drip", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ address: "12".repeat(32) }),
+    }), env);
     assert.equal(after.status, 200);
   });
 
@@ -354,7 +370,7 @@ describe("shared layer 1.4.1 hardening", () => {
     const faucetDenied = await handle(
       request("/api/faucet/drip", {
         method: "POST",
-        headers: { "content-type": "application/json", "CF-Connecting-IP": "198.51.100.30" },
+        headers: { "content-type": "application/json", Origin: "https://relay.test", "CF-Connecting-IP": "198.51.100.30" },
         body: JSON.stringify({ address: "ab".repeat(32) }),
       }),
       {

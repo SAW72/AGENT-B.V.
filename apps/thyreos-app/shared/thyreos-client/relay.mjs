@@ -121,6 +121,24 @@ function clientIp(request) {
   return "local";
 }
 
+const FAUCET_ADDRESS_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const FAUCET_ADDRESS_MAP_MAX = 4096;
+
+function allowRateLimitFallback(request) {
+  try {
+    const hostname = new URL(request.url).hostname.toLowerCase();
+    return (
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "[::1]" ||
+      hostname.endsWith(".localhost") ||
+      hostname.endsWith(".test")
+    );
+  } catch {
+    return false;
+  }
+}
+
 function positiveNumber(value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : fallback;
@@ -1190,6 +1208,32 @@ export function createThyreosRelayHandler({
 } = {}) {
   let fallback = null;
   let fallbackKey = "";
+  // Per-address 24-hour cooldown. This map lives in one isolate only, because
+  // no new KV or Durable Object binding may be added for this check.
+  const faucetAddressDrips = new Map();
+
+  function pruneFaucetAddressDrips(now = Date.now()) {
+    for (const [address, drippedAt] of faucetAddressDrips) {
+      if (now - drippedAt >= FAUCET_ADDRESS_COOLDOWN_MS) faucetAddressDrips.delete(address);
+    }
+    while (faucetAddressDrips.size > FAUCET_ADDRESS_MAP_MAX) {
+      const oldest = faucetAddressDrips.keys().next().value;
+      faucetAddressDrips.delete(oldest);
+    }
+  }
+
+  function faucetAddressRetryAfter(address, now = Date.now()) {
+    pruneFaucetAddressDrips(now);
+    const drippedAt = faucetAddressDrips.get(address);
+    if (!drippedAt) return 0;
+    const remainingMs = FAUCET_ADDRESS_COOLDOWN_MS - (now - drippedAt);
+    return remainingMs > 0 ? Math.max(1, Math.ceil(remainingMs / 1000)) : 0;
+  }
+
+  function rememberFaucetAddress(address, now = Date.now()) {
+    pruneFaucetAddressDrips(now);
+    faucetAddressDrips.set(address, now);
+  }
 
   function fallbackLimiter(env) {
     const periodMs = resolveRateLimitConfig(env, fallbackRateLimit).periodMs;
@@ -1221,6 +1265,12 @@ export function createThyreosRelayHandler({
         );
       }
       return null;
+    }
+    if (bucket === "faucet" && !allowRateLimitFallback(request)) {
+      return jsonResponse(503, {
+        ok: false,
+        error: "Faucet rate limiter is not configured.",
+      });
     }
     const limiter = fallbackLimiter(env || {});
     const result = limiter.check(key, config.limit);
@@ -1258,10 +1308,24 @@ export function createThyreosRelayHandler({
       }
 
       if (method === "POST" && pathname === "/api/faucet/drip") {
+        if (!isAllowedSessionOrigin(request)) {
+          return jsonResponse(403, { ok: false, error: "Origin is missing or not allowed." });
+        }
         const body = await readJsonBody(request);
         const address = normalizeHex(body.address);
         if (!isHex(address, 64)) {
           return jsonResponse(400, { ok: false, error: "Address must be 64 hex characters." });
+        }
+        const addressRetryAfter = faucetAddressRetryAfter(address);
+        if (addressRetryAfter > 0) {
+          return jsonResponse(
+            429,
+            {
+              ok: false,
+              error: "This address already received a drip. One drip is allowed every 24 hours.",
+            },
+            { "Retry-After": String(addressRetryAfter) },
+          );
         }
         let upstream;
         let text;
@@ -1286,6 +1350,9 @@ export function createThyreosRelayHandler({
           parsed = text ? JSON.parse(text) : {};
         } catch {
           return jsonResponse(502, { ok: false, error: "Faucet returned a non-JSON response." });
+        }
+        if (upstream.status >= 200 && upstream.status < 300 && parsed?.ok !== false) {
+          rememberFaucetAddress(address);
         }
         return jsonResponse(upstream.status, parsed);
       }

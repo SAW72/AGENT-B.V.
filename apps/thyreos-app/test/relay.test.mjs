@@ -125,7 +125,7 @@ describe("shared Thyreos relay", () => {
     const drip = await handle(
       request("/api/faucet/drip", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", Origin: "https://relay.test" },
         body: JSON.stringify({ address: "not-hex" }),
       }),
       {},
@@ -154,7 +154,7 @@ describe("shared Thyreos relay", () => {
     const hostBody = await handle(
       request("/api/faucet/drip", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", Origin: "https://relay.test" },
         body: JSON.stringify({
           address: ADDRESS,
           host: "evil.example",
@@ -226,7 +226,7 @@ describe("shared Thyreos relay", () => {
     const drip = await handle(
       request("/api/faucet/drip", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", Origin: "https://relay.test" },
         body: JSON.stringify({ address: ADDRESS }),
       }),
       {},
