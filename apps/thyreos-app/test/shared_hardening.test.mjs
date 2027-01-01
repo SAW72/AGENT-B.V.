@@ -481,10 +481,10 @@ describe("shared layer 1.4.1 hardening", () => {
     }
 
     const fifth = await acquire("ip-a-5", "203.0.113.10");
-    assert.equal(fifth.status === 429 || fifth.status === 503, true);
+    assert.equal(fifth.status, 429);
     const fifthBody = await fifth.json();
     assert.equal(fifthBody.ok, false);
-    assert.match(String(fifthBody.error || fifthBody.code || ""), /ip|session/i);
+    assert.equal(fifthBody.code, "too_many_sessions_for_ip");
 
     const other = await acquire("ip-b-1", "203.0.113.20");
     assert.equal(other.status, 200);
