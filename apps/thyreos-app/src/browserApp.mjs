@@ -1068,13 +1068,19 @@ async function onRewardsSignIn() {
   }
 }
 
+function clearWalletPassword() {
+  if (els.walletPassword) els.walletPassword.value = "";
+}
+
 async function onSaveWallet() {
   if (!state.wallet) {
     setError("Create a wallet first.");
+    clearWalletPassword();
     return;
   }
   if (isWalletOpInFlight()) {
     setStatus("Wait for the current wallet, faucet, or anchor operation to finish.");
+    clearWalletPassword();
     return;
   }
   try {
@@ -1102,6 +1108,7 @@ async function onSaveWallet() {
   } catch (err) {
     setError(friendlyError(err));
   } finally {
+    clearWalletPassword();
     updateWalletControls();
   }
 }
@@ -1140,12 +1147,17 @@ async function onImportWallet() {
   clearLookupUi();
   if (walletReplaceBlocked() || isWalletOpInFlight()) {
     setStatus("Wait for the current wallet, faucet, or anchor operation to finish.");
+    clearWalletPassword();
     return;
   }
-  if (!confirmReplaceFundedWallet()) return;
+  if (!confirmReplaceFundedWallet()) {
+    clearWalletPassword();
+    return;
+  }
   const file = els.importWalletFile?.files && els.importWalletFile.files[0];
   if (!file) {
     setError("Choose an encrypted wallet backup file first.");
+    clearWalletPassword();
     return;
   }
   state.unlockBusy = true;
@@ -1169,6 +1181,7 @@ async function onImportWallet() {
   } catch (err) {
     setError(friendlyError(err));
   } finally {
+    clearWalletPassword();
     state.unlockBusy = false;
     updateWalletControls();
   }
@@ -1179,9 +1192,13 @@ async function onUnlockWallet() {
   clearLookupUi();
   if (walletReplaceBlocked() || isWalletOpInFlight()) {
     setStatus("Wait for the current wallet, faucet, or anchor operation to finish.");
+    clearWalletPassword();
     return;
   }
-  if (!confirmReplaceFundedWallet()) return;
+  if (!confirmReplaceFundedWallet()) {
+    clearWalletPassword();
+    return;
+  }
   state.unlockBusy = true;
   updateWalletControls();
   try {
@@ -1196,6 +1213,7 @@ async function onUnlockWallet() {
   } catch (err) {
     setError(unlockFailureMessage(err));
   } finally {
+    clearWalletPassword();
     state.unlockBusy = false;
     updateWalletControls();
   }
