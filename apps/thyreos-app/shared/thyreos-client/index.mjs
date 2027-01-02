@@ -28,6 +28,7 @@ export {
   DEFAULT_RELAY_SESSION_RATE_LIMIT,
   DEFAULT_SESSION_IDLE_TIMEOUT_MS,
   DEFAULT_MAX_CONCURRENT_SESSIONS,
+  DEFAULT_MAX_CONCURRENT_SESSIONS_PER_IP,
   MAX_UPSTREAM_RESPONSE_BYTES,
   MAX_WS_MESSAGE_BYTES,
   MAX_WS_QUEUED_MESSAGES,
@@ -63,6 +64,7 @@ export {
   NetworkError,
   TxMismatchError,
   createThyreosClient,
+  DEFAULT_CHAIN_REQUEST_TIMEOUT_MS,
 } from "./client.mjs";
 
 export {
@@ -77,6 +79,9 @@ export {
   isAllowedSessionOrigin,
   resolveRateLimitConfig,
   resolveMaxConcurrentSessions,
+  resolveMaxConcurrentSessionsPerIp,
+  clientIp,
+  hashClientKey,
   createSessionConcurrencyGate,
   ThyreosSessionGate,
   acquireGlobalSessionSlot,
@@ -85,6 +90,7 @@ export {
 
 export {
   createAnchorGuard,
+  recoveryApprovalCovers,
   checkAnchorOnChain,
   checkAnchorPresence,
   AnchorGuardStopped,
@@ -92,3 +98,14 @@ export {
   DROP_TEXT,
   dropSentText,
 } from "./anchorGuard.mjs";
+
+export {
+  TX_RECOVERY_WAIT_MS,
+  CONFIRMATION_DEPTH,
+  classifyTx,
+  checkTxRecovery,
+  hasWaitedEnough,
+  isStrictNonce,
+  parseU64Nonce,
+  nonceForWire,
+} from "./txRecovery.mjs";

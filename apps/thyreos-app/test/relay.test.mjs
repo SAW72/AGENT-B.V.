@@ -69,6 +69,27 @@ function request(path, init = {}) {
   return new Request(`https://relay.test${path}`, init);
 }
 
+function edgeRequest(path, init = {}) {
+  const req = new Request(`https://relay.example${path}`, init);
+  Object.defineProperty(req, "cf", { value: { colo: "TEST" } });
+  return req;
+}
+
+const TEST_IP_HASH_SALT = "test-salt-not-a-secret";
+
+async function expectedIpHash(ip, salt = TEST_IP_HASH_SALT) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(salt),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(String(ip)));
+  const hex = [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `h:${hex}`;
+}
+
 function assertSecurityHeaders(response, { isApi }) {
   assert.equal(response.headers.get("Content-Security-Policy"), SECURITY_HEADERS["Content-Security-Policy"]);
   assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
@@ -125,7 +146,7 @@ describe("shared Thyreos relay", () => {
     const drip = await handle(
       request("/api/faucet/drip", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", Origin: "https://relay.test" },
         body: JSON.stringify({ address: "not-hex" }),
       }),
       {},
@@ -154,7 +175,7 @@ describe("shared Thyreos relay", () => {
     const hostBody = await handle(
       request("/api/faucet/drip", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", Origin: "https://relay.test" },
         body: JSON.stringify({
           address: ADDRESS,
           host: "evil.example",
@@ -207,7 +228,17 @@ describe("shared Thyreos relay", () => {
         tcpCalls.push({ address, options });
         return createMockSocket((line) => {
           if (line === "CHAIN") return `CHAIN ${PINNED_CHAIN_ID}`;
-          if (line === "CHALLENGE") return `CHALLENGE ${"cd".repeat(32)}`;
+          if (line.startsWith("BLOCKAT ")) {
+            const blockLine = "BLOCK 1";
+            let total = 0;
+            let header = "";
+            for (let i = 0; i < 4; i += 1) {
+              header = `FRAME 2 ${total}`;
+              total = header.length + 1 + blockLine.length + 1;
+            }
+            header = `FRAME 2 ${total}`;
+            return `${header}\n${blockLine}`;
+          }
           return "ERR unknown";
         });
       },
@@ -216,7 +247,7 @@ describe("shared Thyreos relay", () => {
     const drip = await handle(
       request("/api/faucet/drip", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", Origin: "https://relay.test" },
         body: JSON.stringify({ address: ADDRESS }),
       }),
       {},
@@ -229,11 +260,11 @@ describe("shared Thyreos relay", () => {
     assert.equal(height.status, 200);
     assert.equal(fetchCalls[1].url, `${TESTNET_HTTP_BASE}/v1/height`);
 
-    const challenge = await handle(request("/api/thyreos/challenge"), {});
-    assert.equal(challenge.status, 200);
-    const challengeBody = await challenge.json();
-    assert.equal(challengeBody.challenge, "cd".repeat(32));
-    assert.equal(challengeBody.chainId, PINNED_CHAIN_ID);
+    const block = await handle(request("/api/thyreos/block/1"), {});
+    assert.equal(block.status, 200);
+    const blockBody = await block.json();
+    assert.equal(blockBody.ok, true);
+    assert.equal(blockBody.block, "BLOCK 1");
     assert.equal(tcpCalls.length, 1);
     assert.deepEqual(tcpCalls[0].address, PINNED_TCP);
     assert.equal(tcpCalls[0].options.secureTransport, "off");
@@ -249,7 +280,7 @@ describe("shared Thyreos relay", () => {
           return "ERR unexpected";
         }),
     });
-    const response = await handle(request("/api/thyreos/challenge"), {});
+    const response = await handle(request("/api/thyreos/block/1"), {});
     assert.equal(response.status, 502);
     const body = await response.json();
     assert.match(body.error, /chain id does not match/);
@@ -260,7 +291,8 @@ describe("shared Thyreos relay", () => {
     const bound = createThyreosRelayHandler({
       fetchImpl: async () => jsonResponse({ height: 1 }),
     });
-    const denied = await bound(request("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.9" } }), {
+    const denied = await bound(edgeRequest("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.9" } }), {
+      IP_HASH_SALT: TEST_IP_HASH_SALT,
       RELAY_RATE_LIMITER: {
         async limit({ key }) {
           keys.push(key);
@@ -270,7 +302,7 @@ describe("shared Thyreos relay", () => {
     });
     assert.equal(denied.status, 429);
     assert.equal(denied.headers.get("Retry-After"), "60");
-    assert.deepEqual(keys, ["203.0.113.9:health"]);
+    assert.deepEqual(keys, [`${await expectedIpHash("203.0.113.9")}:health`]);
     const deniedBody = await denied.json();
     assert.equal(deniedBody.ok, false);
 
@@ -278,16 +310,17 @@ describe("shared Thyreos relay", () => {
       fallbackRateLimit: { limit: 2, periodMs: 60_000 },
     });
     const headers = { "CF-Connecting-IP": "198.51.100.7" };
-    const first = await fallback(request("/api/health", { headers }), {});
-    const second = await fallback(request("/api/health", { headers }), {});
-    const third = await fallback(request("/api/health", { headers }), {});
+    const fallbackEnv = { IP_HASH_SALT: TEST_IP_HASH_SALT };
+    const first = await fallback(edgeRequest("/api/health", { headers }), fallbackEnv);
+    const second = await fallback(edgeRequest("/api/health", { headers }), fallbackEnv);
+    const third = await fallback(edgeRequest("/api/health", { headers }), fallbackEnv);
     assert.equal(first.status, 200);
     assert.equal(second.status, 200);
     assert.equal(third.status, 429);
     assert.ok(third.headers.get("Retry-After"));
   });
 
-  it("runs mocked TCP AUTH and SUBMIT for success and rejection", async () => {
+  it("refuses the legacy POST /api/thyreos/anchor route without opening TCP", async () => {
     const publicKey = "11".repeat(2592);
     const handshakeSignature = "22".repeat(4627);
     const anchorSignature = "33".repeat(4627);
@@ -300,25 +333,14 @@ describe("shared Thyreos relay", () => {
       nonce: 0,
     };
 
-    const sockets = [];
-    const success = createThyreosRelayHandler({
-      connectTcp: async (address, options) => {
-        assert.deepEqual(address, PINNED_TCP);
-        assert.equal(options.secureTransport, "off");
-        const socket = createMockSocket((line) => {
-          if (line === "CHAIN") return `CHAIN ${PINNED_CHAIN_ID}`;
-          if (line.startsWith("AUTH ")) return "ADMIT sess1 tok1";
-          if (line.startsWith("SUBMIT ")) {
-            assert.match(line, / sess1 tok1$/);
-            return `OK ${TX}`;
-          }
-          return "ERR unknown";
-        });
-        sockets.push(socket);
-        return socket;
+    let tcpCalls = 0;
+    const handle = createThyreosRelayHandler({
+      connectTcp: async () => {
+        tcpCalls += 1;
+        throw new Error("tcp should not run for the disabled anchor route");
       },
     });
-    const ok = await success(
+    const refused = await handle(
       request("/api/thyreos/anchor", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -326,48 +348,29 @@ describe("shared Thyreos relay", () => {
       }),
       {},
     );
-    assert.equal(ok.status, 200);
-    const okBody = await ok.json();
-    assert.equal(okBody.ok, true);
-    assert.equal(okBody.tx, TX);
-    assert.equal(sockets[0].closed, true);
-
-    const rejected = createThyreosRelayHandler({
-      connectTcp: async () =>
-        createMockSocket((line) => {
-          if (line === "CHAIN") return `CHAIN ${PINNED_CHAIN_ID}`;
-          if (line.startsWith("AUTH ")) return "REJECT auth";
-          return "ERR unexpected";
-        }),
-    });
-    const fail = await rejected(
-      request("/api/thyreos/anchor", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
-      }),
-      {},
-    );
-    assert.equal(fail.status, 400);
-    const failBody = await fail.json();
-    assert.equal(failBody.ok, false);
-    assert.equal(failBody.code, "REJECT auth");
-    assert.match(failBody.error, /handshake signature/);
+    assert.equal(refused.status, 400);
+    const refusedBody = await refused.json();
+    assert.equal(refusedBody.ok, false);
+    assert.equal(refusedBody.code, "session_required");
+    assert.match(refusedBody.error, /\/api\/thyreos\/session/);
+    assert.equal(tcpCalls, 0);
   });
 
   it("uses the configured fallback limit from env and defaults to 1200 per 60 seconds", async () => {
     const configured = createThyreosRelayHandler({});
     const headers = { "CF-Connecting-IP": "203.0.113.44" };
-    const env = { RELAY_RATE_LIMIT: "2", RELAY_RATE_PERIOD_MS: "60000" };
-    const first = await configured(request("/api/health", { headers }), env);
-    const second = await configured(request("/api/health", { headers }), env);
-    const third = await configured(request("/api/health", { headers }), env);
+    const env = { IP_HASH_SALT: TEST_IP_HASH_SALT, RELAY_RATE_LIMIT: "2", RELAY_RATE_PERIOD_MS: "60000" };
+    const first = await configured(edgeRequest("/api/health", { headers }), env);
+    const second = await configured(edgeRequest("/api/health", { headers }), env);
+    const third = await configured(edgeRequest("/api/health", { headers }), env);
     assert.equal(first.status, 200);
     assert.equal(second.status, 200);
     assert.equal(third.status, 429);
 
     const defaults = createThyreosRelayHandler({});
-    const ok = await defaults(request("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.45" } }), {});
+    const ok = await defaults(edgeRequest("/api/health", { headers: { "CF-Connecting-IP": "203.0.113.45" } }), {
+      IP_HASH_SALT: TEST_IP_HASH_SALT,
+    });
     assert.equal(ok.status, 200);
     const { resolveRateLimitConfig } = await import("../shared/thyreos-client/relay.mjs");
     assert.deepEqual(resolveRateLimitConfig({}, undefined), { limit: 1200, periodMs: 60000 });

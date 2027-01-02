@@ -21,10 +21,16 @@ import { WalletError } from "../shared/thyreos-client/wallet.mjs";
 
 const OTHER_CHAIN = "11".repeat(32);
 
-function jsonResponse(body, status = 200) {
+function jsonResponse(body, status = 200, headers = {}) {
   return {
     ok: status >= 200 && status < 300,
     status,
+    headers: {
+      get(name) {
+        const key = Object.keys(headers).find((entry) => entry.toLowerCase() === String(name).toLowerCase());
+        return key ? headers[key] : null;
+      },
+    },
     async text() {
       return JSON.stringify(body);
     },
@@ -237,6 +243,65 @@ describe("shared Thyreos client", () => {
       () => client.requestFaucetDrip("ab".repeat(32)),
       (err) =>
         err instanceof SubmitRejectedError &&
+        err.message === "This address already received a drip. One drip is allowed every 24 hours.",
+    );
+  });
+
+  it("honors a numeric Retry-After header on faucet HTTP 429", async () => {
+    const client = createThyreosClient({
+      faucetUrl: "https://faucet.test/api/drip",
+      fetchImpl: async () => jsonResponse({ ok: false, error: "busy" }, 429, { "Retry-After": "45" }),
+    });
+    await assert.rejects(
+      () => client.requestFaucetDrip("ab".repeat(32)),
+      (err) =>
+        err instanceof SubmitRejectedError &&
+        err.retryAfterSec === 45 &&
+        err.details.retryAfterSec === 45 &&
+        err.message === "The faucet asked this client to wait 45 seconds before retrying.",
+    );
+  });
+
+  it("clamps a huge faucet Retry-After header to 86400 seconds", async () => {
+    const client = createThyreosClient({
+      faucetUrl: "https://faucet.test/api/drip",
+      fetchImpl: async () => jsonResponse({ ok: false, error: "busy" }, 429, { "Retry-After": "9999999" }),
+    });
+    await assert.rejects(
+      () => client.requestFaucetDrip("ab".repeat(32)),
+      (err) =>
+        err instanceof SubmitRejectedError &&
+        err.retryAfterSec === 86400 &&
+        err.message === "The faucet asked this client to wait 86400 seconds before retrying.",
+    );
+  });
+
+  it("falls back cleanly when faucet Retry-After is invalid or negative", async () => {
+    for (const header of ["soon", "-1", "0", ""]) {
+      const client = createThyreosClient({
+        faucetUrl: "https://faucet.test/api/drip",
+        fetchImpl: async () => jsonResponse({ ok: false, error: "busy" }, 429, { "Retry-After": header }),
+      });
+      await assert.rejects(
+        () => client.requestFaucetDrip("ab".repeat(32)),
+        (err) =>
+          err instanceof SubmitRejectedError &&
+          err.retryAfterSec == null &&
+          err.message === "busy",
+      );
+    }
+  });
+
+  it("keeps the 24-hour faucet message when body error is rate and Retry-After is absent", async () => {
+    const client = createThyreosClient({
+      faucetUrl: "https://faucet.test/api/drip",
+      fetchImpl: async () => jsonResponse({ ok: false, error: "rate" }, 429),
+    });
+    await assert.rejects(
+      () => client.requestFaucetDrip("ab".repeat(32)),
+      (err) =>
+        err instanceof SubmitRejectedError &&
+        err.retryAfterSec == null &&
         err.message === "This address already received a drip. One drip is allowed every 24 hours.",
     );
   });

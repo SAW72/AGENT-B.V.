@@ -40,6 +40,7 @@ This app is a Cloudflare Worker with Static Assets:
 - Binding: `SESSION_GATE` Durable Object for the global concurrent session cap
 - Vars: `RELAY_RATE_LIMIT=1200`, `RELAY_RATE_PERIOD_MS=60000`, `RELAY_FAUCET_RATE_LIMIT=30`, `RELAY_SESSION_RATE_LIMIT=60`, `SESSION_IDLE_TIMEOUT_MS=30000`, `MAX_CONCURRENT_SESSIONS=64`, `REWARDS_ENABLED=false`, `REWARDS_API_BASE=`, `REWARDS_ALLOW_LOCALHOST_HTTP=false`
 - Secret: `REWARDS_APP_SECRET` is a Worker secret only. It is never placed in `wrangler.jsonc`, the browser bundle, or logs.
+- Secret: `IP_HASH_SALT` is a Worker secret only. Set it with `wrangler secret put IP_HASH_SALT`. It is never placed in `wrangler.jsonc`, the browser bundle, or logs. The relay hashes client IPs with HMAC-SHA-256 keyed by this salt before session leases, Durable Object storage, and rate-limit keys. The special `local` key stays literal. If the secret is missing on a non-local request, session and faucet routes return 503. Local and `.test` hosts use a fixed fake development salt when the secret is absent.
 - TCP: `cloudflare:sockets` to the TCP host and port in shared/thyreos-client/network.mjs
 - Planned custom domain: `agentbv.thyreos.dev`
 

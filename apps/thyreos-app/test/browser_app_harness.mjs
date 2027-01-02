@@ -78,6 +78,12 @@ function createMemoryStorage() {
     clear() {
       map.clear();
     },
+    key(index) {
+      return [...map.keys()][index] ?? null;
+    },
+    get length() {
+      return map.size;
+    },
   };
 }
 
@@ -119,8 +125,10 @@ class FakeElement {
     this.textContent = "";
     this.className = "";
     this.href = "";
+    this.download = "";
     this.id = "";
     this.type = "";
+    this.files = null;
     this.classList = new FakeClassList(this);
   }
   get innerHTML() {
@@ -210,6 +218,39 @@ function createDocument() {
     if (textMatch) node.textContent = textMatch[1].trim();
     elements.set(id, node);
   }
+  const anchorDialog = elements.get("anchor-question");
+  if (anchorDialog) {
+    anchorDialog.tagName = "DIALOG";
+    anchorDialog.open = false;
+    anchorDialog.showModal = () => {
+      anchorDialog.open = true;
+      if (document.manualAnchorDialog) return;
+      queueMicrotask(async () => {
+        if (!anchorDialog.open) return;
+        const text = elements.get("anchor-question-text").textContent;
+        let answer = false;
+        try {
+          answer = typeof document.answerAnchorDialog === "function"
+            ? await document.answerAnchorDialog(text) === true
+            : (document.testTab ? document.testTab.confirm : globalThis.confirm)(text) === true;
+        } catch {
+          answer = false;
+        }
+        if (!anchorDialog.open) return;
+        await elements.get(answer ? "anchor-question-yes" : "anchor-question-cancel").click();
+      });
+    };
+    anchorDialog.close = () => {
+      if (!anchorDialog.open) return;
+      anchorDialog.open = false;
+      queueMicrotask(() => {
+        for (const handler of [...(anchorDialog.listeners.close || [])]) {
+          handler({ type: "close", target: anchorDialog });
+        }
+      });
+    };
+  }
+
   const progress = elements.get("progress");
   for (const step of [1, 2, 3, 4]) {
     const item = new FakeElement("li", document);
@@ -402,7 +443,15 @@ function createChainMock({ rewardsEnabled = false } = {}) {
     const tx = href.match(/^\/api\/thyreos\/tx\/([0-9a-fA-F]+)$/);
     if (tx) {
       const record = txs.get(tx[1].toLowerCase());
-      if (!record) return jsonResponse({ error: "not found" }, 404);
+      if (!record) {
+        return jsonResponse({
+          confirmations: 0,
+          height: 7,
+          included: false,
+          label: "probabilistic pending",
+          tx: tx[1].toLowerCase(),
+        });
+      }
       return jsonResponse(record);
     }
     const finality = href.match(/^\/api\/thyreos\/finality\/([0-9a-fA-F]+)$/);
@@ -437,7 +486,10 @@ async function loadBrowserApp({ rewardsEnabled = false, sessionStorage, chain = 
     WebSocket: globalThis.WebSocket,
     location: globalThis.location,
     confirm: globalThis.confirm,
+    addEventListener: globalThis.addEventListener,
+    removeEventListener: globalThis.removeEventListener,
   };
+  const windowListeners = {};
   globalThis.document = document;
   globalThis.sessionStorage = sessionStorage;
   globalThis.localStorage = localStorage;
@@ -445,6 +497,13 @@ async function loadBrowserApp({ rewardsEnabled = false, sessionStorage, chain = 
   globalThis.WebSocket = activeChain.MockWebSocket;
   globalThis.location = { host: "127.0.0.1:4179", protocol: "http:", href: "http://127.0.0.1:4179/" };
   globalThis.confirm = () => true;
+  globalThis.addEventListener = (type, handler) => {
+    if (!windowListeners[type]) windowListeners[type] = [];
+    windowListeners[type].push(handler);
+  };
+  globalThis.removeEventListener = (type, handler) => {
+    windowListeners[type] = (windowListeners[type] || []).filter((fn) => fn !== handler);
+  };
 
   const dir = mkdtempSync(path.join(tmpdir(), "abv-history-"));
   const outfile = path.join(dir, "app.bundle.js");
@@ -460,7 +519,10 @@ async function loadBrowserApp({ rewardsEnabled = false, sessionStorage, chain = 
       WebSocket: activeChain.MockWebSocket,
       location: globalThis.location,
       confirm: () => true,
+      addEventListener: (...args) => globalThis.addEventListener(...args),
+      removeEventListener: (...args) => globalThis.removeEventListener(...args),
     };
+    document.testTab = tab;
     tabGlobal = "__abvTestTab" + (++isolatedTabCount) + "_" + Math.random().toString(36).slice(2);
     globalThis[tabGlobal] = new Proxy({}, {
       get(_, key) {
@@ -501,6 +563,20 @@ async function loadBrowserApp({ rewardsEnabled = false, sessionStorage, chain = 
     sessionStorage,
     localStorage,
     tab,
+    async fireBeforeUnload() {
+      const event = {
+        type: "beforeunload",
+        defaultPrevented: false,
+        returnValue: undefined,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+      };
+      for (const handler of windowListeners.beforeunload || []) {
+        await handler(event);
+      }
+      return event;
+    },
     async cleanup() {
       // Receipt refresh waits 2s before the first finality poll. Keep the mock
       // fetch in place until that poll can finish, or the loop retries for 120s.
@@ -523,6 +599,8 @@ async function loadBrowserApp({ rewardsEnabled = false, sessionStorage, chain = 
       globalThis.WebSocket = previous.WebSocket;
       globalThis.location = previous.location;
       globalThis.confirm = previous.confirm;
+      globalThis.addEventListener = previous.addEventListener;
+      globalThis.removeEventListener = previous.removeEventListener;
     },
   };
 }

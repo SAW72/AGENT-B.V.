@@ -1,4 +1,5 @@
 import { THYREOS_NETWORK } from "./network.mjs";
+import { checkTxRecovery, checkNonceForRecovery, isStrictNonce, parseU64Nonce } from "./txRecovery.mjs";
 /**
  * Cross-tab protection for sending the same anchor once.
  * Reusable by Thyreos browser apps.
@@ -56,7 +57,12 @@ export async function checkAnchorOnChain(client, { wallet, tx, commitment }) {
     const payload = norm(found.payload);
     const sender = payload.length === 240 ? payload.slice(64, 128) : norm(found.sender);
     const foundCommitment = payload.length === 240 ? payload.slice(128, 192) : norm(found.commitment);
-    if (sender !== norm(wallet) || foundCommitment !== norm(commitment)) {
+    const matches = sender === norm(wallet) && foundCommitment === norm(commitment);
+    // Live unknown hashes are HTTP 200 with included false and no sender.
+    // That reply means not found now. A matching pending record can still
+    // carry included false with its sender and commitment.
+    if (found.included === false && !matches) return { state: "not_found", tx: hash, transaction: found };
+    if (!matches) {
       return { state: "unknown", tx: hash };
     }
     if (found.included === true) return { state: "included", tx: hash, transaction: found };
@@ -81,9 +87,10 @@ export async function checkAnchorPresence(client, { wallet, record }) {
   try {
     const nonce = await client.getNonce(wallet);
     const raw = nonce?.raw || nonce || {};
-    if (Number.isInteger(Number(raw.pending)) && raw.pending !== undefined && raw.pending !== null &&
-        Number.isInteger(Number(raw.confirmed))) {
-      pending = Number(raw.pending) > Number(raw.confirmed);
+    const pendingNonce = parseU64Nonce(raw.pending);
+    const confirmedNonce = parseU64Nonce(raw.confirmed);
+    if (pendingNonce != null && confirmedNonce != null) {
+      pending = pendingNonce > confirmedNonce;
     }
   } catch {
     pending = null;
@@ -136,6 +143,21 @@ async function acquire(name, locks) {
   return { crossTab: false, release };
 }
 
+export function recoveryApprovalCovers(approved, current) {
+  if (!current || current.state === "read_failed") return false;
+  if (!approved) return false;
+  if (norm(approved.tx) !== norm(current.tx)) return false;
+  const before = approved.state;
+  const after = current.state;
+  if (before === after) {
+    if (after === "unknown" && approved.warned === false && (current.waitedEnough || current.savedNonce === null)) return false;
+    return true;
+  }
+  // A warning that both could land also covers a transaction that can no longer land.
+  if (before === "unknown" && after === "never_lands") return true;
+  return false;
+}
+
 export function createAnchorGuard({
   namespace = "thyreos",
   storage,
@@ -143,6 +165,10 @@ export function createAnchorGuard({
   client,
   confirm = (message) => globalThis.confirm(message),
   nouns = {},
+  strictPersistence = false,
+  asyncConfirmation = false,
+  saveFailedText = "",
+  txRecovery = false,
 } = {}) {
   const getStorage = () => (storage !== undefined ? storage : globalThis.localStorage);
   const getLocks = () => (locks !== undefined ? locks : globalThis.navigator?.locks);
@@ -162,6 +188,76 @@ export function createAnchorGuard({
     if (entry) list.push({ key: entryKey, ...entry });
     if (list.length) getStorage().setItem(pendingKey, JSON.stringify(list));
     else getStorage().removeItem(pendingKey);
+  }
+
+  function findConsumerTx(wallet, savedNonce, originalTx) {
+    if (!isStrictNonce(savedNonce)) return "";
+    const owner = norm(wallet);
+    const original = norm(originalTx);
+    const consider = (record) => {
+      if (!record || typeof record !== "object") return "";
+      const hash = norm(record.tx || record.anchorTx);
+      if (!hex64.test(hash) || hash === original) return "";
+      const recordWallet = norm(record.wallet || record.sender || "");
+      if (recordWallet && recordWallet !== owner) return "";
+      const nonce = record.nonce ?? record.anchorNonce;
+      const saved = parseU64Nonce(savedNonce);
+      const found = parseU64Nonce(nonce);
+      if (saved == null || found == null || found !== saved) return "";
+      return hash;
+    };
+    try {
+      for (const entry of readPending()) {
+        const found = consider(entry);
+        if (found) return found;
+      }
+    } catch {
+      // Other saved records may still name the consuming transaction.
+    }
+    const storage = getStorage();
+    if (storage && typeof storage.key === "function" && Number.isInteger(storage.length)) {
+      for (let i = 0; i < storage.length; i += 1) {
+        const key = storage.key(i);
+        if (!key || !String(key).startsWith(namespace + "-anchor-send:")) continue;
+        try {
+          const found = consider(JSON.parse(storage.getItem(key) || "null"));
+          if (found) return found;
+        } catch {
+          // A damaged record cannot name the consuming transaction.
+        }
+      }
+    }
+    try {
+      const marker = JSON.parse(storage?.getItem(namespace + "-anchor-marker") || "null");
+      const entries = !marker ? [] : Array.isArray(marker)
+        ? marker
+        : [marker, ...(Array.isArray(marker.otherMarkers) ? marker.otherMarkers : [])];
+      for (const entry of entries) {
+        const found = consider(entry);
+        if (found) return found;
+      }
+    } catch {
+      // A damaged marker cannot name the consuming transaction.
+    }
+    try {
+      const store = JSON.parse(storage?.getItem(namespace + "-rewards-reservations") || "{}");
+      if (store && typeof store === "object" && !Array.isArray(store)) {
+        for (const [id, record] of Object.entries(store)) {
+          let sender = "";
+          try { sender = JSON.parse(id)?.sender || ""; } catch { sender = ""; }
+          const found = consider({
+            ...record,
+            wallet: record?.wallet || record?.sender || sender,
+            tx: record?.anchorTx,
+            nonce: record?.anchorNonce,
+          });
+          if (found) return found;
+        }
+      }
+    } catch {
+      // A damaged reservation store cannot name the consuming transaction.
+    }
+    return "";
   }
 
   function read(wallet, stamp) {
@@ -195,6 +291,7 @@ export function createAnchorGuard({
     legacy = null,
     legacyPrompt = "",
     label = "",
+    approvedRecovery = null,
   }) {
     const owner = norm(wallet);
     const key = keyFor(owner, stamp);
@@ -221,7 +318,42 @@ export function createAnchorGuard({
       const approvalCovers =
         approved && (approvedSnapshot === undefined || approvedSnapshot === previousRaw);
 
-      const presence = await checkAnchorPresence(client, { wallet: owner, record: previous });
+      let recovery = null;
+      let presence;
+      if (txRecovery && previous?.tx) {
+        recovery = await checkTxRecovery(client, {
+          wallet: owner,
+          tx: previous.tx,
+          commitment: previous.commitment,
+          savedNonce: previous.nonce,
+          sentAt: previous.sentAt ?? previous.updatedAt,
+          consumerTx: findConsumerTx(owner, previous.nonce, previous.tx),
+        });
+        if (recovery.state === "read_failed") {
+          end();
+          return { proceed: false, reason: "read_failed", previous, presence: { state: "unknown", tx: previous.tx }, release: end };
+        }
+        if (recovery.state === "settling") {
+          end();
+          return {
+            proceed: false,
+            reason: "settling",
+            previous,
+            presence: { state: "settling", tx: previous.tx, recovery: "settling", waitedEnough: recovery.waitedEnough, savedNonce: recovery.savedNonce },
+            release: end,
+          };
+        }
+        presence = {
+          state: recovery.state === "confirmed" ? "included" : recovery.state === "never_lands" ? "never_lands" : "pending",
+          tx: recovery.tx,
+          transaction: recovery.transaction,
+          recovery: recovery.state,
+          waitedEnough: recovery.waitedEnough,
+          savedNonce: recovery.savedNonce,
+        };
+      } else {
+        presence = await checkAnchorPresence(client, { wallet: owner, record: previous });
+      }
 
       let prompt = "";
       if (!saved.ok) {
@@ -229,6 +361,8 @@ export function createAnchorGuard({
       } else if (previous) {
         if (presence.state === "included") {
           prompt = "This {item} was already {anchored} as transaction {tx}. {Anchor} it again? This sends a new transaction. Cancel sends nothing.";
+        } else if (presence.state === "never_lands") {
+          prompt = "Transaction {tx} can never land on the " + THYREOS_NETWORK.name + ", because another transaction from this wallet used its transaction number. This {item} was not {anchored} by that transaction. {Anchor} it again? This sends a new transaction. Cancel sends nothing.";
         } else if (presence.state === "pending") {
           prompt = "Transaction {tx} for this {item} is still pending. {Anchor} it again? This sends a new transaction. Cancel sends nothing.";
         } else {
@@ -236,13 +370,26 @@ export function createAnchorGuard({
         }
       }
 
-      if (saved.ok && !saved.record && legacy && legacyPrompt) prompt = legacyPrompt;
-      const wantsPrompt = Boolean(prompt) && !approvalCovers;
+      if (recovery && recovery.state === "unknown" && (recovery.waitedEnough || recovery.savedNonce === null)) {
+        prompt = "We couldn't confirm whether transaction {tx} for this {item} landed on the " + THYREOS_NETWORK.name + ". It can still land. If you {anchor} it again, both transactions could land. {Anchor} it again? This sends a new transaction. Cancel sends nothing.";
+      }
+      if (saved.ok && !saved.record && legacy && legacyPrompt && (!recovery || recovery.state === "unknown")) prompt = legacyPrompt;
+
+      let covered = approvalCovers;
+      if (recovery && txRecovery && approvedRecovery) {
+        covered = approvalCovers && recoveryApprovalCovers(approvedRecovery, recovery);
+      }
+      const wantsPrompt = Boolean(prompt) && !covered;
       if (wantsPrompt) {
         const text = fill(prompt, nouns, { tx: presence.tx || previous?.tx || "" });
-        if (confirm(text) !== true) {
+        const answer = asyncConfirmation ? await confirm(text) : confirm(text);
+        if (answer !== true) {
           end();
           return { proceed: false, previous, presence, release: end };
+        }
+        if (asyncConfirmation && read(owner, stamp).raw !== previousRaw) {
+          end();
+          return { proceed: false, reason: "changed", previous, presence, release: end };
         }
       }
 
@@ -252,9 +399,21 @@ export function createAnchorGuard({
           "This browser can't coordinate with other tabs, so it can't be sure another tab isn't sending this {item}. Check your other tabs. {Anchor} it anyway? This sends a new transaction. Cancel sends nothing.",
           nouns,
         );
-        if (confirm(text) !== true) {
+        const answer = asyncConfirmation ? await confirm(text) : confirm(text);
+        if (answer !== true) {
           end();
           return { proceed: false, previous, presence, release: end };
+        }
+        if (asyncConfirmation && read(owner, stamp).raw !== previousRaw) {
+          end();
+          return { proceed: false, reason: "changed", previous, presence, release: end };
+        }
+      }
+
+      if (txRecovery && previous && !previous.tx) {
+        if (await checkNonceForRecovery(client, owner) === "read_failed") {
+          end();
+          return { proceed: false, reason: "read_failed", previous, presence, release: end };
         }
       }
 
@@ -288,6 +447,11 @@ export function createAnchorGuard({
       try {
         write();
       } catch {
+        if (strictPersistence) {
+          restore();
+          end();
+          return { proceed: false, reason: "save", previous, presence, release: end };
+        }
         if (!approved) {
           const text = fill(
             "This browser couldn't save that this {item} is being sent. If you continue and the page closes, it may not remember this transaction. {Anchor} it anyway? This sends a new transaction. Cancel sends nothing.",
@@ -312,6 +476,7 @@ export function createAnchorGuard({
             status: "sending",
             tx: norm(tx),
             nonce: nonce ?? null,
+            ...(txRecovery ? { sentAt: Date.now() } : {}),
             commitment: norm(sentCommitment || record.commitment),
             updatedAt: Date.now(),
           };
@@ -319,7 +484,9 @@ export function createAnchorGuard({
             write();
           } catch (err) {
             if (!storageApproved) {
-              throw Object.assign(new Error("This browser couldn't save the transaction before sending it. Nothing was sent."), {
+              throw Object.assign(new Error(strictPersistence && saveFailedText
+                ? saveFailedText
+                : "This browser couldn't save the transaction before sending it. Nothing was sent."), {
                 sendState: "not_sent",
                 storageFailure: true,
               });
@@ -356,7 +523,7 @@ export function createAnchorGuard({
     }
   }
 
-  /** Classify a failed send by checking the chain. A 404 never proves it was not sent. */
+  /** Classify a failed send by checking the chain. A missing hash never proves it was not sent. */
   async function resolveDrop(err, { wallet, tx, commitment }) {
     const hash = norm(tx || err?.tx || "");
     if (hex64.test(hash)) {
@@ -456,5 +623,6 @@ export function createAnchorGuard({
     },
     read,
     keyFor,
+    findConsumerTx,
   };
 }

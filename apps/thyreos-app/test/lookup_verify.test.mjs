@@ -546,4 +546,25 @@ describe("offline lookup and shared client coverage", () => {
       wipeWallet(wallet);
     }
   });
+
+  it("ABV-F1: lookup of a live unknown hash says not found now", () => {
+    const hash = "ab".repeat(32);
+    const missing = verifyStampLookup({
+      requestedHash: hash,
+      tx: {
+        tx: hash,
+        confirmations: 0,
+        height: 7,
+        included: false,
+        label: "probabilistic pending",
+      },
+      preimage: { botId: "lookup-bot", fingerprint: "11".repeat(32) },
+    });
+    assert.equal(missing.match, false);
+    assert.equal(
+      missing.error,
+      "Not found now: that transaction is not found on the testnet right now. An older hash can read this way after it leaves the index.",
+    );
+    assert.doesNotMatch(missing.error, /not included/);
+  });
 });

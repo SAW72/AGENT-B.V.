@@ -9,6 +9,7 @@ import { THYREOS_NETWORK } from "./network.mjs";
 import {
   CONNECT_SRC,
   DEFAULT_MAX_CONCURRENT_SESSIONS,
+  DEFAULT_MAX_CONCURRENT_SESSIONS_PER_IP,
   DEFAULT_RELAY_FAUCET_RATE_LIMIT,
   DEFAULT_RELAY_RATE_LIMIT,
   DEFAULT_RELAY_RATE_PERIOD_MS,
@@ -25,6 +26,7 @@ import {
   TESTNET_TCP_HOST,
   TESTNET_TCP_PORT,
 } from "./version.mjs";
+import { nonceForWire } from "./txRecovery.mjs";
 
 const BODY_LIMIT = 64 * 1024;
 const LINE_LIMIT = 64 * 1024;
@@ -35,6 +37,7 @@ const U128_MAX = 340282366920938463463374607431768211455n;
 
 export {
   DEFAULT_MAX_CONCURRENT_SESSIONS,
+  DEFAULT_MAX_CONCURRENT_SESSIONS_PER_IP,
   MAX_UPSTREAM_RESPONSE_BYTES,
   MAX_WS_MESSAGE_BYTES,
   MAX_WS_QUEUED_MESSAGES,
@@ -115,10 +118,147 @@ function normalizeHex(value) {
     .replace(/^0x/, "");
 }
 
-function clientIp(request) {
+const FAKE_DEV_IP_HASH_SALT = "fake-dev-only-ip-hash-salt";
+export const IP_HASH_SALT_MISSING_ERROR = "IP_HASH_SALT is not configured.";
+
+function requestHostname(request) {
+  try {
+    return new URL(request.url).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function isLocalOrTestHost(hostname) {
+  const host = String(hostname || "").toLowerCase();
+  return (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "[::1]" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".test")
+  );
+}
+
+function isLocalOrTestRequest(request) {
+  const hostname = requestHostname(request);
+  if (!hostname) return true;
+  return isLocalOrTestHost(hostname);
+}
+
+export function clientIp(request) {
+  try {
+    const hostname = new URL(request.url).hostname.toLowerCase();
+    if (isLocalOrTestHost(hostname)) {
+      return "local";
+    }
+  } catch {
+    return "local";
+  }
+  const edge = Boolean(request?.cf && typeof request.cf === "object");
+  if (!edge) return "local";
   const cfIp = request.headers.get("CF-Connecting-IP");
   if (cfIp && cfIp.trim()) return cfIp.trim();
   return "local";
+}
+
+function configuredIpHashSalt(env = {}) {
+  return String(env?.IP_HASH_SALT || "").trim();
+}
+
+function resolveIpHashSalt(env = {}, request) {
+  const configured = configuredIpHashSalt(env);
+  if (configured) return configured;
+  if (request && isLocalOrTestRequest(request)) return FAKE_DEV_IP_HASH_SALT;
+  return "";
+}
+
+function bytesToHex(bytes) {
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function isHashedClientKey(value) {
+  const key = String(value || "");
+  if (!key.startsWith("h:")) return false;
+  const hex = key.slice(2);
+  return hex.length === 64 && /^[0-9a-f]+$/.test(hex);
+}
+
+function ipHashFailure(message, cause) {
+  const err = new Error(message);
+  err.status = 503;
+  if (cause) err.cause = cause;
+  return err;
+}
+
+export async function hashClientKey(clientKey, env = {}, request) {
+  const key = String(clientKey || "local").trim() || "local";
+  if (key === "local") return "local";
+  if (isHashedClientKey(key)) return key;
+  const salt = resolveIpHashSalt(env, request);
+  if (!salt) {
+    throw ipHashFailure(IP_HASH_SALT_MISSING_ERROR);
+  }
+  try {
+    const cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(salt),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const signature = await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(key));
+    return `h:${bytesToHex(new Uint8Array(signature))}`;
+  } catch (cause) {
+    if (cause && cause.status === 503) throw cause;
+    throw ipHashFailure("Client IP hashing failed.", cause);
+  }
+}
+
+async function scrubStoredLease(entry, env) {
+  if (!entry || typeof entry !== "object") return entry;
+  const current = typeof entry.clientKey === "string" ? entry.clientKey.trim() : "";
+  if (!current || current === "local" || isHashedClientKey(current)) return entry;
+  const hashed = await hashClientKey(current, env);
+  return { ...entry, clientKey: hashed };
+}
+
+function missingIpHashSaltOffLocal(request, env, bucket) {
+  if (isLocalOrTestRequest(request)) return false;
+  if (configuredIpHashSalt(env)) return false;
+  return bucket === "session" || bucket === "faucet";
+}
+
+const FAUCET_ADDRESS_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+function pruneExpiredFaucetCooldowns(cooldowns, now = Date.now()) {
+  for (const [address, drippedAt] of cooldowns) {
+    if (now - Number(drippedAt) >= FAUCET_ADDRESS_COOLDOWN_MS) cooldowns.delete(address);
+  }
+}
+
+function faucetCooldownRetryAfter(cooldowns, address, now = Date.now()) {
+  pruneExpiredFaucetCooldowns(cooldowns, now);
+  const drippedAt = cooldowns.get(address);
+  if (!drippedAt) return 0;
+  const remainingMs = FAUCET_ADDRESS_COOLDOWN_MS - (now - Number(drippedAt));
+  return remainingMs > 0 ? Math.max(1, Math.ceil(remainingMs / 1000)) : 0;
+}
+
+function allowRateLimitFallback(request) {
+  try {
+    const hostname = new URL(request.url).hostname.toLowerCase();
+    return (
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "[::1]" ||
+      hostname.endsWith(".localhost") ||
+      hostname.endsWith(".test")
+    );
+  } catch {
+    return false;
+  }
 }
 
 function positiveNumber(value, fallback) {
@@ -159,9 +299,38 @@ export function resolveMaxConcurrentSessions(env = {}) {
   return positiveNumber(env.MAX_CONCURRENT_SESSIONS, DEFAULT_MAX_CONCURRENT_SESSIONS);
 }
 
+export function resolveMaxConcurrentSessionsPerIp(env = {}) {
+  return positiveNumber(env.MAX_CONCURRENT_SESSIONS_PER_IP, DEFAULT_MAX_CONCURRENT_SESSIONS_PER_IP);
+}
+
+function leaseExpiresAt(entry) {
+  if (typeof entry === "number" && Number.isFinite(entry)) return entry;
+  if (entry && typeof entry === "object" && Number.isFinite(Number(entry.expiresAt))) {
+    return Number(entry.expiresAt);
+  }
+  return 0;
+}
+
+function leaseClientKey(entry) {
+  if (entry && typeof entry === "object" && typeof entry.clientKey === "string" && entry.clientKey) {
+    return entry.clientKey;
+  }
+  return "";
+}
+
+function countLeasesForClient(leases, clientKey) {
+  const key = String(clientKey || "").trim();
+  if (!key) return 0;
+  let count = 0;
+  for (const entry of leases.values()) {
+    if (leaseClientKey(entry) === key) count += 1;
+  }
+  return count;
+}
+
 function pruneExpiredLeases(leases, now = Date.now()) {
-  for (const [key, expiresAt] of leases) {
-    if (expiresAt <= now) leases.delete(key);
+  for (const [key, entry] of leases) {
+    if (leaseExpiresAt(entry) <= now) leases.delete(key);
   }
 }
 
@@ -211,35 +380,112 @@ export class ThyreosSessionGate {
     this.ctx = ctx;
     this.env = env;
     this.leases = new Map();
+    this.faucetCooldowns = new Map();
     this.loaded = false;
+    this.op = Promise.resolve();
+  }
+
+  storageBound() {
+    return Boolean(this.ctx?.storage);
+  }
+
+  saltConfigured() {
+    return Boolean(configuredIpHashSalt(this.env));
+  }
+
+  unavailableResponse() {
+    return sessionGateJson(503, {
+      ok: false,
+      error: this.saltConfigured()
+        ? "Session gate storage is unavailable."
+        : IP_HASH_SALT_MISSING_ERROR,
+    });
   }
 
   async load() {
     if (this.loaded) return;
-    this.loaded = true;
-    try {
-      const stored = this.ctx?.storage ? await this.ctx.storage.get("leases") : null;
-      if (Array.isArray(stored)) {
-        this.leases = new Map(stored);
+    if (this.loading) {
+      await this.loading;
+      return;
+    }
+    this.loading = (async () => {
+      if (!this.storageBound()) {
+        this.loaded = true;
+        return;
       }
-    } catch {
-      // Keep in-memory leases if Durable Object storage is unavailable.
+      if (!this.saltConfigured()) {
+        // Leave stored legacy leases untouched until a salt is available.
+        return;
+      }
+      try {
+        const faucet = await this.ctx.storage.get("faucetCooldowns");
+        const nextFaucet = Array.isArray(faucet) ? new Map(faucet) : new Map();
+        const stored = await this.ctx.storage.get("leases");
+        const nextLeases = Array.isArray(stored) ? new Map(stored) : new Map();
+        let scrubbed = false;
+        for (const [sessionId, entry] of nextLeases) {
+          const next = await scrubStoredLease(entry, this.env);
+          if (next !== entry) {
+            nextLeases.set(sessionId, next);
+            scrubbed = true;
+          }
+        }
+        if (scrubbed) {
+          await this.ctx.storage.put("leases", [...nextLeases.entries()]);
+        }
+        this.leases = nextLeases;
+        this.faucetCooldowns = nextFaucet;
+        this.loaded = true;
+      } catch {
+        this.leases = new Map();
+        this.faucetCooldowns = new Map();
+        this.loaded = false;
+      }
+    })();
+    try {
+      await this.loading;
+    } finally {
+      this.loading = null;
     }
   }
 
   async persist() {
+    if (!this.loaded) return;
     try {
       if (this.ctx?.storage) {
         await this.ctx.storage.put("leases", [...this.leases.entries()]);
+        await this.ctx.storage.put("faucetCooldowns", [...this.faucetCooldowns.entries()]);
       }
     } catch {
-      // Persistence is best-effort; the in-memory map still enforces the cap.
+      // Persistence is best-effort; the in-memory maps still enforce the caps.
     }
   }
 
   async fetch(request) {
-    await this.load();
+    let release;
+    const previous = this.op;
+    this.op = new Promise((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      if (!this.loaded && this.ctx && typeof this.ctx.blockConcurrencyWhile === "function") {
+        await this.ctx.blockConcurrencyWhile(() => this.load());
+      } else {
+        await this.load();
+      }
+      if (this.storageBound() && !this.loaded) {
+        return this.unavailableResponse();
+      }
+      return await this.handleFetch(request);
+    } finally {
+      release();
+    }
+  }
+
+  async handleFetch(request) {
     pruneExpiredLeases(this.leases);
+    pruneExpiredFaucetCooldowns(this.faucetCooldowns);
     const url = new URL(request.url);
     let body = {};
     try {
@@ -255,6 +501,16 @@ export class ThyreosSessionGate {
         return sessionGateJson(400, { ok: false, error: "sessionId is required." });
       }
       const maxSessions = positiveNumber(body.maxSessions, DEFAULT_MAX_CONCURRENT_SESSIONS);
+      const maxPerIp = positiveNumber(body.maxPerIp, resolveMaxConcurrentSessionsPerIp(this.env));
+      let clientKey;
+      try {
+        clientKey = await hashClientKey(String(body.clientKey || "local").trim() || "local", this.env);
+      } catch (err) {
+        return sessionGateJson(err.status || 503, {
+          ok: false,
+          error: err.message || IP_HASH_SALT_MISSING_ERROR,
+        });
+      }
       const ttlMs = resolveSessionTtlMs(this.env, body.ttlMs);
       if (this.leases.has(sessionId)) {
         return sessionGateJson(200, { ok: true, activeCount: this.leases.size });
@@ -262,7 +518,14 @@ export class ThyreosSessionGate {
       if (this.leases.size >= maxSessions) {
         return sessionGateJson(503, { ok: false, error: "Too many active sessions." });
       }
-      this.leases.set(sessionId, Date.now() + ttlMs);
+      if (countLeasesForClient(this.leases, clientKey) >= maxPerIp) {
+        return sessionGateJson(429, {
+          ok: false,
+          error: "Too many active sessions for this IP.",
+          code: "too_many_sessions_for_ip",
+        });
+      }
+      this.leases.set(sessionId, { expiresAt: Date.now() + ttlMs, clientKey });
       await this.persist();
       return sessionGateJson(200, { ok: true, activeCount: this.leases.size });
     }
@@ -270,6 +533,37 @@ export class ThyreosSessionGate {
     if (request.method === "POST" && url.pathname === "/release") {
       const sessionId = String(body.sessionId || "").trim();
       if (sessionId) this.leases.delete(sessionId);
+      await this.persist();
+      return sessionGateJson(200, { ok: true });
+    }
+
+    if (request.method === "POST" && url.pathname === "/faucet/reserve") {
+      const address = String(body.address || "")
+        .trim()
+        .toLowerCase()
+        .replace(/^0x/, "");
+      if (!/^[0-9a-f]{64}$/.test(address)) {
+        return sessionGateJson(400, { ok: false, error: "Address must be 64 hex characters." });
+      }
+      const retryAfter = faucetCooldownRetryAfter(this.faucetCooldowns, address);
+      if (retryAfter > 0) {
+        return sessionGateJson(429, {
+          ok: false,
+          error: "This address already received a drip. One drip is allowed every 24 hours.",
+          retryAfter,
+        });
+      }
+      this.faucetCooldowns.set(address, Date.now());
+      await this.persist();
+      return sessionGateJson(200, { ok: true });
+    }
+
+    if (request.method === "POST" && url.pathname === "/faucet/release") {
+      const address = String(body.address || "")
+        .trim()
+        .toLowerCase()
+        .replace(/^0x/, "");
+      if (address) this.faucetCooldowns.delete(address);
       await this.persist();
       return sessionGateJson(200, { ok: true });
     }
@@ -284,16 +578,28 @@ function sessionGateStub(env) {
   return env.SESSION_GATE.get(id);
 }
 
-export async function acquireGlobalSessionSlot(env, sessionId, maxSessions) {
+export async function acquireGlobalSessionSlot(env, sessionId, maxSessions, clientKey, maxPerIp) {
   const id = String(sessionId || "").trim();
   const max = positiveNumber(maxSessions, resolveMaxConcurrentSessions(env || {}));
+  const perIp = positiveNumber(maxPerIp, resolveMaxConcurrentSessionsPerIp(env || {}));
+  let ip;
+  try {
+    ip = await hashClientKey(String(clientKey || "local").trim() || "local", env || {});
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      error: err.message || IP_HASH_SALT_MISSING_ERROR,
+      code: "",
+    };
+  }
   const ttlMs = resolveSessionTtlMs(env || {});
   const stub = sessionGateStub(env);
   if (stub) {
     const response = await stub.fetch("https://thyreos-session-gate/acquire", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId: id, maxSessions: max, ttlMs }),
+      body: JSON.stringify({ sessionId: id, maxSessions: max, maxPerIp: perIp, clientKey: ip, ttlMs }),
     });
     let body = {};
     try {
@@ -301,11 +607,12 @@ export async function acquireGlobalSessionSlot(env, sessionId, maxSessions) {
     } catch {
       body = {};
     }
-    if (response.status === 503 || body.ok !== true) {
+    if (response.status === 429 || response.status === 503 || body.ok !== true) {
       return {
         ok: false,
-        status: 503,
+        status: response.status === 429 ? 429 : 503,
         error: body.error || "Too many active sessions.",
+        code: body.code || "",
       };
     }
     return { ok: true, activeCount: body.activeCount };
@@ -321,8 +628,23 @@ export async function acquireGlobalSessionSlot(env, sessionId, maxSessions) {
   if (fallbackSessionLeases.size >= max) {
     return { ok: false, status: 503, error: "Too many active sessions." };
   }
-  fallbackSessionLeases.set(id, Date.now() + ttlMs);
+  if (countLeasesForClient(fallbackSessionLeases, ip) >= perIp) {
+    return {
+      ok: false,
+      status: 429,
+      error: "Too many active sessions for this IP.",
+      code: "too_many_sessions_for_ip",
+    };
+  }
+  fallbackSessionLeases.set(id, { expiresAt: Date.now() + ttlMs, clientKey: ip });
   return { ok: true, activeCount: fallbackSessionLeases.size };
+}
+
+export function snapshotFallbackSessionLeases() {
+  return [...fallbackSessionLeases.entries()].map(([sessionId, entry]) => [
+    sessionId,
+    entry && typeof entry === "object" ? { ...entry } : entry,
+  ]);
 }
 
 export async function releaseGlobalSessionSlot(env, sessionId) {
@@ -340,11 +662,11 @@ export async function releaseGlobalSessionSlot(env, sessionId) {
   return { ok: true };
 }
 
-function createFallbackLimiter({ periodMs }) {
+function createFallbackLimiter({ periodMs, now = () => Date.now() }) {
   const hits = new Map();
 
-  function prune(now) {
-    const windowStart = now - periodMs;
+  function prune(current) {
+    const windowStart = current - periodMs;
     for (const [key, stamps] of hits) {
       const live = stamps.filter((stamp) => stamp > windowStart);
       if (live.length === 0) hits.delete(key);
@@ -354,22 +676,26 @@ function createFallbackLimiter({ periodMs }) {
 
   return {
     check(key, limit) {
-      const now = Date.now();
-      prune(now);
-      const windowStart = now - periodMs;
+      const current = now();
+      prune(current);
+      const windowStart = current - periodMs;
       const stamps = (hits.get(key) || []).filter((stamp) => stamp > windowStart);
       if (stamps.length >= limit) {
         hits.set(key, stamps);
-        const retryAfter = Math.max(1, Math.ceil((stamps[0] + periodMs - now) / 1000));
+        const retryAfter = Math.max(1, Math.ceil((stamps[0] + periodMs - current) / 1000));
         return { success: false, retryAfter };
       }
-      stamps.push(now);
+      stamps.push(current);
       hits.set(key, stamps);
       return { success: true, retryAfter: Math.ceil(periodMs / 1000) };
     },
     size() {
-      prune(Date.now());
+      prune(now());
       return hits.size;
+    },
+    keys() {
+      prune(now());
+      return [...hits.keys()];
     },
   };
 }
@@ -683,8 +1009,9 @@ function validateAnchorFields(body) {
   if (!isHex(anchorSignature, 9254)) {
     return { error: "anchorSignature must be 9254 hex characters." };
   }
-  if (!Number.isSafeInteger(nonce) || nonce < 0) {
-    return { error: "nonce must be a non-negative safe integer." };
+  const parsedNonce = nonceForWire(nonce);
+  if (parsedNonce == null) {
+    return { error: "nonce must be a canonical unsigned 64-bit integer." };
   }
   return {
     publicKey,
@@ -692,7 +1019,7 @@ function validateAnchorFields(body) {
     challengeNonce,
     commitment,
     anchorSignature,
-    nonce,
+    nonce: parsedNonce,
   };
 }
 
@@ -722,8 +1049,9 @@ function validateTransferFields(body) {
   if (!isHex(transferSignature, 9254)) {
     return { error: "transferSignature must be 9254 hex characters." };
   }
-  if (!Number.isSafeInteger(nonce) || nonce < 0) {
-    return { error: "nonce must be a non-negative safe integer." };
+  const parsedNonce = nonceForWire(nonce);
+  if (parsedNonce == null) {
+    return { error: "nonce must be a canonical unsigned 64-bit integer." };
   }
   return {
     publicKey,
@@ -732,7 +1060,7 @@ function validateTransferFields(body) {
     to,
     amount,
     transferSignature,
-    nonce,
+    nonce: parsedNonce,
   };
 }
 
@@ -1181,29 +1509,116 @@ function routeBucket(pathname) {
  *   connectTcp?: Function,
  *   fetchImpl?: Function,
  *   fallbackRateLimit?: { limit?: number, periodMs?: number },
+ *   now?: () => number,
  * }} [options]
  */
 export function createThyreosRelayHandler({
   connectTcp,
   fetchImpl = globalThis.fetch,
   fallbackRateLimit,
+  now = () => Date.now(),
 } = {}) {
   let fallback = null;
   let fallbackKey = "";
+  // Localhost and .test fallback only. Production uses SESSION_GATE.
+  const faucetAddressDrips = new Map();
+
+  function localReserveFaucetAddress(address) {
+    const current = now();
+    const retryAfter = faucetCooldownRetryAfter(faucetAddressDrips, address, current);
+    if (retryAfter > 0) return { ok: false, retryAfter };
+    faucetAddressDrips.set(address, current);
+    return { ok: true };
+  }
+
+  function localReleaseFaucetAddress(address) {
+    faucetAddressDrips.delete(address);
+  }
+
+  async function reserveFaucetAddress(env, request, address) {
+    const stub = sessionGateStub(env);
+    if (stub) {
+      const response = await stub.fetch("https://thyreos-session-gate/faucet/reserve", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ address }),
+      });
+      let payload = {};
+      try {
+        payload = await response.json();
+      } catch {
+        payload = {};
+      }
+      if (response.status === 200 && payload.ok === true) return { ok: true };
+      if (response.status === 429) {
+        return {
+          ok: false,
+          status: 429,
+          retryAfter: Number(payload.retryAfter) > 0 ? Number(payload.retryAfter) : 86400,
+          error: payload.error || "This address already received a drip. One drip is allowed every 24 hours.",
+        };
+      }
+      return {
+        ok: false,
+        status: 503,
+        error: payload.error || "Faucet cooldown store is unavailable.",
+      };
+    }
+    if (!allowRateLimitFallback(request)) {
+      return { ok: false, status: 503, error: "Faucet cooldown store is not configured." };
+    }
+    const local = localReserveFaucetAddress(address);
+    if (!local.ok) {
+      return {
+        ok: false,
+        status: 429,
+        retryAfter: local.retryAfter,
+        error: "This address already received a drip. One drip is allowed every 24 hours.",
+      };
+    }
+    return { ok: true };
+  }
+
+  async function releaseFaucetAddress(env, request, address) {
+    const stub = sessionGateStub(env);
+    if (stub) {
+      await stub.fetch("https://thyreos-session-gate/faucet/release", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ address }),
+      });
+      return;
+    }
+    if (allowRateLimitFallback(request)) localReleaseFaucetAddress(address);
+  }
 
   function fallbackLimiter(env) {
     const periodMs = resolveRateLimitConfig(env, fallbackRateLimit).periodMs;
     const key = String(periodMs);
     if (!fallback || fallbackKey !== key) {
-      fallback = createFallbackLimiter({ periodMs });
+      fallback = createFallbackLimiter({ periodMs, now });
       fallbackKey = key;
     }
     return fallback;
   }
 
   async function checkRateLimit(request, env, bucket) {
+    if (missingIpHashSaltOffLocal(request, env || {}, bucket)) {
+      return jsonResponse(503, { ok: false, error: IP_HASH_SALT_MISSING_ERROR });
+    }
     const ip = clientIp(request);
-    const key = `${ip}:${bucket}`;
+    let rateIp = ip;
+    if (ip !== "local") {
+      try {
+        rateIp = await hashClientKey(ip, env || {}, request);
+      } catch (err) {
+        return jsonResponse(err.status || 503, {
+          ok: false,
+          error: err.message || "Client IP hashing failed.",
+        });
+      }
+    }
+    const key = `${rateIp}:${bucket}`;
     const config = resolveRateLimitConfig(env || {}, fallbackRateLimit, bucket);
     const binding =
       bucket === "faucet"
@@ -1221,6 +1636,12 @@ export function createThyreosRelayHandler({
         );
       }
       return null;
+    }
+    if (bucket === "faucet" && !allowRateLimitFallback(request)) {
+      return jsonResponse(503, {
+        ok: false,
+        error: "Faucet rate limiter is not configured.",
+      });
     }
     const limiter = fallbackLimiter(env || {});
     const result = limiter.check(key, config.limit);
@@ -1258,10 +1679,30 @@ export function createThyreosRelayHandler({
       }
 
       if (method === "POST" && pathname === "/api/faucet/drip") {
+        if (!isAllowedSessionOrigin(request)) {
+          return jsonResponse(403, { ok: false, error: "Origin is missing or not allowed." });
+        }
         const body = await readJsonBody(request);
         const address = normalizeHex(body.address);
         if (!isHex(address, 64)) {
           return jsonResponse(400, { ok: false, error: "Address must be 64 hex characters." });
+        }
+        const reserved = await reserveFaucetAddress(env, request, address);
+        if (!reserved.ok) {
+          if (reserved.status === 429) {
+            return jsonResponse(
+              429,
+              {
+                ok: false,
+                error: reserved.error,
+              },
+              { "Retry-After": String(reserved.retryAfter || 86400) },
+            );
+          }
+          return jsonResponse(reserved.status || 503, {
+            ok: false,
+            error: reserved.error || "Faucet cooldown store is not configured.",
+          });
         }
         let upstream;
         let text;
@@ -1276,6 +1717,7 @@ export function createThyreosRelayHandler({
             body: JSON.stringify({ address }),
           }));
         } catch (err) {
+          await releaseFaucetAddress(env, request, address);
           return jsonResponse(err.status || 502, {
             ok: false,
             error: err.message || "Faucet request failed.",
@@ -1285,7 +1727,13 @@ export function createThyreosRelayHandler({
         try {
           parsed = text ? JSON.parse(text) : {};
         } catch {
+          await releaseFaucetAddress(env, request, address);
           return jsonResponse(502, { ok: false, error: "Faucet returned a non-JSON response." });
+        }
+        const completedDrip =
+          upstream.status >= 200 && upstream.status < 300 && parsed?.ok !== false;
+        if (!completedDrip) {
+          await releaseFaucetAddress(env, request, address);
         }
         return jsonResponse(upstream.status, parsed);
       }
@@ -1345,31 +1793,21 @@ export function createThyreosRelayHandler({
       }
 
       if (method === "GET" && pathname === "/api/thyreos/challenge") {
-        const result = await withNode(connectTcp, async (session, chainId) => {
-          const line = await session.command("CHALLENGE");
-          const parts = String(line).trim().split(/\s+/);
-          if (parts[0] !== "CHALLENGE" || !isHex(parts[1] || "", 64)) {
-            throw new Error(`Unexpected challenge response: ${line}`);
-          }
-          return { challenge: parts[1], chainId };
+        return jsonResponse(400, {
+          ok: false,
+          error:
+            "Anchors must use /api/thyreos/session so CHALLENGE, AUTH, and SUBMIT stay on one connection.",
+          code: "session_required",
         });
-        return jsonResponse(200, result);
       }
 
       if (method === "POST" && pathname === "/api/thyreos/anchor") {
-        const body = await readJsonBody(request);
-        const fields = validateAnchorFields(body);
-        if (fields.error) {
-          return jsonResponse(400, { ok: false, error: fields.error });
-        }
-
-        try {
-          const result = await withNode(connectTcp, async (session) => authAndSubmit(session, fields));
-          return jsonResponse(result.ok ? 200 : 400, result);
-        } catch (err) {
-          const status = err.status || 502;
-          return jsonResponse(status, { ok: false, error: err.message || "Anchor submit failed." });
-        }
+        return jsonResponse(400, {
+          ok: false,
+          error:
+            "Anchors must use /api/thyreos/session so CHALLENGE, AUTH, and SUBMIT stay on one connection.",
+          code: "session_required",
+        });
       }
 
       if (pathname === "/api/thyreos/transfer") {
@@ -1430,5 +1868,6 @@ export function createThyreosRelayHandler({
   handleApiRequest.checkRateLimit = checkRateLimit;
   handleApiRequest.connectTcp = connectTcp;
   handleApiRequest.fallbackSize = () => (fallback ? fallback.size() : 0);
+  handleApiRequest.fallbackKeys = () => (fallback ? fallback.keys() : []);
   return handleApiRequest;
 }

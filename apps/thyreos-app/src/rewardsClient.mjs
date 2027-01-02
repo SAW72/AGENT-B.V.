@@ -4,7 +4,12 @@
  */
 
 import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
-import { PINNED_CHAIN_ID, PINNED_NETWORK_ID } from "../shared/thyreos-client/version.mjs";
+import {
+  ML_DSA_87_PUBLIC_KEY_LEN,
+  ML_DSA_87_SECRET_KEY_LEN,
+  PINNED_CHAIN_ID,
+  PINNED_NETWORK_ID,
+} from "../shared/thyreos-client/version.mjs";
 import {
   bytesToHex,
   deriveThyreosAddress,
@@ -19,12 +24,15 @@ export const REWARDS_OFFLINE_MESSAGE =
   "Can't reach the rewards service right now. Try again in a minute.";
 export const REWARDS_WALLET_STORE_KEY = "thyreos-abv-rewards-wallet";
 export const REWARDS_UNLOCK_THROTTLE_KEY = "thyreos-abv-rewards-unlock-throttle";
-export const MIN_NEW_WALLET_PASSWORD_LENGTH = 12;
+export const MIN_NEW_WALLET_PASSWORD_LENGTH = 16;
 export const LEGACY_PBKDF2_ITERATIONS = 210000;
 export const PBKDF2_ITERATIONS = 600000;
 export const UNLOCK_FAILURE_LIMIT = 5;
 export const UNLOCK_LOCKOUT_MS = 30000;
-export const UNLOCK_LOCKOUT_MESSAGE = "Too many unlock attempts. Wait about 30 seconds and try again.";
+export const UNLOCK_LOCKOUT_MAX_MS = 15 * 60 * 1000;
+export const UNLOCK_LOCKOUT_MESSAGE = "Too many unlock attempts. Wait and try again.";
+export const SAVED_WALLET_STORAGE_WARNING =
+  "A saved wallet ciphertext in this browser can be copied by any script or profile reader on this origin. Client-side lockout does not stop offline password guessing, so security depends on a strong unique password.";
 
 const textEncoder = new TextEncoder();
 
@@ -684,12 +692,51 @@ function walletStoreError(message, code) {
   return Object.assign(new Error(message), { code, friendly: message });
 }
 
+function bytesEqual(left, right) {
+  if (!(left instanceof Uint8Array) || !(right instanceof Uint8Array) || left.length !== right.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < left.length; i += 1) diff |= left[i] ^ right[i];
+  return diff === 0;
+}
+
+function assertSavableWalletKey(secretKey, publicKey, wallet) {
+  if (!(secretKey instanceof Uint8Array) || secretKey.length !== ML_DSA_87_SECRET_KEY_LEN) {
+    throw walletStoreError("The wallet secret key is missing or the wrong length.", "bad_wallet_key");
+  }
+  let nonzero = 0;
+  for (let i = 0; i < secretKey.length; i += 1) nonzero |= secretKey[i];
+  if (nonzero === 0) {
+    throw walletStoreError("The wallet secret key is wiped and cannot be saved.", "bad_wallet_key");
+  }
+  if (!(publicKey instanceof Uint8Array) || publicKey.length !== ML_DSA_87_PUBLIC_KEY_LEN) {
+    throw walletStoreError("The wallet public key is missing or the wrong length.", "bad_wallet_key");
+  }
+  let derivedPublic;
+  try {
+    derivedPublic = ml_dsa87.getPublicKey(secretKey);
+  } catch {
+    throw walletStoreError("The wallet secret key does not match the public key.", "bad_wallet_key");
+  }
+  if (!bytesEqual(derivedPublic, publicKey)) {
+    throw walletStoreError("The wallet secret key does not match the public key.", "bad_wallet_key");
+  }
+  const derivedAddress = deriveThyreosAddress(derivedPublic);
+  if (wallet?.address instanceof Uint8Array && !bytesEqual(derivedAddress, wallet.address)) {
+    throw walletStoreError("The wallet secret key does not match the address.", "bad_wallet_key");
+  }
+}
+
 function savedWalletIterations(saved) {
   if (!saved || typeof saved !== "object") {
     throw walletStoreError("The saved wallet record is incomplete.", "bad_record");
   }
   if (!Object.prototype.hasOwnProperty.call(saved, "iterations")) {
     if (saved.v === 1) return LEGACY_PBKDF2_ITERATIONS;
+    throw walletStoreError("The saved wallet uses an unsupported password setting.", "bad_iterations");
+  }
+  if (!Number.isInteger(saved.iterations) || saved.iterations < LEGACY_PBKDF2_ITERATIONS) {
     throw walletStoreError("The saved wallet uses an unsupported password setting.", "bad_iterations");
   }
   if (saved.iterations === LEGACY_PBKDF2_ITERATIONS || saved.iterations === PBKDF2_ITERATIONS) {
@@ -700,23 +747,57 @@ function savedWalletIterations(saved) {
 
 function capLockedUntil(lockedUntil, now = Date.now()) {
   if (!Number.isFinite(lockedUntil) || lockedUntil <= 0) return 0;
-  const maxLockedUntil = now + UNLOCK_LOCKOUT_MS;
+  const maxLockedUntil = now + UNLOCK_LOCKOUT_MAX_MS;
   return lockedUntil > maxLockedUntil ? maxLockedUntil : lockedUntil;
+}
+
+function lockoutDurationMs(lockoutCount) {
+  const steps = Number.isInteger(lockoutCount) && lockoutCount > 0 ? lockoutCount : 0;
+  const duration = UNLOCK_LOCKOUT_MS * (2 ** steps);
+  return duration > UNLOCK_LOCKOUT_MAX_MS ? UNLOCK_LOCKOUT_MAX_MS : duration;
+}
+
+function failClosedThrottle(storage, now = Date.now()) {
+  const lockedUntil = now + UNLOCK_LOCKOUT_MS;
+  const state = {
+    failures: UNLOCK_FAILURE_LIMIT,
+    lockedUntil,
+    lockoutCount: 1,
+    lockoutMs: UNLOCK_LOCKOUT_MS,
+  };
+  try {
+    writeUnlockThrottle(storage, state);
+  } catch {
+    // The in-memory fail-closed state still blocks this attempt.
+  }
+  return state;
 }
 
 function readUnlockThrottle(storage, now = Date.now()) {
   const raw = storage.getItem(REWARDS_UNLOCK_THROTTLE_KEY);
-  if (!raw) return { failures: 0, lockedUntil: 0 };
+  if (!raw) return { failures: 0, lockedUntil: 0, lockoutCount: 0 };
   try {
     const parsed = JSON.parse(raw);
-    const failures = Number(parsed?.failures);
-    const lockedUntil = Number(parsed?.lockedUntil);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return failClosedThrottle(storage, now);
+    }
+    const failures = Number(parsed.failures);
+    const lockedUntil = Number(parsed.lockedUntil);
+    const lockoutCount = Number(parsed.lockoutCount);
+    if (
+      (parsed.failures != null && !(Number.isInteger(failures) && failures >= 0)) ||
+      (parsed.lockedUntil != null && !Number.isFinite(lockedUntil)) ||
+      (parsed.lockoutCount != null && !(Number.isInteger(lockoutCount) && lockoutCount >= 0))
+    ) {
+      return failClosedThrottle(storage, now);
+    }
     return {
       failures: Number.isInteger(failures) && failures > 0 ? failures : 0,
       lockedUntil: capLockedUntil(lockedUntil, now),
+      lockoutCount: Number.isInteger(lockoutCount) && lockoutCount > 0 ? lockoutCount : 0,
     };
   } catch {
-    return { failures: 0, lockedUntil: 0 };
+    return failClosedThrottle(storage, now);
   }
 }
 
@@ -731,7 +812,7 @@ function clearUnlockThrottle(storage) {
 function unlockThrottleState(storage, now = Date.now()) {
   const state = readUnlockThrottle(storage, now);
   if (state.lockedUntil && state.lockedUntil <= now) {
-    return { failures: 0, lockedUntil: 0 };
+    return { failures: 0, lockedUntil: 0, lockoutCount: state.lockoutCount || 0 };
   }
   return state;
 }
@@ -746,42 +827,121 @@ function assertUnlockAllowed(storage, now = Date.now()) {
 function recordUnlockFailure(storage, now = Date.now()) {
   const current = unlockThrottleState(storage, now);
   const failures = current.failures + 1;
-  const lockedUntil = failures >= UNLOCK_FAILURE_LIMIT ? now + UNLOCK_LOCKOUT_MS : 0;
-  writeUnlockThrottle(storage, { failures, lockedUntil });
-  return { failures, lockedUntil };
+  const lockoutCount = current.lockoutCount || 0;
+  if (failures >= UNLOCK_FAILURE_LIMIT) {
+    const lockoutMs = lockoutDurationMs(lockoutCount);
+    const lockedUntil = now + lockoutMs;
+    const next = { failures, lockedUntil, lockoutCount: lockoutCount + 1, lockoutMs };
+    writeUnlockThrottle(storage, next);
+    return next;
+  }
+  const next = { failures, lockedUntil: 0, lockoutCount };
+  writeUnlockThrottle(storage, next);
+  return next;
 }
 
-export async function saveEncryptedWallet(wallet, password, storage = globalThis.localStorage) {
+export function newWalletPasswordError(password) {
+  if (typeof password !== "string" || password.length < MIN_NEW_WALLET_PASSWORD_LENGTH) {
+    return walletStoreError("Use a password of at least 16 characters.", "short_password");
+  }
+  if (password !== password.trim() || password.trim() === "") {
+    return walletStoreError(
+      "Do not use leading or trailing spaces in the wallet password.",
+      "weak_password",
+    );
+  }
+  if ([...password].every((ch) => ch === password[0])) {
+    return walletStoreError("Do not use a password made of one repeated character.", "weak_password");
+  }
+  return null;
+}
+
+function resolveWalletSaveArgs(storageOrOptions, maybeOptions) {
+  if (storageOrOptions && typeof storageOrOptions.getItem === "function") {
+    return {
+      storage: storageOrOptions,
+      options: maybeOptions && typeof maybeOptions === "object" ? maybeOptions : {},
+    };
+  }
+  if (storageOrOptions && typeof storageOrOptions === "object") {
+    return {
+      storage:
+        maybeOptions && typeof maybeOptions.getItem === "function"
+          ? maybeOptions
+          : globalThis.localStorage,
+      options: storageOrOptions,
+    };
+  }
+  return { storage: globalThis.localStorage, options: {} };
+}
+
+export async function saveEncryptedWallet(
+  wallet,
+  password,
+  storageOrOptions = globalThis.localStorage,
+  maybeOptions = {},
+) {
+  const { storage, options } = resolveWalletSaveArgs(storageOrOptions, maybeOptions);
   if (!wallet?.secretKey || !wallet?.publicKey) {
     throw new Error("A wallet is required to save.");
   }
   if (!password) throw new Error("A password is required to save the wallet.");
-  if (typeof password !== "string" || password.length < MIN_NEW_WALLET_PASSWORD_LENGTH) {
-    throw walletStoreError("Use a password of at least 12 characters.", "short_password");
+  const passwordError = newWalletPasswordError(password);
+  if (passwordError) throw passwordError;
+  const secretSnapshot = wallet.secretKey instanceof Uint8Array
+    ? new Uint8Array(wallet.secretKey)
+    : null;
+  const publicSnapshot = wallet.publicKey instanceof Uint8Array
+    ? new Uint8Array(wallet.publicKey)
+    : null;
+  try {
+    assertSavableWalletKey(secretSnapshot, publicSnapshot, wallet);
+    const existing = storage.getItem(REWARDS_WALLET_STORE_KEY);
+    if (options?.expectedRaw != null) {
+      if (existing !== options.expectedRaw) return false;
+    } else if (existing && options?.overwrite !== true) {
+      throw walletStoreError(
+        "A saved wallet already exists. Confirm overwrite to replace it.",
+        "saved_wallet_exists",
+      );
+    }
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveAesKey(password, salt, PBKDF2_ITERATIONS);
+    assertSavableWalletKey(secretSnapshot, publicSnapshot, {
+      address: wallet.address,
+    });
+    const packed = new Uint8Array(secretSnapshot.length + publicSnapshot.length);
+    packed.set(secretSnapshot, 0);
+    packed.set(publicSnapshot, secretSnapshot.length);
+    const ciphertext = new Uint8Array(
+      await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, packed),
+    );
+    packed.fill(0);
+    if (
+      options?.expectedRaw != null
+      && storage.getItem(REWARDS_WALLET_STORE_KEY) !== options.expectedRaw
+    ) {
+      return false;
+    }
+    storage.setItem(
+      REWARDS_WALLET_STORE_KEY,
+      JSON.stringify({
+        v: 1,
+        salt: b64encode(salt),
+        iv: b64encode(iv),
+        ciphertext: b64encode(ciphertext),
+        addressHex: wallet.addressHex,
+        publicKeyHex: wallet.publicKeyHex,
+        iterations: PBKDF2_ITERATIONS,
+      }),
+    );
+    clearUnlockThrottle(storage);
+    return true;
+  } finally {
+    if (secretSnapshot) secretSnapshot.fill(0);
+    if (publicSnapshot) publicSnapshot.fill(0);
   }
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveAesKey(password, salt, PBKDF2_ITERATIONS);
-  const packed = new Uint8Array(wallet.secretKey.length + wallet.publicKey.length);
-  packed.set(wallet.secretKey, 0);
-  packed.set(wallet.publicKey, wallet.secretKey.length);
-  const ciphertext = new Uint8Array(
-    await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, packed),
-  );
-  packed.fill(0);
-  storage.setItem(
-    REWARDS_WALLET_STORE_KEY,
-    JSON.stringify({
-      v: 1,
-      salt: b64encode(salt),
-      iv: b64encode(iv),
-      ciphertext: b64encode(ciphertext),
-      addressHex: wallet.addressHex,
-      publicKeyHex: wallet.publicKeyHex,
-      iterations: PBKDF2_ITERATIONS,
-    }),
-  );
-  clearUnlockThrottle(storage);
 }
 
 export async function unlockEncryptedWallet(password, storage = globalThis.localStorage) {
@@ -806,13 +966,37 @@ export async function unlockEncryptedWallet(password, storage = globalThis.local
   packed.fill(0);
   const address = deriveThyreosAddress(publicKey);
   clearUnlockThrottle(storage);
-  return {
+  const wallet = {
     publicKey,
     secretKey,
     address,
     publicKeyHex: bytesToHex(publicKey),
     addressHex: bytesToHex(address),
+    legacyKdf: iterations < PBKDF2_ITERATIONS,
+    upgradedKdf: false,
   };
+  // Legacy records used fewer PBKDF2 iterations. Re-encrypt when the password
+  // already meets the current policy. localStorage ciphertext can be copied by
+  // any script or profile reader on this origin, and client-side lockout does
+  // not stop offline password guessing.
+  if (wallet.legacyKdf && !newWalletPasswordError(password)) {
+    try {
+      const current = storage.getItem(REWARDS_WALLET_STORE_KEY);
+      if (current === raw) {
+        const wrote = await saveEncryptedWallet(wallet, password, storage, {
+          overwrite: true,
+          expectedRaw: raw,
+        });
+        if (wrote !== false) {
+          wallet.legacyKdf = false;
+          wallet.upgradedKdf = true;
+        }
+      }
+    } catch {
+      // Keep the unlocked in-memory wallet even if the upgrade write fails.
+    }
+  }
+  return wallet;
 }
 
 export function hasSavedEncryptedWallet(storage = globalThis.localStorage) {
@@ -821,6 +1005,104 @@ export function hasSavedEncryptedWallet(storage = globalThis.localStorage) {
   } catch {
     return false;
   }
+}
+
+function backupError(message) {
+  return walletStoreError(message, "bad_backup");
+}
+
+export function validateEncryptedWalletRecord(saved) {
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) {
+    throw backupError("The wallet backup file is incomplete.");
+  }
+  if (saved.secretKey != null || saved.privateKey != null || saved.secret != null) {
+    throw backupError("The wallet backup must not contain a plaintext secret key.");
+  }
+  if (typeof saved.salt !== "string" || typeof saved.iv !== "string" || typeof saved.ciphertext !== "string") {
+    throw backupError("The wallet backup file is incomplete.");
+  }
+  savedWalletIterations(saved);
+  return saved;
+}
+
+export function parseEncryptedWalletBackup(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(text ?? ""));
+  } catch {
+    throw backupError("The wallet backup file is not valid JSON.");
+  }
+  return validateEncryptedWalletRecord(parsed);
+}
+
+export function readSavedEncryptedWalletRecord(storage = globalThis.localStorage) {
+  const raw = storage.getItem(REWARDS_WALLET_STORE_KEY);
+  if (!raw) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw backupError("The saved wallet record is not valid JSON.");
+  }
+  return validateEncryptedWalletRecord(parsed);
+}
+
+export function encryptedWalletBackupJson(storage = globalThis.localStorage) {
+  const record = readSavedEncryptedWalletRecord(storage);
+  if (!record) {
+    throw walletStoreError("Save the wallet before exporting an encrypted backup.", "missing_backup");
+  }
+  const exported = {
+    v: record.v ?? 1,
+    salt: record.salt,
+    iv: record.iv,
+    ciphertext: record.ciphertext,
+  };
+  if (typeof record.addressHex === "string") exported.addressHex = record.addressHex;
+  if (typeof record.publicKeyHex === "string") exported.publicKeyHex = record.publicKeyHex;
+  if (record.iterations != null) exported.iterations = record.iterations;
+  return JSON.stringify(exported);
+}
+
+export async function decryptEncryptedWalletRecord(
+  recordOrJson,
+  password,
+  storage = globalThis.localStorage,
+) {
+  const record =
+    typeof recordOrJson === "string"
+      ? parseEncryptedWalletBackup(recordOrJson)
+      : validateEncryptedWalletRecord(recordOrJson);
+  const iterations = savedWalletIterations(record);
+  if (!password) {
+    throw walletStoreError("A password is required to unlock the wallet backup.", "unlock_failed");
+  }
+  assertUnlockAllowed(storage);
+  const salt = b64decode(record.salt);
+  const iv = b64decode(record.iv);
+  const ciphertext = b64decode(record.ciphertext);
+  const key = await deriveAesKey(password, salt, iterations);
+  let packed;
+  try {
+    packed = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext));
+  } catch {
+    recordUnlockFailure(storage);
+    throw walletStoreError("The wallet password did not unlock the saved wallet.", "unlock_failed");
+  }
+  const secretKey = packed.slice(0, 4896);
+  const publicKey = packed.slice(4896);
+  packed.fill(0);
+  const address = deriveThyreosAddress(publicKey);
+  clearUnlockThrottle(storage);
+  return {
+    publicKey,
+    secretKey,
+    address,
+    publicKeyHex: bytesToHex(publicKey),
+    addressHex: bytesToHex(address),
+    legacyKdf: iterations < PBKDF2_ITERATIONS,
+    upgradedKdf: false,
+  };
 }
 
 export function formatRewardState(status) {

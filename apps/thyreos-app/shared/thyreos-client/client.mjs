@@ -13,6 +13,7 @@ import {
 } from "./version.mjs";
 import { describeNodeRejection } from "./relay.mjs";
 import { checkAnchorOnChain, dropSentText, DROP_TEXT, TESTNET_UNREACHABLE_TEXT } from "./anchorGuard.mjs";
+import { nonceForWire, parseU64Nonce } from "./txRecovery.mjs";
 import {
   ChainMismatchError,
   WalletError,
@@ -56,6 +57,13 @@ export class NetworkError extends Error {
     this.code = "network_failure";
     if (cause) this.cause = cause;
   }
+}
+
+export const DEFAULT_CHAIN_REQUEST_TIMEOUT_MS = 15000;
+
+function normalizeTimeoutMs(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
 export class TxMismatchError extends Error {
@@ -123,6 +131,36 @@ function faucetFriendlyMessage(body) {
   const code = String(body?.error || "").trim();
   if (FAUCET_FRIENDLY[code]) return FAUCET_FRIENDLY[code];
   return code || "Faucet drip was rejected.";
+}
+
+const FAUCET_RETRY_AFTER_MIN_SEC = 1;
+const FAUCET_RETRY_AFTER_MAX_SEC = 86400;
+
+function clampFaucetRetryAfterSec(seconds) {
+  if (!Number.isFinite(seconds)) return null;
+  const whole = Math.ceil(seconds);
+  if (whole < FAUCET_RETRY_AFTER_MIN_SEC) return null;
+  return Math.min(whole, FAUCET_RETRY_AFTER_MAX_SEC);
+}
+
+function parseFaucetRetryAfterSec(headerValue, now = Date.now()) {
+  if (headerValue == null) return null;
+  const text = String(headerValue).trim();
+  if (!text) return null;
+  if (/^\d+$/.test(text)) return clampFaucetRetryAfterSec(Number(text));
+  if (/^-\d+$/.test(text)) return null;
+  const when = Date.parse(text);
+  if (!Number.isFinite(when)) return null;
+  return clampFaucetRetryAfterSec((when - now) / 1000);
+}
+
+function faucetRetryAfterMessage(retryAfterSec) {
+  return "The faucet asked this client to wait " + retryAfterSec + " seconds before retrying.";
+}
+
+function faucetRetryAfterHeader(response) {
+  if (!response?.headers || typeof response.headers.get !== "function") return null;
+  return response.headers.get("Retry-After");
 }
 
 function submitFriendlyMessage(body, status, kind) {
@@ -238,6 +276,7 @@ export function createThyreosClient({
   fetchImpl = globalThis.fetch,
   webSocketImpl = globalThis.WebSocket,
   sessionTimeoutMs = 30000,
+  requestTimeoutMs = DEFAULT_CHAIN_REQUEST_TIMEOUT_MS,
 } = {}) {
   if (typeof fetchImpl !== "function") {
     throw new NetworkError("A fetch implementation is required.");
@@ -245,18 +284,7 @@ export function createThyreosClient({
 
   const api = trimBase(apiBase);
   const relay = trimBase(relayBase);
-
-  async function request(url, init) {
-    let response;
-    try {
-      response = await fetchImpl(url, init);
-    } catch (cause) {
-      const err = new NetworkError(`Network request failed for ${url}.`, cause);
-      if (isNodeReadUrl(url)) err.nodeConnectionFailed = true;
-      throw err;
-    }
-    return response;
-  }
+  const defaultTimeoutMs = normalizeTimeoutMs(requestTimeoutMs, DEFAULT_CHAIN_REQUEST_TIMEOUT_MS);
 
   function isNodeReadUrl(url) {
     const text = String(url);
@@ -264,22 +292,78 @@ export function createThyreosClient({
     return /^\/api\/thyreos\/(height|balance\/|nonce\/|tx\/|finality\/|block\/)/.test(text);
   }
 
-  async function getJson(url) {
-    const response = await request(url, { method: "GET", headers: { accept: "application/json" } });
-    const body = await readJson(response);
-    if (!response.ok) {
-      if (isNodeReadUrl(url) && body?.code === "node_unreachable") {
-        const err = new NetworkError(TESTNET_UNREACHABLE_TEXT);
-        err.nodeConnectionFailed = true;
-        err.connectionFailed = true;
+  function timeoutError(url, cause) {
+    const err = new NetworkError(`Network request timed out for ${url}.`, cause);
+    err.timedOut = true;
+    if (isNodeReadUrl(url)) err.nodeConnectionFailed = true;
+    return err;
+  }
+
+  async function timedRequest(url, init, consume) {
+    const timeoutMs = normalizeTimeoutMs(init?.timeoutMs, defaultTimeoutMs);
+    const controller = new AbortController();
+    const callerSignal = init?.signal;
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+      if (callerSignal.aborted) controller.abort();
+      else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+    let timer = null;
+    let expired = false;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        expired = true;
+        controller.abort();
+        reject(timeoutError(url));
+      }, timeoutMs);
+    });
+    const fetchInit = { ...(init || {}), signal: controller.signal };
+    delete fetchInit.timeoutMs;
+    try {
+      let response;
+      try {
+        response = await Promise.race([
+          Promise.resolve().then(() => fetchImpl(url, fetchInit)),
+          timeoutPromise,
+        ]);
+      } catch (cause) {
+        if (expired || cause?.timedOut) throw cause?.timedOut ? cause : timeoutError(url, cause);
+        const err = new NetworkError(`Network request failed for ${url}.`, cause);
+        if (isNodeReadUrl(url)) err.nodeConnectionFailed = true;
         throw err;
       }
-      throw new BadResponseError(body.error || `Request failed with HTTP ${response.status}.`, {
-        status: response.status,
-        body,
-      });
+      try {
+        return await Promise.race([
+          Promise.resolve().then(() => consume(response)),
+          timeoutPromise,
+        ]);
+      } catch (cause) {
+        if (expired || cause?.timedOut) throw cause?.timedOut ? cause : timeoutError(url, cause);
+        throw cause;
+      }
+    } finally {
+      clearTimeout(timer);
+      if (callerSignal) callerSignal.removeEventListener("abort", onCallerAbort);
     }
-    return body;
+  }
+
+  async function getJson(url) {
+    return timedRequest(url, { method: "GET", headers: { accept: "application/json" } }, async (response) => {
+      const body = await readJson(response);
+      if (!response.ok) {
+        if (isNodeReadUrl(url) && body?.code === "node_unreachable") {
+          const err = new NetworkError(TESTNET_UNREACHABLE_TEXT);
+          err.nodeConnectionFailed = true;
+          err.connectionFailed = true;
+          throw err;
+        }
+        throw new BadResponseError(body.error || `Request failed with HTTP ${response.status}.`, {
+          status: response.status,
+          body,
+        });
+      }
+      return body;
+    });
   }
 
   async function getHeight() {
@@ -319,16 +403,22 @@ export function createThyreosClient({
   async function getNonce(address) {
     const addr = normalizeAddress(address);
     const body = await getJson(`${api}/v1/nonce/${addr}`);
-    const confirmed = Number(body.confirmed);
-    const pending = Number(body.pending);
-    if (!Number.isInteger(confirmed) || confirmed < 0) {
+    const confirmed = nonceForWire(body.confirmed);
+    if (confirmed == null) {
       throw new BadResponseError("Nonce response is missing a confirmed nonce.", { body });
     }
-    const next = Number.isInteger(pending) && pending > confirmed ? pending : confirmed;
+    const pendingWire = body.pending === undefined || body.pending === null ? 0 : nonceForWire(body.pending);
+    if (body.pending !== undefined && body.pending !== null && pendingWire == null) {
+      throw new BadResponseError("Nonce response is missing a confirmed nonce.", { body });
+    }
+    const pending = pendingWire == null ? 0 : pendingWire;
+    const confirmedBig = parseU64Nonce(confirmed);
+    const pendingBig = parseU64Nonce(pending) ?? 0n;
+    const next = nonceForWire(pendingBig > confirmedBig ? pendingBig : confirmedBig);
     return {
       address: addr,
       confirmed,
-      pending: Number.isInteger(pending) ? pending : 0,
+      pending,
       nonce: next,
       raw: body,
     };
@@ -336,20 +426,29 @@ export function createThyreosClient({
 
   async function requestFaucetDrip(address) {
     const addr = normalizeAddress(address);
-    const response = await request(faucetUrl, {
+    return timedRequest(faucetUrl, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify({ address: addr }),
+    }, async (response) => {
+      const body = await readJson(response);
+      if (!response.ok || body.ok === false) {
+        const retryAfterSec =
+          response.status === 429 ? parseFaucetRetryAfterSec(faucetRetryAfterHeader(response)) : null;
+        const err = new SubmitRejectedError(
+          retryAfterSec == null ? faucetFriendlyMessage(body) : faucetRetryAfterMessage(retryAfterSec),
+          {
+            status: response.status,
+            body,
+            code: body.error || "",
+            ...(retryAfterSec == null ? {} : { retryAfterSec }),
+          },
+        );
+        if (retryAfterSec != null) err.retryAfterSec = retryAfterSec;
+        throw err;
+      }
+      return body;
     });
-    const body = await readJson(response);
-    if (!response.ok || body.ok === false) {
-      throw new SubmitRejectedError(faucetFriendlyMessage(body), {
-        status: response.status,
-        body,
-        code: body.error || "",
-      });
-    }
-    return body;
   }
 
   async function fetchChallenge() {
@@ -514,6 +613,10 @@ export function createThyreosClient({
       const nonceInfo = await getNonce(wallet.addressHex || bytesToHex(wallet.address));
       useNonce = nonceInfo.nonce;
     }
+    useNonce = nonceForWire(useNonce);
+    if (useNonce == null) {
+      throw new WalletError("bad_nonce", "Nonce must be a canonical unsigned 64-bit integer.");
+    }
 
     const signedAnchor = signAnchor({
       wallet,
@@ -537,17 +640,17 @@ export function createThyreosClient({
         kind: "anchor",
         payload: {
           commitment: commit,
-          nonce: Number(useNonce),
+          nonce: useNonce,
           anchorSignature: signedAnchor.signatureHex,
         },
         beforeSubmit: typeof beforeSubmit === "function"
-          ? () => beforeSubmit({ tx: localTxId, nonce: Number(useNonce), commitment: commit })
+          ? () => beforeSubmit({ tx: localTxId, nonce: useNonce, commitment: commit })
           : undefined,
       });
     } catch (err) {
       if (err && typeof err === "object") {
         err.tx = localTxId;
-        err.nonce = Number(useNonce);
+        err.nonce = useNonce;
         err.commitment = commit;
       }
       const dropped =
@@ -564,7 +667,7 @@ export function createThyreosClient({
           ok: true,
           tx: localTxId,
           localTxId,
-          nonce: Number(useNonce),
+          nonce: useNonce,
           commitment: commit,
           height: height.height,
           recoveredAfterDrop: true,
@@ -591,7 +694,7 @@ export function createThyreosClient({
       ok: true,
       tx: returnedTx,
       localTxId,
-      nonce: Number(useNonce),
+      nonce: useNonce,
       commitment: commit,
       height: height.height,
     };
@@ -647,6 +750,10 @@ export function createThyreosClient({
       const nonceInfo = await getNonce(wallet.addressHex || bytesToHex(wallet.address));
       useNonce = nonceInfo.nonce;
     }
+    useNonce = nonceForWire(useNonce);
+    if (useNonce == null) {
+      throw new WalletError("bad_nonce", "Nonce must be a canonical unsigned 64-bit integer.");
+    }
 
     const signedTransfer = signTransfer({
       wallet,
@@ -671,7 +778,7 @@ export function createThyreosClient({
       payload: {
         to,
         amount: amountText,
-        nonce: Number(useNonce),
+        nonce: useNonce,
         transferSignature: signedTransfer.signatureHex,
       },
     });
@@ -690,7 +797,7 @@ export function createThyreosClient({
       ok: true,
       tx: returnedTx,
       localTxId,
-      nonce: Number(useNonce),
+      nonce: useNonce,
       to,
       amount: amountText,
       height: height.height,

@@ -153,4 +153,37 @@ describe("single testnet configuration", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("SL-1: CSP script-src is self and connect-src is self plus the pinned HTTP base", async () => {
+    const { SECURITY_HEADERS } = await import("../shared/thyreos-client/relay.mjs");
+    const { THYREOS_NETWORK: n } = await import("../shared/thyreos-client/network.mjs");
+    const csp = SECURITY_HEADERS["Content-Security-Policy"];
+    const parts = csp.split("; ");
+    assert.equal(parts.find((part) => part.startsWith("script-src ")), "script-src 'self'");
+    assert.equal(parts.find((part) => part.startsWith("connect-src ")), "connect-src 'self' " + n.httpBase);
+    assert.equal(csp.includes("'unsafe-inline'"), false);
+    assert.equal(csp.includes("'unsafe-eval'"), false);
+    assert.equal(csp.includes("*"), false);
+  });
+
+  it("keeps CSP script-src strictly self and excludes cloudflareinsights", async () => {
+    const { SECURITY_HEADERS } = await import("../shared/thyreos-client/relay.mjs");
+    const csp = SECURITY_HEADERS["Content-Security-Policy"];
+    const scriptSrc = csp.split("; ").find((part) => part.startsWith("script-src "));
+    assert.equal(scriptSrc, "script-src 'self'");
+    assert.equal(scriptSrc.includes("cloudflareinsights"), false);
+    assert.equal(csp.includes("'unsafe-inline'"), false);
+    assert.equal(csp.includes("'unsafe-eval'"), false);
+  });
+
+  it("keeps CSP connect-src free of cloudflareinsights.com", async () => {
+    const { SECURITY_HEADERS } = await import("../shared/thyreos-client/relay.mjs");
+    const { CONNECT_SRC, THYREOS_NETWORK: n } = await import("../shared/thyreos-client/network.mjs");
+    const csp = SECURITY_HEADERS["Content-Security-Policy"];
+    const connectSrc = csp.split("; ").find((part) => part.startsWith("connect-src "));
+    assert.equal(CONNECT_SRC, "'self' " + n.httpBase);
+    assert.equal(connectSrc, "connect-src 'self' " + n.httpBase);
+    assert.equal(connectSrc.includes("cloudflareinsights.com"), false);
+    assert.equal(csp.includes("cloudflareinsights.com"), false);
+  });
 });

@@ -85,7 +85,7 @@ describe("small text changes", () => {
       d.getElementById("wallet-password").value = "short";
       await d.getElementById("save-wallet").click();
       await waitFor(() => d.getElementById("error").hidden === false);
-      assert.match(d.getElementById("error").textContent, /at least 12 characters/);
+      assert.match(d.getElementById("error").textContent, /at least 16 characters/);
       d.getElementById("wallet-password").value = PASSWORD;
       await d.getElementById("save-wallet").click();
       await waitFor(() => /Wallet saved encrypted/.test(d.getElementById("status").textContent));
@@ -165,6 +165,42 @@ describe("ERC-8004 notice for rewarded stamps", () => {
       d.getElementById("erc8004-agent-id").value = "1";
       fireInput(d.getElementById("erc8004-agent-id"));
       assert.equal(note(d).hidden, true);
+    } finally {
+      await app.cleanup();
+    }
+  });
+
+  it("SL-2: a repeat faucet click says the address already got its drip and does not offer a retry", async () => {
+    const chain = createChainMock();
+    const app = await loadBrowserApp({ rewardsEnabled: false, sessionStorage: createMemoryStorage(), chain });
+    const d = app.document;
+    const drip = "This address already received a drip. One drip is allowed every 24 hours.";
+    try {
+      await d.getElementById("create-wallet").click();
+      await waitFor(() => d.getElementById("wallet-address").textContent);
+      await d.getElementById("faucet").click();
+      await waitFor(() => /Test tokens arrived/.test(d.getElementById("status").textContent), 5000);
+      const funded = d.getElementById("balance").textContent;
+      const original = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        if (String(url) === "/api/faucet/drip") {
+          return new Response(JSON.stringify({ ok: false, error: "rate", message: drip }), {
+            status: 429,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return original(url, init);
+      };
+      try {
+        await d.getElementById("faucet").click();
+        await waitFor(() => d.getElementById("error").hidden === false);
+        assert.equal(d.getElementById("error").textContent, drip);
+        assert.equal(d.getElementById("status").textContent, drip);
+        assert.doesNotMatch(d.getElementById("status").textContent, /retry/i);
+        assert.equal(d.getElementById("balance").textContent, funded);
+      } finally {
+        globalThis.fetch = original;
+      }
     } finally {
       await app.cleanup();
     }

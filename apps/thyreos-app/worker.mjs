@@ -11,11 +11,14 @@ import { DurableObject } from "cloudflare:workers";
 import {
   acquireGlobalSessionSlot,
   attachThyreosSessionWebSocket,
+  clientIp,
   createThyreosRelayHandler,
+  hashClientKey,
   isAllowedSessionOrigin,
   isThyreosSessionUpgrade,
   releaseGlobalSessionSlot,
   resolveMaxConcurrentSessions,
+  resolveMaxConcurrentSessionsPerIp,
   ThyreosSessionGate as SharedThyreosSessionGate,
   withSecurityHeaders,
 } from "./shared/thyreos-client/relay.mjs";
@@ -158,13 +161,28 @@ export default {
       const limited = await handleApiRequest.enforceRateLimit(request, env, "session");
       if (limited) return limited;
       const sessionId = crypto.randomUUID();
+      let hashedClientKey;
+      try {
+        hashedClientKey = await hashClientKey(clientIp(request), env, request);
+      } catch (err) {
+        return jsonApi(503, {
+          ok: false,
+          error: err.message || "IP_HASH_SALT is not configured.",
+        });
+      }
       const acquired = await acquireGlobalSessionSlot(
         env,
         sessionId,
         resolveMaxConcurrentSessions(env),
+        hashedClientKey,
+        resolveMaxConcurrentSessionsPerIp(env),
       );
       if (!acquired.ok) {
-        return jsonApi(503, { ok: false, error: "Too many active sessions." });
+        return jsonApi(acquired.status === 429 ? 429 : 503, {
+          ok: false,
+          error: acquired.error || "Too many active sessions.",
+          ...(acquired.code ? { code: acquired.code } : {}),
+        });
       }
       const id = env.THYREOS_NODE_SESSION.newUniqueId();
       const headers = new Headers(request.headers);

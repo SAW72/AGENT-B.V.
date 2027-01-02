@@ -622,7 +622,7 @@ describe("optional Agent BV rewards wiring", () => {
 
   it("anchors the service-returned commitment and keeps the original project fingerprint visible", () => {
     const source = readFileSync(new URL("../src/browserApp.mjs", import.meta.url), "utf8");
-    assert.match(source, /submitZeroAmountAnchor\(\{\s*wallet: state\.wallet,\s*commitmentHex: submitted\.receipt\.commitmentHex,/);
+    assert.match(source, /submitZeroAmountAnchor\(\{\s*wallet: signingWallet,\s*commitmentHex: submitted\.receipt\.commitmentHex,/);
     assert.match(source, /commitmentHex = String\(state\.rewardsAction\.commitment\)/);
     assert.match(source, /lookupStamp = state\.rewardsAction\.stamp/);
     assert.match(source, /Project fingerprint:/);
