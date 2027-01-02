@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { parseWranglerKvBulk } from "../src/stampKvSync.mjs";
 import { KV_LAYOUT_KEY } from "../src/stampStore.mjs";
 
+export const TESTNET_KV_NAMESPACE_ID = "24dee59c82ed4f14bf2d8ea101cc9fc8";
 const SECRET_KEY = /secret|private|seed|mnemonic|priv_?key/i;
 
 function refuse(code, message) {
@@ -93,7 +94,13 @@ async function main() {
     process.exit(args.help ? 0 : 1);
   }
   const namespaceId = args["namespace-id"];
-  if (!/^[0-9a-f]{32}$/.test(namespaceId)) refuse("bad_args", "namespace-id must be 32 hex chars.");
+  if (namespaceId !== TESTNET_KV_NAMESPACE_ID) {
+    refuse(
+      "namespace_refused",
+      "Refusing upload target: only the testnet KV namespace " + TESTNET_KV_NAMESPACE_ID +
+        " (agentbv-stamp-store-testnet) is allowed.",
+    );
+  }
   const { rows, layout } = validateBulk(await readFile(args.bulk, "utf8"));
   const summary = {
     ok: true,

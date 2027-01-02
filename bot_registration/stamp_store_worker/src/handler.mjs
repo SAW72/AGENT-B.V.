@@ -70,14 +70,29 @@ function etagMatches(request, etag) {
     .some((part) => part === etag || part === "*");
 }
 
-function cachedJson(request, method, body, etag) {
+// Strong ETag from the exact UTF-8 response body. The layout generation does
+// not cover every record change (renewal, revocation, denial), so it is not used.
+async function cachedJson(request, method, body) {
+  const bytes = new TextEncoder().encode(JSON.stringify(body));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const hash = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const etag = '"' + hash + '"';
   if (etagMatches(request, etag)) {
     return new Response(null, {
       status: 304,
       headers: { ETag: etag, "Cache-Control": CACHE_CONTROL, ...corsHeaders() },
     });
   }
-  return jsonResponse(200, body, { method, etag, cache: CACHE_CONTROL });
+  return new Response(method === "HEAD" ? null : bytes, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": CACHE_CONTROL,
+      "X-Content-Type-Options": "nosniff",
+      ...corsHeaders(),
+      ETag: etag,
+    },
+  });
 }
 
 function parseJson(raw, what) {
@@ -275,15 +290,14 @@ async function handleExport(request, kv, method, url) {
     recordCount: layout.fingerprints.length,
     nextCursor,
   };
-  const etag = `"g-${layout.generation}-${query.offset}-${query.limit}"`;
-  return cachedJson(request, method, body, etag);
+  return cachedJson(request, method, body);
 }
 
 async function handleDenylist(request, kv, method, url) {
   if ([...url.searchParams.keys()].length > 0) return errorResponse(400, "bad_request", method);
   const { layout, denylist } = await loadLayout(kv);
   const body = { version: 2, generation: layout.generation, denylist, denylistCount: denylist.length };
-  return cachedJson(request, method, body, `"g-${layout.generation}-denylist"`);
+  return cachedJson(request, method, body);
 }
 
 async function handleLookup(request, kv, method, url, kind, id) {
@@ -325,15 +339,14 @@ async function handleLookup(request, kv, method, url, kind, id) {
     status.addressRole = envelope.addressRole ?? null;
   }
   const body = { version: 2, generation: layout.generation, envelope, status };
-  // Expiry depends on time, so the ETag also carries the computed status.
-  return cachedJson(request, method, body, `"g-${layout.generation}-${kind}-${status.status}${status.denylisted ? "-dl" : ""}"`);
+  return cachedJson(request, method, body);
 }
 
 async function handleAttestorKey(request, env, method, url) {
   if ([...url.searchParams.keys()].length > 0) return errorResponse(400, "bad_request", method);
   const built = buildAttestorKeyDocument(env?.ATTESTOR_VK_B64);
   if (!built.ok) return errorResponse(503, "not_provisioned", method);
-  return cachedJson(request, method, built.document, `"k-${built.document.keyId}"`);
+  return cachedJson(request, method, built.document);
 }
 
 export async function handleRequest(request, env = {}) {
