@@ -220,12 +220,8 @@ async function scrubStoredLease(entry, env) {
   if (!entry || typeof entry !== "object") return entry;
   const current = typeof entry.clientKey === "string" ? entry.clientKey.trim() : "";
   if (!current || current === "local" || isHashedClientKey(current)) return entry;
-  try {
-    const hashed = await hashClientKey(current, env);
-    return { ...entry, clientKey: hashed };
-  } catch {
-    return { ...entry, clientKey: "" };
-  }
+  const hashed = await hashClientKey(current, env);
+  return { ...entry, clientKey: hashed };
 }
 
 function missingIpHashSaltOffLocal(request, env, bucket) {
@@ -389,6 +385,23 @@ export class ThyreosSessionGate {
     this.op = Promise.resolve();
   }
 
+  storageBound() {
+    return Boolean(this.ctx?.storage);
+  }
+
+  saltConfigured() {
+    return Boolean(configuredIpHashSalt(this.env));
+  }
+
+  unavailableResponse() {
+    return sessionGateJson(503, {
+      ok: false,
+      error: this.saltConfigured()
+        ? "Session gate storage is unavailable."
+        : IP_HASH_SALT_MISSING_ERROR,
+    });
+  }
+
   async load() {
     if (this.loaded) return;
     if (this.loading) {
@@ -396,30 +409,38 @@ export class ThyreosSessionGate {
       return;
     }
     this.loading = (async () => {
+      if (!this.storageBound()) {
+        this.loaded = true;
+        return;
+      }
+      if (!this.saltConfigured()) {
+        // Leave stored legacy leases untouched until a salt is available.
+        return;
+      }
       try {
-        if (this.ctx?.storage) {
-          const faucet = await this.ctx.storage.get("faucetCooldowns");
-          if (Array.isArray(faucet)) {
-            this.faucetCooldowns = new Map(faucet);
-          }
-          const stored = await this.ctx.storage.get("leases");
-          if (Array.isArray(stored)) {
-            this.leases = new Map(stored);
-            let scrubbed = false;
-            for (const [sessionId, entry] of this.leases) {
-              const next = await scrubStoredLease(entry, this.env);
-              if (next !== entry) {
-                this.leases.set(sessionId, next);
-                scrubbed = true;
-              }
-            }
-            if (scrubbed) await this.persist();
+        const faucet = await this.ctx.storage.get("faucetCooldowns");
+        const nextFaucet = Array.isArray(faucet) ? new Map(faucet) : new Map();
+        const stored = await this.ctx.storage.get("leases");
+        const nextLeases = Array.isArray(stored) ? new Map(stored) : new Map();
+        let scrubbed = false;
+        for (const [sessionId, entry] of nextLeases) {
+          const next = await scrubStoredLease(entry, this.env);
+          if (next !== entry) {
+            nextLeases.set(sessionId, next);
+            scrubbed = true;
           }
         }
+        if (scrubbed) {
+          await this.ctx.storage.put("leases", [...nextLeases.entries()]);
+        }
+        this.leases = nextLeases;
+        this.faucetCooldowns = nextFaucet;
+        this.loaded = true;
       } catch {
-        // Keep in-memory state if Durable Object storage is unavailable.
+        this.leases = new Map();
+        this.faucetCooldowns = new Map();
+        this.loaded = false;
       }
-      this.loaded = true;
     })();
     try {
       await this.loading;
@@ -429,6 +450,7 @@ export class ThyreosSessionGate {
   }
 
   async persist() {
+    if (!this.loaded) return;
     try {
       if (this.ctx?.storage) {
         await this.ctx.storage.put("leases", [...this.leases.entries()]);
@@ -451,6 +473,9 @@ export class ThyreosSessionGate {
         await this.ctx.blockConcurrencyWhile(() => this.load());
       } else {
         await this.load();
+      }
+      if (this.storageBound() && !this.loaded) {
+        return this.unavailableResponse();
       }
       return await this.handleFetch(request);
     } finally {

@@ -1142,6 +1142,100 @@ describe("shared layer 1.4.1 hardening", () => {
     assert.equal(gate.leases.get("legacy-local").clientKey, "local");
     assert.equal(JSON.stringify({ writes, leases: [...gate.leases.entries()], stored: [...stored.entries()] }).includes(rawIp), false);
   });
+
+  it("leaves legacy raw IP leases untouched without a salt and counts them after the salt is added", async () => {
+    const salt = "test-salt-not-a-secret";
+    const rawIp = "203.0.113.66";
+    const hashed = await expectedIpHash(rawIp, salt);
+    const seeded = [
+      ["legacy-a-1", { expiresAt: Date.now() + 60_000, clientKey: rawIp }],
+      ["legacy-a-2", { expiresAt: Date.now() + 60_000, clientKey: rawIp }],
+      ["legacy-a-3", { expiresAt: Date.now() + 60_000, clientKey: rawIp }],
+      ["legacy-a-4", { expiresAt: Date.now() + 60_000, clientKey: rawIp }],
+    ];
+    const writes = [];
+    const stored = new Map([["leases", JSON.parse(JSON.stringify(seeded))]]);
+    const storage = {
+      async get(key) {
+        return stored.has(key) ? JSON.parse(JSON.stringify(stored.get(key))) : undefined;
+      },
+      async put(key, value) {
+        const copy = JSON.parse(JSON.stringify(value));
+        writes.push([key, copy]);
+        stored.set(key, copy);
+      },
+    };
+    const env = {};
+    const gate = new ThyreosSessionGate({ storage }, env);
+
+    const noSaltAcquire = await gate.fetch(
+      new Request("https://thyreos-session-gate/acquire", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "legacy-a-5",
+          maxSessions: 64,
+          maxPerIp: 4,
+          clientKey: rawIp,
+          ttlMs: 60_000,
+        }),
+      }),
+    );
+    assert.equal(noSaltAcquire.status, 503);
+    assert.equal(writes.length, 0);
+    assert.deepEqual(stored.get("leases"), seeded);
+    assert.equal(JSON.stringify(stored.get("leases")).includes('"clientKey":""'), false);
+
+    const noSaltRelease = await gate.fetch(
+      new Request("https://thyreos-session-gate/release", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId: "legacy-a-1" }),
+      }),
+    );
+    assert.equal(noSaltRelease.status, 503);
+    assert.equal(writes.length, 0);
+    assert.deepEqual(stored.get("leases"), seeded);
+
+    const noSaltFaucet = await gate.fetch(
+      new Request("https://thyreos-session-gate/faucet/reserve", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ address: "ab".repeat(32) }),
+      }),
+    );
+    assert.equal(noSaltFaucet.status, 503);
+    assert.equal(writes.length, 0);
+    assert.deepEqual(stored.get("leases"), seeded);
+
+    env.IP_HASH_SALT = salt;
+    const fifth = await gate.fetch(
+      new Request("https://thyreos-session-gate/acquire", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "legacy-a-5",
+          maxSessions: 64,
+          maxPerIp: 4,
+          clientKey: rawIp,
+          ttlMs: 60_000,
+        }),
+      }),
+    );
+    assert.equal(fifth.status, 429);
+    const fifthBody = await fifth.json();
+    assert.equal(fifthBody.ok, false);
+    assert.equal(fifthBody.code, "too_many_sessions_for_ip");
+    assert.equal(gate.leases.size, 4);
+    let counted = 0;
+    for (const entry of gate.leases.values()) {
+      assert.equal(entry.clientKey, hashed);
+      counted += 1;
+    }
+    assert.equal(counted, 4);
+    assert.equal(JSON.stringify([...stored.entries()]).includes(rawIp), false);
+    assert.equal(JSON.stringify([...stored.entries()]).includes('"clientKey":""'), false);
+  });
 });
 
 async function expectedIpHash(ip, salt) {
