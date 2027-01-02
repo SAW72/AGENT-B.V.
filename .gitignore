@@ -1,4 +1,6 @@
 # Secrets — never commit keys
+/keys/
+**/keys/
 .env
 .env.*
 !.env.example

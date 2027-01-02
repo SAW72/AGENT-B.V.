@@ -1,0 +1,21 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "agentbv-stamp-store-testnet",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-11-01",
+  "account_id": "cb1db6e2704a393998bdbfaaf7e5c236",
+  "workers_dev": true,
+  "preview_urls": false,
+  "kv_namespaces": [
+    {
+      "binding": "AGENTBV_STAMP_STORE",
+      "id": "24dee59c82ed4f14bf2d8ea101cc9fc8"
+    }
+  ]
+  // Testnet preview only. workers.dev only: no routes, no custom domain.
+  // GET and HEAD only. There is no HTTP write path.
+  // AGENTBV_STAMP_STORE: KV namespace agentbv-stamp-store-testnet, v2 layout.
+  // ATTESTOR_VK_B64: base64 of the 2592-byte ML-DSA-87 attestor VERIFY (public) key.
+  //   Set on the deployed preview only. Unset or invalid returns 503 not_provisioned.
+  //   Never put a private or signing key here.
+}
