@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent-BV Privacy Notice (MVP)</title>
+    <meta name="description" content="Privacy notice for the experimental Agent-BV Service." />
+    <link rel="icon" href="/favicon.ico" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main>
+      <article class="card" id="privacy-notice">
+    <h1>Agent-BV Privacy Notice (MVP)</h1>
+    <p><strong>Last updated:</strong> 2026-10-29</p>
+    <p><strong>Controller:</strong> Steward of the King LLC<br>
+    <strong>Contact:</strong> <a href="mailto:hello@stewardoftheking.com">hello@stewardoftheking.com</a></p>
+    <p>This Privacy Notice describes how the experimental Agent-BV Service may process information. It is an <strong>MVP notice</strong>, not a certified GDPR Article 13/14 pack and not a CCPA "notice at collection" filed with any regulator.</p>
+    <p>If you do not agree, do not use the Service. See also <strong><a href="https://github.com/SAW72/AGENT-B.V./blob/main/DISCLAIMER.md">DISCLAIMER.md</a></strong> and <strong><a href="https://github.com/SAW72/AGENT-B.V./blob/main/TERMS.md">TERMS.md</a></strong>.</p>
+    <hr>
+    <h2>1. Who is responsible</h2>
+    <p>The <strong>controller</strong> (or equivalent) is <strong>Steward of the King LLC</strong>. Steward of the King LLC is an Ohio (USA) limited liability company. A street address is not published in this MVP notice. Contact: <strong><a href="mailto:hello@stewardoftheking.com">hello@stewardoftheking.com</a></strong>.</p>
+    <p>This Service is <strong>US-first</strong> and experimental. It is not held out as an EU/UK-certified processing operation.</p>
+    <h2>2. Categories of data we may process</h2>
+    <p>Depending on how you use the Service, we may process:</p>
+    <table>
+    <thead><tr><th scope="col">Category</th><th scope="col">Examples</th></tr></thead>
+    <tbody>
+    <tr><td><strong>Account / operator data</strong></td><td>identifiers you volunteer (name, handle, GitHub or email if you contact us), API keys you supply in your own environment, role (auditor, builder, institution).</td></tr>
+    <tr><td><strong>Fingerprints and scores</strong></td><td>behavioral fingerprints, rubric scores, tier assignments, denylist match levels, stamp hashes.</td></tr>
+    <tr><td><strong>Prompts and outputs</strong></td><td>scenario prompts, model completions, tool-call traces, audit reports, dispute or claim narratives you submit.</td></tr>
+    <tr><td><strong>Wallet and chain data</strong></td><td>public wallet addresses, transaction hashes, contract addresses, stake/slash events. Public-chain data is already public.</td></tr>
+    <tr><td><strong>Logs and telemetry</strong></td><td>IP address, user-agent, request paths, timestamps, error traces, and similar security logs.</td></tr>
+    </tbody>
+    </table>
+    <p>We do not need government ID for the public repo. Do not submit secrets, health records, or children's data.</p>
+    <h2>3. How we use data</h2>
+    <p>We use the data above to:</p>
+    <ul>
+      <li>run audits, issue <strong>experimental</strong> stamps, and operate denylist/registry prototypes;</li>
+      <li>debug, secure, and improve the Service;</li>
+      <li>comply with law (including sanctions screening where applicable); and</li>
+      <li>communicate about incidents or Terms changes if you have given a contact method.</li>
+    </ul>
+    <p>Legal bases (where a basis is required) are typically <strong>legitimate interests</strong> in operating an experimental research tool, <strong>contract</strong> (the Terms), and <strong>legal obligation</strong>.</p>
+    <h2>4. We do not sell personal information</h2>
+    <p>We <strong>do not sell</strong> personal information and we <strong>do not share</strong> it for cross-context behavioral advertising as those terms are used in California and similar U.S. state laws. If that ever changes, this notice will be updated first.</p>
+    <h2>5. Sharing</h2>
+    <p>We may share information with:</p>
+    <ul>
+      <li><strong>Processors</strong> (hosting and database (Render, Cloudflare), CI, email, model APIs such as xAI) under their terms;</li>
+      <li><strong>Public blockchains and RPCs</strong> when you or the protocol write data on-chain. Those writes are typically <strong>worldwide and irreversible</strong>;</li>
+      <li><strong>Professional advisors</strong> and dispute/arbitration participants in a documented process;</li>
+      <li><strong>Authorities</strong> when required by law, valid legal process, or to protect rights, safety, or the Service; and</li>
+      <li>a successor, if the experimental project is transferred, subject to this notice or equivalent.</li>
+    </ul>
+    <p>Independent auditors or meta-auditors may see reports you choose to publish or register.</p>
+    <h2>6. Retention</h2>
+    <p>We keep off-chain information only as long as we need it to provide the Service, keep it secure, resolve disputes, and meet our legal obligations. After that, we delete it or anonymize it so it no longer identifies you.</p>
+    <ul>
+      <li><strong>Application and security logs:</strong> deleted or anonymized within about <strong>90 days</strong>, unless a specific security incident, dispute, or legal requirement needs them longer.</li>
+      <li><strong>Contact and account details you give us:</strong> kept while you use the Service and for a reasonable period afterward to handle follow-up, disputes, or legal requirements, then deleted or anonymized.</li>
+      <li><strong>Fingerprints, scores, stamps, and reports you register:</strong> kept for the life of the registry entry. When the entry is removed, we delete or anonymize the off-chain copy.</li>
+      <li><strong>Backups:</strong> deleted copies may remain in backups until those backups roll off on their normal cycle.</li>
+      <li><strong>On-chain data:</strong> anything written to a public blockchain is <strong>permanent and public</strong>. We cannot edit or delete it, and neither can anyone else.</li>
+    </ul>
+    <p>You may ask us to delete off-chain records we control by emailing <strong><a href="mailto:hello@stewardoftheking.com">hello@stewardoftheking.com</a></strong>. We will honor the request unless we must keep the information for legal, security, or dispute reasons, and in that case we will tell you.</p>
+    <h2>6.1 Sanctions screening and retention</h2>
+    <p>We screen wallet addresses against the U.S. Treasury OFAC SDN list. Screening may not catch every sanctioned party.</p>
+    <p>Screening records are kept apart from ordinary application logs:</p>
+    <ul>
+      <li>A clear row and an unavailable row are kept for 90 days, then deleted.</li>
+      <li>A match, a block, and a dispute are kept for 10 years. That period cites 31 CFR 501.601.</li>
+      <li>A release of a false positive is appended to an audit table. That table is not deleted on this schedule.</li>
+    </ul>
+    <p>For a match, the wallet address itself is kept so the record can be reported. Other screening rows store only a keyed hash. A released false positive keeps only its audit row.</p>
+    <p>The denial a person sees does not say why access was refused. Appeals are described in <a href="https://github.com/SAW72/AGENT-B.V./blob/main/docs/SANCTIONS-APPEALS.md">docs/SANCTIONS-APPEALS.md</a>.</p>
+    <h2>7. Security</h2>
+    <p>We use reasonable administrative and technical measures appropriate to an experimental project (access control, env-only secrets, no committed API keys). <strong>No method is 100% secure.</strong> TEE attestation may be a stub; do not assume hardware-backed confidentiality or integrity.</p>
+    <h2>8. Children</h2>
+    <p>The Service is not directed to children under 13 (or under 16 where that is the relevant age). We do not knowingly collect children's personal information. If you believe we have, contact <strong><a href="mailto:hello@stewardoftheking.com">hello@stewardoftheking.com</a></strong>.</p>
+    <h2>9. U.S. state privacy rights (including California)</h2>
+    <p>If you are a resident of California or another U.S. state with a comprehensive privacy law, you may have rights to know/access, delete, correct, and opt out of sale/share (we do not sell/share as described above), and to non-discrimination for exercising rights.</p>
+    <p>To exercise rights, email <strong><a href="mailto:hello@stewardoftheking.com">hello@stewardoftheking.com</a></strong> with "Privacy request" and your state. We will verify the request as required. You may use an authorized agent where the law allows. We do not currently process "sensitive" personal information to infer characteristics as a consumer product.</p>
+    <p>This MVP may not yet meet every formal CCPA/CPRA "notice at collection" or annual metrics requirement; treat this as an experimental notice and contact us before sending production personal data.</p>
+    <h2>10. EU / UK experimental note</h2>
+    <p>If you are in the EEA, UK, or Switzerland: the Service is <strong>experimental and not certified</strong> for GDPR / UK GDPR. We do not currently appoint an EU/UK representative or offer the Service as a product targeting those markets. Cross-border transfers (including to the United States and to public chains) may occur. Do not submit personal data relating to EU/UK residents unless you have a lawful basis and have accepted the risk that this MVP notice is incomplete for those regimes. See <a href="https://github.com/SAW72/AGENT-B.V./blob/main/docs/LEGAL_JURISDICTION_MATRIX.md">docs/LEGAL_JURISDICTION_MATRIX.md</a>.</p>
+    <h2>11. Contact</h2>
+    <p>Privacy questions and requests: <strong><a href="mailto:hello@stewardoftheking.com">hello@stewardoftheking.com</a></strong>.</p>
+      </article>
+    </main>
+    <footer>
+      <p><a href="/">Agent BV</a> · <a href="/legal/privacy/" aria-current="page">Privacy</a></p>
+    </footer>
+  </body>
+</html>

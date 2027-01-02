@@ -564,7 +564,12 @@ describe("built site", () => {
       expect(robots).not.toBeNull()
       expect(robots.getAttribute("content")).toBe("noindex, nofollow")
       expect(locs.some((loc) => loc.includes(path))).toBe(false)
-      expect(hrefs.some((href) => href.includes(path))).toBe(false)
+      if (path === "/legal/privacy/") {
+        // The main landing page links to the general privacy notice only.
+        expect(hrefs).toContain(path)
+      } else {
+        expect(hrefs.some((href) => href.includes(path))).toBe(false)
+      }
     }
     const testers = await get("/testers/")
     const testersRobots = new JSDOM(testers.text).window.document.querySelector('head meta[name="robots"]')
